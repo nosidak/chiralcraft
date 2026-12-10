@@ -118,9 +118,22 @@ pub fn detect_qc_binaries(
         ..QcBinaryAvailability::default()
     };
 
+    let resolve_override = |ov: &str| -> Option<PathBuf> {
+        let trimmed = ov.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            Some(p)
+        } else {
+            find_on_path(trimmed)
+        }
+    };
+
     // 1. xTB
     let xtb_cand = if !xtb_override.trim().is_empty() {
-        Some(PathBuf::from(xtb_override.trim()))
+        resolve_override(xtb_override)
     } else {
         find_on_path("xtb")
     };
@@ -145,8 +158,8 @@ pub fn detect_qc_binaries(
 
     // 2. Quantum ORCA (explicitly skipping GNOME /usr/bin/orca)
     let mut orca_cands: Vec<PathBuf> = Vec::new();
-    if !orca_override.trim().is_empty() {
-        orca_cands.push(PathBuf::from(orca_override.trim()));
+    if let Some(p) = resolve_override(orca_override) {
+        orca_cands.push(p);
     }
     if let Some(p) = find_on_path("orca") {
         orca_cands.push(p);
@@ -170,7 +183,7 @@ pub fn detect_qc_binaries(
 
     // 3. Gaussian (g16 / g09)
     let g_cand = if !gaussian_override.trim().is_empty() {
-        Some(PathBuf::from(gaussian_override.trim()))
+        resolve_override(gaussian_override)
     } else {
         find_on_path("g16").or_else(|| find_on_path("g09"))
     };
@@ -916,7 +929,33 @@ mod tests {
         let gc_pid = fs::read_to_string(&pidfile).unwrap().trim().to_string();
         let cancel = AtomicBool::new(true);
         assert!(wait_child_status_cancellable(child, &cancel, Duration::from_secs(60)).is_err());
-        let alive = || Command::new("kill").args(["-0", &gc_pid]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        let alive = || {
+            let sig_ok = Command::new("kill")
+                .args(["-0", &gc_pid])
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !sig_ok {
+                return false;
+            }
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{gc_pid}/stat")) {
+                if let Some((_, after_comm)) = stat.rsplit_once(')') {
+                    if after_comm.trim_start().starts_with('Z') {
+                        return false;
+                    }
+                }
+            } else if let Ok(out) = Command::new("ps")
+                .args(["-o", "stat=", "-p", &gc_pid])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+            true
+        };
         let t1 = Instant::now();
         while alive() && t1.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(50));

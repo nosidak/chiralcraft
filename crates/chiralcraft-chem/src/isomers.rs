@@ -82,14 +82,23 @@ pub fn detect_ionizable_sites(mol: &ChemMolecule) -> Vec<IonizableSite> {
             });
             let is_nitro = heavy_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z == 8).count() >= 2;
             let is_nitrile = heavy_nbrs.iter().any(|&(_, o)| o == 3);
-            if is_amide || is_nitro || is_nitrile {
+            let is_azide = heavy_nbrs.iter().any(|&(nb, o)| {
+                mol.atoms[nb].z == 7
+                    && (o == 2
+                        || adj[nb]
+                            .iter()
+                            .any(|&(k, _, ko)| k != i && mol.atoms[k].z == 7 && ko == 3))
+            });
+            if is_amide || is_nitro || is_nitrile || is_azide {
                 continue;
             }
             let is_sulfonamide = heavy_nbrs.iter().any(|&(nb, _)| {
                 mol.atoms[nb].z == 16 && adj[nb].iter().any(|&(k, _, o)| mol.atoms[k].z == 8 && o == 2)
             });
-            if is_sulfonamide && total_h >= 1 {
-                sites.push(IonizableSite { atom_idx: i, label: "Sulfonamide", pka: 10.1, is_acid: true });
+            if is_sulfonamide {
+                if total_h >= 1 || a.charge == -1 {
+                    sites.push(IonizableSite { atom_idx: i, label: "Sulfonamide", pka: 10.1, is_acid: true });
+                }
                 continue;
             }
             if arom.is_atom_aromatic(i) {
@@ -106,10 +115,24 @@ pub fn detect_ionizable_sites(mol: &ChemMolecule) -> Vec<IonizableSite> {
             });
             if let Some(gc) = guanidine_c {
                 if seen_guanidine_c.insert(gc) {
-                    sites.push(IonizableSite { atom_idx: i, label: "Guanidine", pka: 12.5, is_acid: false });
+                    let guan_ns: Vec<(usize, i32)> = adj[gc]
+                        .iter()
+                        .filter(|&&(k, _, _)| mol.atoms[k].z == 7)
+                        .map(|&(k, _, o)| (k, o))
+                        .collect();
+                    let chosen_n = guan_ns
+                        .iter()
+                        .find(|&&(k, o)| mol.atoms[k].charge > 0 && o == 2)
+                        .or_else(|| guan_ns.iter().find(|&&(k, _)| mol.atoms[k].charge > 0))
+                        .or_else(|| guan_ns.iter().find(|&&(_, o)| o == 2))
+                        .map(|&(k, _)| k)
+                        .unwrap_or(i);
+                    sites.push(IonizableSite { atom_idx: chosen_n, label: "Guanidine", pka: 12.5, is_acid: false });
                 }
             } else if attached_arom {
-                sites.push(IonizableSite { atom_idx: i, label: "Aniline", pka: 4.6, is_acid: false });
+                if heavy_nbrs.len() <= 3 && (a.charge <= 0 || (a.charge == 1 && total_h >= 1)) {
+                    sites.push(IonizableSite { atom_idx: i, label: "Aniline", pka: 4.6, is_acid: false });
+                }
             } else if heavy_nbrs.len() <= 3 && (a.charge <= 0 || (a.charge == 1 && total_h >= 1)) {
                 // includes a drawn ammonium N+ with H (titratable conjugate acid), not quaternary NR4+
                 sites.push(IonizableSite { atom_idx: i, label: "Aliphatic Amine", pka: 9.8, is_acid: false });
@@ -134,24 +157,110 @@ pub fn net_charge_at_ph(sites: &[IonizableSite], ph: f64) -> f64 {
 
 /// Computes the dominant protonation microspecies at `ph` (`1.0..=14.0`), fractional net charge, and isoelectric point `pI`.
 pub fn compute_microspecies_at_ph(mol: &ChemMolecule, ph: f64) -> MicrospeciesResult {
-    let sites = detect_ionizable_sites(mol);
+    let mut sites = detect_ionizable_sites(mol);
     let mut out = mol.clone();
+    let adj = build_adj(mol);
+    let val = CcVal::compute(mol);
+
+    // Ensure non-primary nitrogens on the same guanidine carbon do not retain an extra +1 charge
+    let mut extra_guanidine_ns: BTreeSet<usize> = BTreeSet::new();
+    for s in &sites {
+        if s.label == "Guanidine" {
+            if let Some(gc) = adj[s.atom_idx].iter().find_map(|&(nb, _, _)| {
+                (mol.atoms[nb].z == 6
+                    && adj[nb].iter().filter(|&&(k, _, _)| mol.atoms[k].z == 7).count() >= 3)
+                    .then_some(nb)
+            }) {
+                for &(k, _, _) in &adj[gc] {
+                    if k != s.atom_idx && mol.atoms[k].z == 7 && mol.atoms[k].charge > 0 {
+                        let k_heavy_deg = adj[k].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
+                        if k_heavy_deg <= 3 {
+                            extra_guanidine_ns.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let site_atoms: BTreeSet<usize> = sites.iter().map(|s| s.atom_idx).collect();
     let perm_charge: f64 = out
         .atoms
         .iter()
         .enumerate()
-        .filter(|(i, _)| !site_atoms.contains(i))
+        .filter(|(i, _)| !site_atoms.contains(i) && !extra_guanidine_ns.contains(i))
         .map(|(_, a)| a.charge as f64)
         .sum();
+
+    let mut atoms_to_remove: BTreeSet<usize> = BTreeSet::new();
+    let mut apply_charge_change = |atom_idx: usize, new_charge: i32| {
+        let old_charge = out.atoms[atom_idx].charge;
+        let delta = new_charge - old_charge;
+        out.atoms[atom_idx].charge = new_charge;
+        if delta == 0 {
+            return;
+        }
+        if let Some(h) = out.atoms[atom_idx].explicit_num_hydrogens {
+            out.atoms[atom_idx].explicit_num_hydrogens = Some((h + delta).max(0));
+        }
+        if delta < 0 {
+            let imp_h = val.implicit_h_counts.get(atom_idx).copied().unwrap_or(0) as usize;
+            let need_drop = (-delta) as usize;
+            if need_drop > imp_h {
+                let mut to_remove = need_drop - imp_h;
+                for &(nb, _, _) in &adj[atom_idx] {
+                    if to_remove == 0 {
+                        break;
+                    }
+                    if mol.atoms[nb].z == 1 && adj[nb].len() == 1 && atoms_to_remove.insert(nb) {
+                        to_remove -= 1;
+                    }
+                }
+            }
+        }
+    };
+
     for s in &sites {
-        out.atoms[s.atom_idx].charge = if s.is_acid {
+        let new_charge = if s.is_acid {
             if ph > s.pka { -1 } else { 0 }
         } else if ph < s.pka {
             1
         } else {
             0
         };
+        apply_charge_change(s.atom_idx, new_charge);
+    }
+    for &other_n in &extra_guanidine_ns {
+        apply_charge_change(other_n, 0);
+    }
+
+    if !atoms_to_remove.is_empty() {
+        let mut old_to_new: Vec<Option<usize>> = vec![None; out.atoms.len()];
+        let mut new_atoms = Vec::with_capacity(out.atoms.len() - atoms_to_remove.len());
+        for (old_i, atom) in out.atoms.into_iter().enumerate() {
+            if !atoms_to_remove.contains(&old_i) {
+                old_to_new[old_i] = Some(new_atoms.len());
+                new_atoms.push(atom);
+            }
+        }
+        let mut new_bonds = Vec::with_capacity(out.bonds.len());
+        for mut b in out.bonds.into_iter() {
+            if let (Some(nb), Some(ne)) = (
+                old_to_new.get(b.begin_atom).copied().flatten(),
+                old_to_new.get(b.end_atom).copied().flatten(),
+            ) {
+                b.begin_atom = nb;
+                b.end_atom = ne;
+                new_bonds.push(b);
+            }
+        }
+        out.atoms = new_atoms;
+        out.bonds = new_bonds;
+        for s in &mut sites {
+            if let Some(ni) = old_to_new.get(s.atom_idx).copied().flatten() {
+                s.atom_idx = ni;
+            }
+        }
     }
     let net_charge = perm_charge + net_charge_at_ph(&sites, ph);
     let formal_charge_sum = out.atoms.iter().map(|a| a.charge).sum();
@@ -226,12 +335,26 @@ pub fn enumerate_tautomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String,
             if ox != 2 || !matches!(mol.atoms[x].z, 6 | 7 | 8 | 16) {
                 continue;
             }
+            let x_heavy_deg = adj[x].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
             for &(z, bz, oz) in &adj[y] {
                 if z == x || oz != 1 || !matches!(mol.atoms[z].z, 6 | 7 | 8 | 16) {
                     continue;
                 }
+                let z_heavy_deg = adj[z].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
+                // Skip degenerate identity swaps (e.g. carboxylic acids, symmetric amidines)
+                if mol.atoms[x].z == mol.atoms[z].z && x_heavy_deg == 1 && z_heavy_deg == 1 {
+                    continue;
+                }
                 let zh = val.implicit_h_counts.get(z).copied().unwrap_or(0);
-                if zh < 1 {
+                let exp_h_bond = if zh == 0 {
+                    adj[z]
+                        .iter()
+                        .find(|&&(nb, _, o)| o == 1 && mol.atoms[nb].z == 1 && adj[nb].len() == 1)
+                        .map(|&(nb, bi, _)| (nb, bi))
+                } else {
+                    None
+                };
+                if zh < 1 && exp_h_bond.is_none() {
                     continue;
                 }
                 // Avoid breaking a benzene-like aromatic C-C unless heteroatom involved
@@ -241,6 +364,25 @@ pub fn enumerate_tautomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String,
                 let mut cand = mol.clone();
                 cand.bonds[bx].order = 1;
                 cand.bonds[bz].order = 2;
+                if let Some((h_atom, h_bi)) = exp_h_bond {
+                    if cand.bonds[h_bi].begin_atom == z {
+                        cand.bonds[h_bi].begin_atom = x;
+                    } else if cand.bonds[h_bi].end_atom == z {
+                        cand.bonds[h_bi].end_atom = x;
+                    }
+                    let dx = cand.atoms[h_atom].x - cand.atoms[z].x;
+                    let dy = cand.atoms[h_atom].y - cand.atoms[z].y;
+                    let dz = cand.atoms[h_atom].z_coord - cand.atoms[z].z_coord;
+                    cand.atoms[h_atom].x = cand.atoms[x].x + dx;
+                    cand.atoms[h_atom].y = cand.atoms[x].y + dy;
+                    cand.atoms[h_atom].z_coord = cand.atoms[x].z_coord + dz;
+                }
+                if let Some(h) = cand.atoms[z].explicit_num_hydrogens {
+                    cand.atoms[z].explicit_num_hydrogens = Some((h - 1).max(0));
+                }
+                if let Some(h) = cand.atoms[x].explicit_num_hydrogens {
+                    cand.atoms[x].explicit_num_hydrogens = Some(h + 1);
+                }
                 let sig = bond_signature(&cand);
                 if seen.insert(sig) {
                     if results.len() >= max_count.max(1) {
@@ -267,77 +409,346 @@ pub fn enumerate_tautomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String,
 // 3. Stereoisomer Enumerator (2^n Tetrahedral Centers)
 // ============================================================================
 
-/// Atom at the narrow (stereo-defining) end of a wedge/hash bond.
+/// Atom at the narrow (stereo-defining) end of a wedge/hash/bold/hollow-wedge bond.
 fn wedge_root(b: &crate::ChemBond) -> Option<usize> {
     match b.display {
-        BondDisplay::WedgeBegin | BondDisplay::WedgedHashBegin => Some(b.begin_atom),
-        BondDisplay::WedgeEnd | BondDisplay::WedgedHashEnd => Some(b.end_atom),
+        BondDisplay::WedgeBegin
+        | BondDisplay::WedgedHashBegin
+        | BondDisplay::HollowWedgeBegin
+        | BondDisplay::Bold
+        | BondDisplay::Hash => Some(b.begin_atom),
+        BondDisplay::WedgeEnd | BondDisplay::WedgedHashEnd | BondDisplay::HollowWedgeEnd => {
+            Some(b.end_atom)
+        }
         _ => None,
     }
 }
 
-/// Enumerates tetrahedral stereoisomers by toggling wedged/hashed stereo bonds at perceived
-/// stereocenters (capped at `max_count`, typically 8–16).
+fn is_stereo_bond_at(b: &crate::ChemBond, ai: usize) -> bool {
+    match b.display {
+        BondDisplay::WedgeBegin
+        | BondDisplay::WedgedHashBegin
+        | BondDisplay::HollowWedgeBegin => b.begin_atom == ai,
+        BondDisplay::WedgeEnd | BondDisplay::WedgedHashEnd | BondDisplay::HollowWedgeEnd => {
+            b.end_atom == ai
+        }
+        BondDisplay::Bold | BondDisplay::Hash => b.begin_atom == ai || b.end_atom == ai,
+        _ => false,
+    }
+}
+
+fn flip_stereo_display(display: BondDisplay) -> BondDisplay {
+    match display {
+        BondDisplay::WedgeBegin | BondDisplay::HollowWedgeBegin => BondDisplay::WedgedHashBegin,
+        BondDisplay::WedgedHashBegin => BondDisplay::WedgeBegin,
+        BondDisplay::WedgeEnd | BondDisplay::HollowWedgeEnd => BondDisplay::WedgedHashEnd,
+        BondDisplay::WedgedHashEnd => BondDisplay::WedgeEnd,
+        BondDisplay::Bold => BondDisplay::Hash,
+        BondDisplay::Hash => BondDisplay::Bold,
+        other => other,
+    }
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_unit(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = v3_dot(a, a).sqrt();
+    if n > 1e-8 {
+        Some([a[0] / n, a[1] / n, a[2] / n])
+    } else {
+        None
+    }
+}
+
+fn v3_perp(u: [f64; 3]) -> [f64; 3] {
+    let r = if u[2].abs() < 0.85 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    v3_unit(v3_cross(u, r)).unwrap_or([1.0, 0.0, 0.0])
+}
+
+/// Returns `Some(branch_atoms)` if `(center, nb)` is a non-ring substituent edge,
+/// or `None` if `nb` lies on a ring containing `center`.
+fn non_ring_branch(
+    adj: &[Vec<(usize, usize, i32)>],
+    center: usize,
+    nb: usize,
+) -> Option<Vec<usize>> {
+    let mut visited = vec![false; adj.len()];
+    visited[nb] = true;
+    let mut stack = vec![nb];
+    let mut branch = vec![nb];
+    while let Some(u) = stack.pop() {
+        for &(v, _, _) in &adj[u] {
+            if u == nb && v == center {
+                continue;
+            }
+            if v == center {
+                return None;
+            }
+            if !visited[v] {
+                visited[v] = true;
+                stack.push(v);
+                branch.push(v);
+            }
+        }
+    }
+    Some(branch)
+}
+
+fn rotate_180_around_axis(
+    mol: &mut ChemMolecule,
+    atoms: &[usize],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) {
+    for &idx in atoms {
+        let p = [mol.atoms[idx].x, mol.atoms[idx].y, mol.atoms[idx].z_coord];
+        let rel = v3_sub(p, origin);
+        let proj = v3_dot(rel, axis);
+        let rot = v3_sub(v3_scale(axis, 2.0 * proj), rel);
+        let np = v3_add(origin, rot);
+        mol.atoms[idx].x = np[0];
+        mol.atoms[idx].y = np[1];
+        mol.atoms[idx].z_coord = np[2];
+    }
+}
+
+fn invert_3d_stereocenter(
+    mol: &mut ChemMolecule,
+    ai: usize,
+    adj: &[Vec<(usize, usize, i32)>],
+    all_centers: &BTreeSet<usize>,
+    single_center_mol: bool,
+) {
+    let nbrs: Vec<usize> = adj[ai].iter().map(|&(nb, _, _)| nb).collect();
+    let deg = nbrs.len();
+    if deg < 3 {
+        return;
+    }
+    let pos_of = |m: &ChemMolecule, idx: usize| [m.atoms[idx].x, m.atoms[idx].y, m.atoms[idx].z_coord];
+    let c = pos_of(mol, ai);
+
+    let mut non_ring: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+    let mut ring_nbrs: Vec<usize> = Vec::new();
+    for &nb in &nbrs {
+        if let Some(branch) = non_ring_branch(adj, ai, nb) {
+            let has_other_center = branch.iter().any(|idx| all_centers.contains(idx));
+            non_ring.push((nb, branch, has_other_center));
+        } else {
+            ring_nbrs.push(nb);
+        }
+    }
+    non_ring.sort_by_key(|(_, b, has_c)| (*has_c, b.len()));
+
+    if non_ring.len() >= 2 {
+        let (nb0, ref br0, _) = non_ring[0];
+        let (nb1, ref br1, _) = non_ring[1];
+        let Some(u0) = v3_unit(v3_sub(pos_of(mol, nb0), c)) else {
+            return;
+        };
+        let Some(u1) = v3_unit(v3_sub(pos_of(mol, nb1), c)) else {
+            return;
+        };
+        // Proper 180° rotation around bisector swaps u0 <-> u1 without inverting any centers inside br0/br1
+        let axis = v3_unit(v3_add(u0, u1)).unwrap_or_else(|| v3_perp(u0));
+        rotate_180_around_axis(mol, br0, c, axis);
+        rotate_180_around_axis(mol, br1, c, axis);
+    } else if non_ring.len() == 1 {
+        let (nb0, ref br0, _) = non_ring[0];
+        if deg == 3 && ring_nbrs.len() >= 2 {
+            let u1 = v3_sub(pos_of(mol, ring_nbrs[0]), c);
+            let u2 = v3_sub(pos_of(mol, ring_nbrs[1]), c);
+            let Some(n_hat) = v3_unit(v3_cross(u1, u2)) else {
+                return;
+            };
+            let Some(u0) = v3_unit(v3_sub(pos_of(mol, nb0), c)) else {
+                return;
+            };
+            let u_par = v3_sub(u0, v3_scale(n_hat, v3_dot(u0, n_hat)));
+            let axis = v3_unit(u_par)
+                .or_else(|| v3_unit(u1))
+                .unwrap_or_else(|| v3_perp(n_hat));
+            rotate_180_around_axis(mol, br0, c, axis);
+        } else if deg >= 4 && ring_nbrs.len() >= 3 {
+            let r1 = pos_of(mol, ring_nbrs[0]);
+            let r2 = pos_of(mol, ring_nbrs[1]);
+            let r3 = pos_of(mol, ring_nbrs[2]);
+            let Some(n_hat) = v3_unit(v3_cross(v3_sub(r2, r1), v3_sub(r3, r1))) else {
+                return;
+            };
+            let h = v3_dot(v3_sub(c, r1), n_hat);
+            let c_new = v3_sub(c, v3_scale(n_hat, 2.0 * h));
+            let Some(u0) = v3_unit(v3_sub(pos_of(mol, nb0), c)) else {
+                return;
+            };
+            let u_par = v3_sub(u0, v3_scale(n_hat, v3_dot(u0, n_hat)));
+            let axis = v3_unit(u_par)
+                .or_else(|| v3_unit(v3_sub(r2, r1)))
+                .unwrap_or_else(|| v3_perp(n_hat));
+            rotate_180_around_axis(mol, br0, c, axis);
+            let shift = v3_sub(c_new, c);
+            for &idx in br0 {
+                mol.atoms[idx].x += shift[0];
+                mol.atoms[idx].y += shift[1];
+                mol.atoms[idx].z_coord += shift[2];
+            }
+            mol.atoms[ai].x = c_new[0];
+            mol.atoms[ai].y = c_new[1];
+            mol.atoms[ai].z_coord = c_new[2];
+        }
+    } else if deg == 3 && ring_nbrs.len() >= 3 {
+        let r1 = pos_of(mol, ring_nbrs[0]);
+        let r2 = pos_of(mol, ring_nbrs[1]);
+        let r3 = pos_of(mol, ring_nbrs[2]);
+        if let Some(n_hat) = v3_unit(v3_cross(v3_sub(r2, r1), v3_sub(r3, r1))) {
+            let h = v3_dot(v3_sub(c, r1), n_hat);
+            let c_new = v3_sub(c, v3_scale(n_hat, 2.0 * h));
+            mol.atoms[ai].x = c_new[0];
+            mol.atoms[ai].y = c_new[1];
+            mol.atoms[ai].z_coord = c_new[2];
+        }
+    } else if single_center_mol {
+        for a in &mut mol.atoms {
+            a.z_coord = -a.z_coord;
+        }
+    }
+}
+
+/// Enumerates tetrahedral stereoisomers by inverting stereo bonds (2D) or 3D substituent geometry
+/// at perceived stereocenters (capped at `max_count`, typically 8–16).
 pub fn enumerate_stereoisomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String, ChemMolecule)> {
     let stereo = perceive_stereochemistry(mol);
     let n = mol.atoms.len();
     let adj = build_adj(mol);
 
-    // Collect one representative exocyclic/terminal bond per tetrahedral center
-    let mut center_bonds: Vec<(usize, usize)> = Vec::new();
+    let mut center_list: Vec<usize> = Vec::new();
     for (&ai, &code) in &stereo.atom_stereo {
-        if code >= 2 && ai < n {
-            // Prefer an existing stereo bond, otherwise first single bond from center
-            // (a wedge rooted at a neighbouring center belongs to that center, not this one)
-            let chosen = adj[ai]
-                .iter()
-                .find(|&&(_, bi, _)| wedge_root(&mol.bonds[bi]) == Some(ai))
-                .or_else(|| adj[ai].iter().find(|&&(_, bi, o)| o == 1 && wedge_root(&mol.bonds[bi]).is_none()))
-                .or_else(|| adj[ai].iter().find(|&&(_, _, o)| o == 1))
-                .map(|&(_, bi, _)| bi);
-            if let Some(bi) = chosen {
-                if !center_bonds.iter().any(|&(_, b)| b == bi) {
-                    center_bonds.push((ai, bi));
+        if code >= 2 && ai < n && !center_list.contains(&ai) {
+            center_list.push(ai);
+        }
+    }
+    // Fallback (2D): also include any explicitly stereo-marked bond's root not yet in `center_list`
+    if !mol.has_3d_coords {
+        for b in &mol.bonds {
+            if let Some(root) = wedge_root(b) {
+                if root < n && !center_list.contains(&root) {
+                    center_list.push(root);
                 }
             }
         }
     }
-    // Fallback: also include any explicitly wedged/hashed bond not yet in `center_bonds`
-    for (bi, b) in mol.bonds.iter().enumerate() {
-        // Root at the narrow end; one toggled bond per center, else toggles would contradict.
-        if let Some(root) = wedge_root(b) {
-            if root < n && !center_bonds.iter().any(|&(c, existing)| existing == bi || c == root) {
-                center_bonds.push((root, bi));
-            }
+
+    let center_set: BTreeSet<usize> = center_list.iter().copied().collect();
+    // For each center: (atom_idx, all stereo bonds rooted at atom_idx, optional fallback single bond)
+    let mut center_entries: Vec<(usize, Vec<usize>, Option<usize>)> = Vec::new();
+    for &ai in &center_list {
+        let stereo_bonds: Vec<usize> = adj[ai]
+            .iter()
+            .filter(|&&(nb, bi, _)| {
+                let b = &mol.bonds[bi];
+                if !is_stereo_bond_at(b, ai) {
+                    return false;
+                }
+                // Avoid double-flipping a Bold/Hash bond shared directly between two stereocenters
+                if matches!(b.display, BondDisplay::Bold | BondDisplay::Hash)
+                    && center_set.contains(&nb)
+                {
+                    b.begin_atom == ai
+                } else {
+                    true
+                }
+            })
+            .map(|&(_, bi, _)| bi)
+            .collect();
+        let fallback_bond = if stereo_bonds.is_empty() {
+            adj[ai]
+                .iter()
+                .find(|&&(_, bi, o)| o == 1 && wedge_root(&mol.bonds[bi]).is_none())
+                .or_else(|| adj[ai].iter().find(|&&(_, _, o)| o == 1))
+                .map(|&(_, bi, _)| bi)
+        } else {
+            None
+        };
+        if mol.has_3d_coords || !stereo_bonds.is_empty() || fallback_bond.is_some() {
+            center_entries.push((ai, stereo_bonds, fallback_bond));
         }
     }
 
-    if center_bonds.is_empty() {
+    if center_entries.is_empty() {
         return vec![("Achiral / No stereocenters detected".to_string(), mol.clone())];
     }
 
-    let k = center_bonds.len().min(4); // up to 16 stereoisomers
+    let k = center_entries.len().min(4); // up to 16 stereoisomers
     let total = (1usize << k).min(max_count.max(1));
+    let active_centers: BTreeSet<usize> = center_entries.iter().take(k).map(|&(ai, _, _)| ai).collect();
     let mut out = Vec::with_capacity(total);
     for mask in 0..total {
         let mut iso = mol.clone();
         let mut tags = Vec::new();
         for bit in 0..k {
-            let (ai, bi) = center_bonds[bit];
-            let is_wedge = ((mask >> bit) & 1) == 0;
-            let b = &mut iso.bonds[bi];
-            if b.begin_atom == ai {
-                b.display = if is_wedge { BondDisplay::WedgeBegin } else { BondDisplay::WedgedHashBegin };
-            } else {
-                b.display = if is_wedge { BondDisplay::WedgeEnd } else { BondDisplay::WedgedHashEnd };
+            let (ai, ref stereo_bonds, fallback_bond) = center_entries[bit];
+            let flip = ((mask >> bit) & 1) == 1;
+            if mol.has_3d_coords {
+                if flip {
+                    invert_3d_stereocenter(&mut iso, ai, &adj, &active_centers, k == 1);
+                    for &bi in stereo_bonds {
+                        iso.bonds[bi].display = flip_stereo_display(iso.bonds[bi].display);
+                    }
+                }
+            } else if !stereo_bonds.is_empty() {
+                if flip {
+                    for &bi in stereo_bonds {
+                        iso.bonds[bi].display = flip_stereo_display(iso.bonds[bi].display);
+                    }
+                }
+            } else if let Some(bi) = fallback_bond {
+                let b = &mut iso.bonds[bi];
+                if b.begin_atom == ai {
+                    b.display = if !flip {
+                        BondDisplay::WedgeBegin
+                    } else {
+                        BondDisplay::WedgedHashBegin
+                    };
+                } else {
+                    b.display = if !flip {
+                        BondDisplay::WedgeEnd
+                    } else {
+                        BondDisplay::WedgedHashEnd
+                    };
+                }
             }
-            tags.push(format!("C{}:{}", ai + 1, if is_wedge { "▲" } else { "┄" }));
+            tags.push(format!("C{}:{}", ai + 1, if !flip { "▲" } else { "┄" }));
         }
         let st = perceive_stereochemistry(&iso);
-        let rs_tags: Vec<String> = center_bonds
+        let rs_tags: Vec<String> = center_entries
             .iter()
             .take(k)
-            .filter_map(|&(ai, _)| match st.atom_stereo.get(&ai).copied() {
+            .filter_map(|&(ai, _, _)| match st.atom_stereo.get(&ai).copied() {
                 Some(2) => Some(format!("{}(R)", ai + 1)),
                 Some(3) => Some(format!("{}(S)", ai + 1)),
                 Some(4) => Some(format!("{}(r)", ai + 1)),
@@ -371,6 +782,7 @@ pub struct ResonanceContributor {
 pub fn enumerate_resonance_structures(mol: &ChemMolecule, max_count: usize) -> Vec<ResonanceContributor> {
     let n = mol.atoms.len();
     let adj = build_adj(mol);
+    let val = CcVal::compute(mol);
     let mut seen = BTreeSet::new();
     seen.insert(bond_signature(mol));
 
@@ -424,8 +836,28 @@ pub fn enumerate_resonance_structures(mol: &ChemMolecule, max_count: usize) -> V
                     continue;
                 }
                 let don_no_mult = adj[don].iter().all(|&(_, _, o)| o == 1);
-                let can_donate = mol.atoms[don].charge < 0
-                    || (matches!(mol.atoms[don].z, 7 | 8 | 16) && mol.atoms[don].charge == 0 && don_no_mult);
+                let don_z = mol.atoms[don].z;
+                let don_chg = mol.atoms[don].charge;
+                let don_total_bonds = val.sbo[don] + i32::from(val.implicit_h_counts[don]);
+                let don_has_anion_lp = if don_chg < 0 {
+                    let (val_e, max_bo) = match don_z {
+                        6 => (4, 4),
+                        7 => (5, 4),
+                        8 => (6, 3),
+                        9 => (7, 2),
+                        15 => (5, 5),
+                        16 => (6, 6),
+                        17 | 35 | 53 => (7, 2),
+                        _ => (0, 0),
+                    };
+                    let non_bonding_e =
+                        val_e - don_chg - don_total_bonds - mol.atoms[don].radical_electrons();
+                    max_bo > 0 && don_total_bonds < max_bo && non_bonding_e >= 2
+                } else {
+                    false
+                };
+                let can_donate = don_has_anion_lp
+                    || (matches!(don_z, 7 | 8 | 16) && don_chg == 0 && don_no_mult);
                 if can_donate {
                     let mut cand = mol.clone();
                     cand.bonds[bd].order = 2;
@@ -463,9 +895,11 @@ pub fn enumerate_resonance_structures(mol: &ChemMolecule, max_count: usize) -> V
         crate::dekekulize_aromatic_bonds(&mut base_dek);
         for &ban_bi in &arom_dbl_bonds {
             let mut kek = base_dek.clone();
-            // Force one previously-double aromatic bond to single, then find a valid Kekulé matching
-            kek.bonds[ban_bi].order = 1;
-            if crate::kekulize_aromatic_bonds(&mut kek) && seen.insert(bond_signature(&kek)) {
+            // Forbid one previously-double aromatic bond from being double while keeping order == 6
+            // so aromatic valence perception remains intact during constrained re-kekulization.
+            if crate::kekulize_aromatic_bonds_excluding(&mut kek, Some(ban_bi))
+                && seen.insert(bond_signature(&kek))
+            {
                 out.push(ResonanceContributor {
                     description: "Alternate Kekulé aromatic contributor".to_string(),
                     weight_score: score_mol(&kek),
@@ -515,6 +949,11 @@ pub fn apply_electron_push_arrow(
         } else {
             // Lone pair from `from_atom` forms a π-bond with `to_atom`: A-B -> A(+)=B(-)
             // If `to_atom` has an adjacent π-bond, push that π-bond out to maintain octet!
+            if matches!(out.atoms[from_atom].z, 1 | 225 | 226)
+                || matches!(out.atoms[to_atom].z, 1 | 225 | 226)
+            {
+                return Err("Cannot form a multiple bond to hydrogen".to_string());
+            }
             out.bonds[bi].order += 1;
             out.atoms[from_atom].charge += 1;
             let adj_pi = out.bonds.iter().enumerate().find(|&(k, b)| {
@@ -537,7 +976,7 @@ pub fn apply_electron_push_arrow(
     }
 
     // Case B: Nucleophilic attack between two non-bonded atoms (`from_atom` attacks `to_atom`)
-    let next_id = out.bonds.iter().map(|b| b.id).max().unwrap_or(100) + 1;
+    let next_id = out.bonds.iter().map(|b| b.id).max().unwrap_or(100).saturating_add(1);
     out.add_bond(next_id, from_atom, to_atom, 1, BondDisplay::Solid);
     out.atoms[from_atom].charge += 1;
     // If electrophile `to_atom` has a π-bond (e.g. C=O), break it onto its partner!
@@ -646,5 +1085,247 @@ mod tests {
         assert_eq!(pushed.atoms[1].charge, 1);
         assert_eq!(pushed.atoms[2].charge, -1);
         assert!(msg.contains("π-electrons"));
+    }
+
+    #[test]
+    fn test_ionizable_sites_sulfonamide_azide_quaternary_aniline_and_guanidine() {
+        // 1. Tertiary sulfonamide Me-S(=O)(=O)-N(Me)2 must NOT be detected as Aliphatic Amine
+        let mut tert_sulf = ChemMolecule::new();
+        for (id, z) in [(1, 6), (2, 16), (3, 8), (4, 8), (5, 7), (6, 6), (7, 6)] {
+            tert_sulf.add_atom(ChemAtom::new(id, z));
+        }
+        tert_sulf.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        tert_sulf.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        tert_sulf.add_bond(12, 1, 3, 2, BondDisplay::Solid);
+        tert_sulf.add_bond(13, 1, 4, 1, BondDisplay::Solid);
+        tert_sulf.add_bond(14, 4, 5, 1, BondDisplay::Solid);
+        tert_sulf.add_bond(15, 4, 6, 1, BondDisplay::Solid);
+        assert!(detect_ionizable_sites(&tert_sulf).is_empty(), "Tertiary sulfonamide is non-ionizable");
+
+        // 2. Anionic sulfonamide Me-S(=O)(=O)-[N-]-Me is detected as acidic Sulfonamide, not Amine
+        let mut an_sulf = ChemMolecule::new();
+        for (id, z) in [(1, 6), (2, 16), (3, 8), (4, 8), (5, 7), (6, 6)] {
+            let mut a = ChemAtom::new(id, z);
+            if id == 5 {
+                a.charge = -1;
+            }
+            an_sulf.add_atom(a);
+        }
+        an_sulf.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        an_sulf.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        an_sulf.add_bond(12, 1, 3, 2, BondDisplay::Solid);
+        an_sulf.add_bond(13, 1, 4, 1, BondDisplay::Solid);
+        an_sulf.add_bond(14, 4, 5, 1, BondDisplay::Solid);
+        let an_sites = detect_ionizable_sites(&an_sulf);
+        assert_eq!(an_sites.len(), 1);
+        assert_eq!(an_sites[0].label, "Sulfonamide");
+        assert!(an_sites[0].is_acid);
+
+        // 3. Organic azide Me-N=[N+]=[N-] has no ionizable amine sites
+        let mut azide = ChemMolecule::new();
+        azide.add_atom(ChemAtom::new(1, 6));
+        azide.add_atom(ChemAtom::new(2, 7));
+        let mut n2 = ChemAtom::new(3, 7);
+        n2.charge = 1;
+        azide.add_atom(n2);
+        let mut n3 = ChemAtom::new(4, 7);
+        n3.charge = -1;
+        azide.add_atom(n3);
+        azide.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        azide.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        azide.add_bond(12, 2, 3, 2, BondDisplay::Solid);
+        assert!(detect_ionizable_sites(&azide).is_empty(), "Azide must be excluded");
+
+        // 4. Quaternary anilinium Ph-[N+](Me)3 must keep +1 charge at high pH
+        let mut q_anil = ChemMolecule::new();
+        for i in 0..6 {
+            q_anil.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        let mut qn = ChemAtom::new(7, 7);
+        qn.charge = 1;
+        q_anil.add_atom(qn);
+        for i in 0..3 {
+            q_anil.add_atom(ChemAtom::new(8 + i, 6));
+        }
+        for i in 0..6 {
+            let ord = if i % 2 == 0 { 2 } else { 1 };
+            q_anil.add_bond(10 + i as u32, i, (i + 1) % 6, ord, BondDisplay::Solid);
+        }
+        q_anil.add_bond(20, 0, 6, 1, BondDisplay::Solid);
+        q_anil.add_bond(21, 6, 7, 1, BondDisplay::Solid);
+        q_anil.add_bond(22, 6, 8, 1, BondDisplay::Solid);
+        q_anil.add_bond(23, 6, 9, 1, BondDisplay::Solid);
+        assert!(detect_ionizable_sites(&q_anil).is_empty(), "Quaternary anilinium is not titratable");
+        let q_res = compute_microspecies_at_ph(&q_anil, 12.0);
+        assert_eq!(q_res.molecule.atoms[6].charge, 1);
+        assert_eq!(q_res.formal_charge_sum, 1);
+
+        // 5. Drawn protonated guanidine Me-NH-C(=[NH2+])-NH2 must select the [NH2+] site and not double-charge
+        let mut guan = ChemMolecule::new();
+        guan.add_atom(ChemAtom::new(1, 6)); // Me
+        guan.add_atom(ChemAtom::new(2, 7)); // -NH- (idx 1)
+        guan.add_atom(ChemAtom::new(3, 6)); // C (idx 2)
+        let mut nh2p = ChemAtom::new(4, 7);
+        nh2p.charge = 1;
+        guan.add_atom(nh2p); // =[NH2+] (idx 3)
+        guan.add_atom(ChemAtom::new(5, 7)); // -NH2 (idx 4)
+        guan.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        guan.add_bond(11, 1, 2, 1, BondDisplay::Solid);
+        guan.add_bond(12, 2, 3, 2, BondDisplay::Solid);
+        guan.add_bond(13, 2, 4, 1, BondDisplay::Solid);
+        let g7 = compute_microspecies_at_ph(&guan, 7.4);
+        assert_eq!(g7.sites.len(), 1);
+        assert_eq!(g7.sites[0].atom_idx, 3);
+        assert_eq!(g7.formal_charge_sum, 1);
+        let g14 = compute_microspecies_at_ph(&guan, 14.0);
+        assert_eq!(g14.formal_charge_sum, 0);
+
+        // 6. Explicit H removal on deprotonation and explicit_num_hydrogens adjustment
+        let mut acoh = ChemMolecule::new();
+        acoh.add_atom(ChemAtom::new(1, 6)); // CH3
+        acoh.add_atom(ChemAtom::new(2, 6)); // C=O
+        acoh.add_atom(ChemAtom::new(3, 8)); // =O
+        let mut oh = ChemAtom::new(4, 8);
+        oh.explicit_num_hydrogens = Some(1);
+        acoh.add_atom(oh); // -O-H
+        acoh.add_atom(ChemAtom::new(5, 1)); // explicit H
+        acoh.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        acoh.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        acoh.add_bond(12, 1, 3, 1, BondDisplay::Solid);
+        acoh.add_bond(13, 3, 4, 1, BondDisplay::Solid);
+        let ac_phys = compute_microspecies_at_ph(&acoh, 7.4);
+        assert_eq!(ac_phys.molecule.atoms.len(), 4, "Explicit acidic H should be removed on deprotonation");
+        assert_eq!(ac_phys.molecule.atoms[3].charge, -1);
+        assert_eq!(ac_phys.molecule.atoms[3].explicit_num_hydrogens, Some(0));
+    }
+
+    #[test]
+    fn test_tautomers_explicit_h_and_skip_degenerate() {
+        // Carboxylic acid: R-C(=O)-OH must NOT generate a degenerate O=C-OH <-> HO-C=O swap
+        let mut acoh = ChemMolecule::new();
+        acoh.add_atom(ChemAtom::new(1, 6));
+        acoh.add_atom(ChemAtom::new(2, 6));
+        acoh.add_atom(ChemAtom::new(3, 8));
+        acoh.add_atom(ChemAtom::new(4, 8));
+        acoh.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        acoh.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        acoh.add_bond(12, 1, 3, 1, BondDisplay::Solid);
+        let ac_tauts = enumerate_tautomers(&acoh, 8);
+        // Should only contain input + ketene-diol enol from CH3, NOT an O<->O identity swap
+        assert!(
+            !ac_tauts.iter().any(|(desc, _)| desc == "1,3-Prototropic tautomer"),
+            "Must skip degenerate carboxylic O<->O identity swap: {:?}",
+            ac_tauts.iter().map(|(d, _)| d).collect::<Vec<_>>()
+        );
+
+        // Acetone with explicit H atoms on alpha-carbon (implicit_h == 0) must still shift an explicit H
+        let mut ace = ChemMolecule::new();
+        let mut c0 = ChemAtom::new(1, 6);
+        c0.explicit_num_hydrogens = Some(3);
+        ace.add_atom(c0); // CH3 with 3 explicit H
+        ace.add_atom(ChemAtom::new(2, 6)); // C=O
+        let mut o2 = ChemAtom::new(3, 8);
+        o2.explicit_num_hydrogens = Some(0);
+        ace.add_atom(o2); // =O
+        ace.add_atom(ChemAtom::new(4, 6)); // C(CH3) without H
+        ace.atoms[3].explicit_num_hydrogens = Some(0);
+        ace.add_atom(ChemAtom::new(5, 1)); // explicit H1
+        ace.add_atom(ChemAtom::new(6, 1)); // explicit H2
+        ace.add_atom(ChemAtom::new(7, 1)); // explicit H3
+        ace.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        ace.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        ace.add_bond(12, 1, 3, 1, BondDisplay::Solid);
+        ace.add_bond(13, 0, 4, 1, BondDisplay::Solid);
+        ace.add_bond(14, 0, 5, 1, BondDisplay::Solid);
+        ace.add_bond(15, 0, 6, 1, BondDisplay::Solid);
+        let tauts = enumerate_tautomers(&ace, 6);
+        assert_eq!(tauts.len(), 2, "Explicit-H alpha-carbon must produce enol tautomer");
+        let enol = &tauts[1].1;
+        assert_eq!(enol.atoms[0].explicit_num_hydrogens, Some(2));
+        assert_eq!(enol.atoms[2].explicit_num_hydrogens, Some(1));
+        assert!(
+            enol.bonds.iter().any(|b| (b.begin_atom == 2 && b.end_atom >= 4) || (b.end_atom == 2 && b.begin_atom >= 4)),
+            "Explicit H bond must have shifted to oxygen"
+        );
+    }
+
+    #[test]
+    fn test_stereoisomers_2d_multi_wedge_hollow_bold_and_3d_inversion() {
+        // 1. 2D chiral CHBrClF with BOTH HollowWedgeBegin (Br) and WedgedHashBegin (H) rooted at C
+        let mut m2d = ChemMolecule::new();
+        let mut c = ChemAtom::new(1, 6); c.x = 0.0; c.y = 0.0;
+        let mut br = ChemAtom::new(2, 35); br.x = 14.0; br.y = 0.0;
+        let mut cl = ChemAtom::new(3, 17); cl.x = -7.0; cl.y = 12.0;
+        let mut f = ChemAtom::new(4, 9); f.x = -7.0; f.y = -12.0;
+        let mut h = ChemAtom::new(5, 1); h.x = 10.0; h.y = -10.0;
+        m2d.add_atom(c); m2d.add_atom(br); m2d.add_atom(cl); m2d.add_atom(f); m2d.add_atom(h);
+        m2d.add_bond(10, 0, 1, 1, BondDisplay::HollowWedgeBegin);
+        m2d.add_bond(11, 0, 2, 1, BondDisplay::Solid);
+        m2d.add_bond(12, 0, 3, 1, BondDisplay::Solid);
+        m2d.add_bond(13, 0, 4, 1, BondDisplay::WedgedHashBegin);
+
+        let isos_2d = enumerate_stereoisomers(&m2d, 4);
+        assert_eq!(isos_2d.len(), 2);
+        let c0 = perceive_stereochemistry(&isos_2d[0].1).atom_stereo.get(&0).copied();
+        let c1 = perceive_stereochemistry(&isos_2d[1].1).atom_stereo.get(&0).copied();
+        assert!(matches!((c0, c1), (Some(2), Some(3)) | (Some(3), Some(2))), "Got ({c0:?}, {c1:?})");
+        assert_eq!(isos_2d[1].1.bonds[0].display, BondDisplay::WedgedHashBegin);
+        assert_eq!(isos_2d[1].1.bonds[3].display, BondDisplay::WedgeBegin);
+
+        // 2. 2D chiral CHBrClF with Bold stereo bond
+        let mut m_bold = m2d.clone();
+        m_bold.bonds[0].display = BondDisplay::Bold;
+        m_bold.bonds[3].display = BondDisplay::Solid;
+        let isos_bold = enumerate_stereoisomers(&m_bold, 4);
+        assert_eq!(isos_bold.len(), 2);
+        assert_eq!(isos_bold[1].1.bonds[0].display, BondDisplay::Hash);
+        let b0 = perceive_stereochemistry(&isos_bold[0].1).atom_stereo.get(&0).copied();
+        let b1 = perceive_stereochemistry(&isos_bold[1].1).atom_stereo.get(&0).copied();
+        assert!(matches!((b0, b1), (Some(2), Some(3)) | (Some(3), Some(2))), "Got ({b0:?}, {b1:?})");
+
+        // 3. 3D chiral CHBrClF must invert 3D coordinates to genuine opposite R/S
+        let mut m3d = ChemMolecule::new();
+        m3d.has_3d_coords = true;
+        let mut c = ChemAtom::new(1, 6); c.x = 0.0; c.y = 0.0; c.z_coord = 0.0;
+        let mut br = ChemAtom::new(2, 35); br.x = 10.0; br.y = 10.0; br.z_coord = 10.0;
+        let mut cl = ChemAtom::new(3, 17); cl.x = 10.0; cl.y = -10.0; cl.z_coord = -10.0;
+        let mut f = ChemAtom::new(4, 9); f.x = -10.0; f.y = 10.0; f.z_coord = -10.0;
+        let mut h = ChemAtom::new(5, 1); h.x = -10.0; h.y = -10.0; h.z_coord = 10.0;
+        m3d.add_atom(c); m3d.add_atom(br); m3d.add_atom(cl); m3d.add_atom(f); m3d.add_atom(h);
+        m3d.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        m3d.add_bond(11, 0, 2, 1, BondDisplay::Solid);
+        m3d.add_bond(12, 0, 3, 1, BondDisplay::Solid);
+        m3d.add_bond(13, 0, 4, 1, BondDisplay::Solid);
+
+        let isos_3d = enumerate_stereoisomers(&m3d, 4);
+        assert_eq!(isos_3d.len(), 2);
+        let r0 = perceive_stereochemistry(&isos_3d[0].1).atom_stereo.get(&0).copied();
+        let r1 = perceive_stereochemistry(&isos_3d[1].1).atom_stereo.get(&0).copied();
+        assert!(matches!((r0, r1), (Some(2), Some(3)) | (Some(3), Some(2))), "3D inversion failed: ({r0:?}, {r1:?})");
+    }
+
+    #[test]
+    fn test_resonance_borate_anion_and_electron_push_hydrogen_guard() {
+        // Saturated borate anion [BH3-]-CH=CH2 has no lone pair on B and must NOT form B=C
+        let mut bor = ChemMolecule::new();
+        let mut b = ChemAtom::new(1, 5);
+        b.charge = -1;
+        bor.add_atom(b);
+        bor.add_atom(ChemAtom::new(2, 6));
+        bor.add_atom(ChemAtom::new(3, 6));
+        bor.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        bor.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        let res = enumerate_resonance_structures(&bor, 6);
+        assert!(
+            res.iter().all(|c| c.molecule.bonds[0].order == 1),
+            "Saturated [BH3-] must not donate a non-existent lone pair into B=C"
+        );
+
+        // Pushing electrons along an O-H single bond must be rejected
+        let mut oh = ChemMolecule::new();
+        oh.add_atom(ChemAtom::new(1, 8));
+        oh.add_atom(ChemAtom::new(2, 1));
+        oh.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        assert!(apply_electron_push_arrow(&oh, 0, 1).is_err());
     }
 }

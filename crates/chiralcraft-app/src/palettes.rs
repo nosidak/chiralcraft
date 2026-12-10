@@ -709,7 +709,12 @@ pub fn show_tools_palette(
     }
 
     // ---- Tear-Off Floating Sub-Palettes (ALL 15 Prime `Other Toolbars` + All 26 `.ctp` Templates) ----
-    let show_mini_flyout = |title: &str, y_pos: f32, items: &[(Tool, &str)], tool: &mut Tool, active_flyout: &mut ActiveFlyout| {
+    let show_mini_flyout = |title: &str,
+                            y_pos: f32,
+                            items: &[(Tool, &str)],
+                            tool: &mut Tool,
+                            active_element_z: &mut Option<i32>,
+                            active_flyout: &mut ActiveFlyout| {
         let mut keep = true;
         egui::Window::new(title)
             .open(&mut keep)
@@ -721,6 +726,7 @@ pub fn show_tools_palette(
                 ui.horizontal_wrapped(|ui| {
                     for &(t, tip) in items {
                         if tool_icon_button(ui, t, *tool == t, false, tip).clicked() {
+                            *active_element_z = None;
                             *tool = t;
                         }
                     }
@@ -744,6 +750,7 @@ pub fn show_tools_palette(
                 (Tool::Fragmentation, "Mass Fragmentation"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::MultipleBonds => show_mini_flyout(
@@ -756,6 +763,7 @@ pub fn show_tools_palette(
                 (Tool::QuadrupleBond, "Quadruple Bond"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::DottedDashed => show_mini_flyout(
@@ -771,6 +779,7 @@ pub fn show_tools_palette(
                 (Tool::WedgeBond, "Wedged Bond"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Arrows => show_mini_flyout(
@@ -784,6 +793,7 @@ pub fn show_tools_palette(
                 (Tool::CurvedArrow, "Curved Mechanism Arrow"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Orbitals => show_mini_flyout(
@@ -795,6 +805,7 @@ pub fn show_tools_palette(
                 (Tool::OrbitalD, "d Orbital"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Shapes => show_mini_flyout(
@@ -806,6 +817,7 @@ pub fn show_tools_palette(
                 (Tool::ShapeLine, "Straight Line"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Brackets => show_mini_flyout(
@@ -817,6 +829,7 @@ pub fn show_tools_palette(
                 (Tool::CurlyBracket, "Curly Braces { }"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::ChemSymbols => show_mini_flyout(
@@ -829,6 +842,7 @@ pub fn show_tools_palette(
                 (Tool::SymbolLonePair, "Lone Pair (:)"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Chains => show_mini_flyout(
@@ -844,6 +858,7 @@ pub fn show_tools_palette(
                 (Tool::Benzene, "Benzene"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Chromatography => show_mini_flyout(
@@ -854,6 +869,7 @@ pub fn show_tools_palette(
                 (Tool::Table, "Data Table"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Fragmentation => show_mini_flyout(
@@ -866,6 +882,7 @@ pub fn show_tools_palette(
                 (Tool::Marquee, "Marquee"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::PenTools => show_mini_flyout(
@@ -877,6 +894,7 @@ pub fn show_tools_palette(
                 (Tool::CurvedArrow, "Curved Mechanism Arrow"),
             ],
             tool,
+            active_element_z,
             active_flyout,
         ),
         ActiveFlyout::Colors => {

@@ -679,7 +679,6 @@ pub fn show_right_studio_dock(
                         ui.weak("Draw a structure for live FT-IR, UV-Vis, HRMS, and NMR previews.");
                         return;
                     };
-                    let ir = predict_ir_spectrum(mol);
                     let uv = predict_uv_vis(mol);
                     let hrms = simulate_hrms(mol, "[M+H]+");
                     ui.strong("HRMS [M+H]+");
@@ -694,7 +693,13 @@ pub fn show_right_studio_dock(
                         Some(qir) => format!("FT-IR ({})", qir.source.label()),
                         None => "Diagnostic FT-IR (Rules)".to_string(),
                     });
-                    let ir_ref = active_quantum_ir.unwrap_or(&ir);
+                    let fallback_ir;
+                    let ir_ref = if let Some(qir) = active_quantum_ir {
+                        qir
+                    } else {
+                        fallback_ir = predict_ir_spectrum(mol);
+                        &fallback_ir
+                    };
                     for b in ir_ref.bands.iter().filter(|b| !b.is_imaginary).take(5) {
                         ui.small(format!(
                             "{:.0} cm^-1 ({}) {}",
@@ -735,6 +740,12 @@ pub fn show_right_studio_dock(
                                 cfg_changed = true;
                             }
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Padding (pt):");
+                        cfg_changed |= ui
+                            .add(egui::Slider::new(&mut export_opts.svg_padding_pt, 8.0..=60.0).fixed_decimals(0))
+                            .changed();
                     });
                     ui.horizontal(|ui| {
                         ui.label("Copy BG:");

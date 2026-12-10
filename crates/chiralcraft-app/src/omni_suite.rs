@@ -9,15 +9,15 @@
 use chiralcraft_chem::{
     analyze_organometallic_complexes, compare_ir_spectra, compute_polymer_metrics, pick_ir_peaks,
     predict_2d_nmr, predict_ir_spectrum, predict_uv_vis, ChemMolecule, CopolymerTopology,
-    IrLineShape, IrPrediction, IrRenderParams, IrYAxis, Nmr2dKind,
+    IrLineShape, IrPrediction, IrRenderParams, IrSpectrumSource, IrYAxis, Nmr2dKind,
 };
 use chiralcraft_doc::{
     boltzmann_selectivity, build_cisplatin, build_ferrocene_sandwich, build_grubbs_core,
     build_pd_pph3_4, build_vaska_complex, build_wilkinson_catalyst, builtin_demo_screening_library,
-    document_to_chemfig_scheme, document_to_tikz, export_screening_sdf, eyring_rate_and_halflife,
-    format_halflife, generate_si_experimental_block, load_screening_library, lookup_lab_reagent,
-    molecule_to_chemfig, EnergyProfile, EnergyState, InteractiveDocument, ScreeningRecord,
-    StoichiometryRow,
+    compute_reagent_amount, document_to_chemfig_scheme, document_to_tikz, export_screening_sdf,
+    eyring_rate_and_halflife, format_halflife, generate_si_experimental_block,
+    load_screening_library, lookup_lab_reagent, molecule_to_chemfig, EnergyProfile, EnergyState,
+    InteractiveDocument, ScreeningRecord, StoichiometryRow,
 };
 use chiralcraft_formats::{molecule_to_smiles, JcampSpectrum};
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
@@ -58,8 +58,10 @@ pub struct OmniSuiteState {
     pub spec_tab: SpecTab,
     pub nmr2d_kind: Nmr2dKind,
     pub highlighted_spec_atoms: Vec<usize>,
+    pub last_spec_mol_sig: String,
     // FT-IR Studio state
     pub ir_engine: IrEngineMode,
+    pub last_ir_engine: IrEngineMode,
     pub ir_render: IrRenderParams,
     pub ir_show_sticks: bool,
     pub ir_show_exp_peaks: bool,
@@ -121,7 +123,9 @@ impl Default for OmniSuiteState {
             spec_tab: SpecTab::FtIr,
             nmr2d_kind: Nmr2dKind::Hsqc,
             highlighted_spec_atoms: Vec::new(),
+            last_spec_mol_sig: String::new(),
             ir_engine: IrEngineMode::RuleBased,
+            last_ir_engine: IrEngineMode::RuleBased,
             ir_render: IrRenderParams::default(),
             ir_show_sticks: true,
             ir_show_exp_peaks: false,
@@ -321,6 +325,36 @@ pub fn render_ir_spectrum_svg(
     svg
 }
 
+/// Returns `true` when `source` matches the selected `IrEngineMode`.
+pub fn ir_source_matches_engine(engine: IrEngineMode, source: &IrSpectrumSource) -> bool {
+    match engine {
+        IrEngineMode::RuleBased => matches!(source, IrSpectrumSource::RuleBased),
+        IrEngineMode::XtbGfn2 => matches!(source, IrSpectrumSource::XtbGfn2),
+        IrEngineMode::XtbGfnFf => matches!(source, IrSpectrumSource::XtbGfnFf),
+        IrEngineMode::QuantumImported => !matches!(source, IrSpectrumSource::RuleBased),
+    }
+}
+
+/// Returns `true` when cached quantum prediction `qp` matches both the selected
+/// `IrEngineMode` backend and the active molecule signature `cur_mol_sig`.
+pub fn quantum_ir_matches_active(
+    engine: IrEngineMode,
+    qp: &IrPrediction,
+    qp_mol_sig: &str,
+    cur_mol_sig: &str,
+) -> bool {
+    if !ir_source_matches_engine(engine, &qp.source) {
+        return false;
+    }
+    match engine {
+        IrEngineMode::RuleBased => false,
+        IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf => {
+            !qp_mol_sig.is_empty() && qp_mol_sig == cur_mol_sig
+        }
+        IrEngineMode::QuantumImported => qp_mol_sig.is_empty() || qp_mol_sig == cur_mol_sig,
+    }
+}
+
 // 1. Multi-Spectroscopy Studio (FT-IR, UV-Vis, 2D NMR)
 pub fn show_spectroscopy_window(
     ctx: &egui::Context,
@@ -331,6 +365,7 @@ pub fn show_spectroscopy_window(
     nist_fetch: &NistIrFetchState,
 ) -> OmniSuiteAction {
     if !state.show_spectroscopy {
+        state.ir_selected_band = None;
         state.highlighted_spec_atoms.clear();
         return OmniSuiteAction::None;
     }
@@ -352,6 +387,7 @@ pub fn show_spectroscopy_window(
                 ] {
                     if ui.selectable_label(state.spec_tab == t, lbl).clicked() {
                         state.spec_tab = t;
+                        state.ir_selected_band = None;
                         state.highlighted_spec_atoms.clear();
                     }
                 }
@@ -359,10 +395,19 @@ pub fn show_spectroscopy_window(
             ui.separator();
 
             let Some(mol) = active_mol.filter(|m| !m.atoms.is_empty()) else {
+                state.last_spec_mol_sig.clear();
+                state.ir_selected_band = None;
                 state.highlighted_spec_atoms.clear();
                 ui.weak("Draw or select a molecule to simulate IR, UV-Vis, and 2D NMR spectra.");
                 return;
             };
+
+            let cur_mol_sig = molecule_to_smiles(mol);
+            if state.last_spec_mol_sig != cur_mol_sig {
+                state.last_spec_mol_sig = cur_mol_sig.clone();
+                state.ir_selected_band = None;
+                state.highlighted_spec_atoms.clear();
+            }
 
             match state.spec_tab {
                 SpecTab::FtIr => {
@@ -396,6 +441,12 @@ pub fn show_spectroscopy_window(
                                 state.ir_render.scale_factor = qp.default_scale_factor;
                             }
                             state.ir_render.use_per_band_widths = false;
+                        }
+
+                        if state.last_ir_engine != state.ir_engine {
+                            state.last_ir_engine = state.ir_engine;
+                            state.ir_selected_band = None;
+                            state.highlighted_spec_atoms.clear();
                         }
 
                         if matches!(state.ir_engine, IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf) {
@@ -464,10 +515,45 @@ pub fn show_spectroscopy_window(
                     }
 
                     // Select active IrPrediction
-                    let cur_mol_sig = molecule_to_smiles(mol);
                     let active_ir: IrPrediction = match state.ir_engine {
                         IrEngineMode::RuleBased => predict_ir_spectrum(mol),
-                        IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf | IrEngineMode::QuantumImported => {
+                        IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf => {
+                            if let Some(qp) = state.ir_quantum_pred.as_ref().filter(|qp| {
+                                quantum_ir_matches_active(
+                                    state.ir_engine,
+                                    qp,
+                                    &state.ir_quantum_mol_sig,
+                                    &cur_mol_sig,
+                                )
+                            }) {
+                                qp.clone()
+                            } else {
+                                let warn_msg = match &state.ir_quantum_pred {
+                                    Some(qp) if !ir_source_matches_engine(state.ir_engine, &qp.source) => {
+                                        let target = if state.ir_engine == IrEngineMode::XtbGfnFf {
+                                            "GFN-FF"
+                                        } else {
+                                            "GFN2-xTB"
+                                        };
+                                        format!(
+                                            "Showing Instant Rules preview (loaded quantum IR is {}) — click 'Run xTB --ohess' for {target}",
+                                            qp.source.label()
+                                        )
+                                    }
+                                    Some(_) => "⚠ Active molecule changed since last xTB run — showing Instant Rules until re-run".to_string(),
+                                    None => String::new(),
+                                };
+                                if !warn_msg.is_empty() {
+                                    ui.label(
+                                        RichText::new(warn_msg)
+                                            .small()
+                                            .color(Color32::from_rgb(195, 115, 15)),
+                                    );
+                                }
+                                predict_ir_spectrum(mol)
+                            }
+                        }
+                        IrEngineMode::QuantumImported => {
                             if let Some(qp) = &state.ir_quantum_pred {
                                 if !state.ir_quantum_mol_sig.is_empty() && state.ir_quantum_mol_sig != cur_mol_sig {
                                     ui.label(
@@ -482,6 +568,10 @@ pub fn show_spectroscopy_window(
                             }
                         }
                     };
+                    if state.ir_selected_band.is_some_and(|bi| bi >= active_ir.bands.len()) {
+                        state.ir_selected_band = None;
+                        state.highlighted_spec_atoms.clear();
+                    }
 
                     if active_ir.imaginary_count > 0 {
                         ui.label(
@@ -1287,10 +1377,19 @@ pub fn show_eln_safety_window(
                             }
                             ui.end_row();
                             for r in hits {
-                                let mg = state.liq_calc_mmol * r.mw;
-                                let amt = match r.density_g_ml {
-                                    Some(d) => format!("{:.1} mg ({:.3} mL)", mg, (mg / 1000.0) / d),
-                                    None => format!("{:.1} mg (solid)", mg),
+                                let (mass_g, vol_ml) = compute_reagent_amount(r, state.liq_calc_mmol);
+                                let mg = mass_g * 1000.0;
+                                let amt = if let (Some(m), Some(v)) =
+                                    (r.molarity_m.filter(|&m| m > 0.0), vol_ml)
+                                {
+                                    format!("{v:.3} mL ({m:.2} M soln; {mg:.1} mg active)")
+                                } else if let Some(v) = vol_ml {
+                                    format!("{mg:.1} mg ({v:.3} mL)")
+                                } else if r.assay_fraction < 0.999 {
+                                    let pct = (r.assay_fraction * 100.0).round();
+                                    format!("{mg:.1} mg ({pct:.0}% solid)")
+                                } else {
+                                    format!("{mg:.1} mg (solid)")
                                 };
                                 let hcol = if r.ghs.contains("PYROPHORIC") || r.ghs.contains("CMR") {
                                     Color32::from_rgb(205, 40, 40)
@@ -1341,6 +1440,9 @@ pub fn show_eln_safety_window(
                     act = OmniSuiteAction::CopyText(state.eln_generated_si.clone(), "Copied ACS/JOC Supporting Info paragraph".into());
                 }
             });
+            if stoich_rows.is_empty() && active_mol.is_some_and(|m| !m.atoms.is_empty()) {
+                ui.weak("Tip: Draw a reaction scheme or open Stoichiometry Grid to include reagent equivalents in the SI procedure.");
+            }
             if !state.eln_generated_si.is_empty() {
                 egui::ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut state.eln_generated_si).desired_width(f32::INFINITY).desired_rows(7));
@@ -1511,4 +1613,89 @@ pub fn show_screening_window(
         });
     state.show_screening = open;
     act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_ir(source: IrSpectrumSource) -> IrPrediction {
+        IrPrediction {
+            source,
+            bands: Vec::new(),
+            imaginary_count: 0,
+            default_scale_factor: 0.97,
+            report_text: String::new(),
+            mode_geometry_3d: None,
+        }
+    }
+
+    #[test]
+    fn test_ir_source_matches_engine_distinguishes_gfn2_and_gfnff() {
+        assert!(ir_source_matches_engine(
+            IrEngineMode::XtbGfn2,
+            &IrSpectrumSource::XtbGfn2
+        ));
+        assert!(!ir_source_matches_engine(
+            IrEngineMode::XtbGfnFf,
+            &IrSpectrumSource::XtbGfn2
+        ));
+        assert!(ir_source_matches_engine(
+            IrEngineMode::XtbGfnFf,
+            &IrSpectrumSource::XtbGfnFf
+        ));
+        assert!(!ir_source_matches_engine(
+            IrEngineMode::XtbGfn2,
+            &IrSpectrumSource::XtbGfnFf
+        ));
+        assert!(ir_source_matches_engine(
+            IrEngineMode::QuantumImported,
+            &IrSpectrumSource::OrcaDft
+        ));
+        assert!(!ir_source_matches_engine(
+            IrEngineMode::QuantumImported,
+            &IrSpectrumSource::RuleBased
+        ));
+    }
+
+    #[test]
+    fn test_quantum_ir_matches_active_checks_backend_and_signature() {
+        let gfn2 = dummy_ir(IrSpectrumSource::XtbGfn2);
+        let gfnff = dummy_ir(IrSpectrumSource::XtbGfnFf);
+
+        assert!(quantum_ir_matches_active(
+            IrEngineMode::XtbGfn2,
+            &gfn2,
+            "CCO",
+            "CCO"
+        ));
+        // Switching to GFN-FF after a GFN2 run must not reuse the GFN2 spectrum
+        assert!(!quantum_ir_matches_active(
+            IrEngineMode::XtbGfnFf,
+            &gfn2,
+            "CCO",
+            "CCO"
+        ));
+        // Changing the active molecule invalidates the cached xTB spectrum
+        assert!(!quantum_ir_matches_active(
+            IrEngineMode::XtbGfn2,
+            &gfn2,
+            "CCO",
+            "CC(=O)O"
+        ));
+        // Empty signature must not match xTB mode
+        assert!(!quantum_ir_matches_active(
+            IrEngineMode::XtbGfnFf,
+            &gfnff,
+            "",
+            "CCO"
+        ));
+        // RuleBased never displays a cached quantum prediction
+        assert!(!quantum_ir_matches_active(
+            IrEngineMode::RuleBased,
+            &gfn2,
+            "CCO",
+            "CCO"
+        ));
+    }
 }

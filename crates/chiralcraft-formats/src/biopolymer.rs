@@ -203,7 +203,7 @@ const STANDARD_AMINO_ACIDS: &[(&str, &str, &str)] = &[
     ("E", "Glutamic Acid", "O=C(O)CCC(N)C(=O)O"),
     ("Q", "Glutamine", "NC(=O)CCC(N)C(=O)O"),
     ("G", "Glycine", "NCC(=O)O"),
-    ("H", "Histidine", "c1c[nH]cn1CC(N)C(=O)O"),
+    ("H", "Histidine", "O=C(O)C(N)Cc1c[nH]cn1"),
     ("I", "Isoleucine", "CCC(C)C(N)C(=O)O"),
     ("L", "Leucine", "CC(C)CC(N)C(=O)O"),
     ("K", "Lysine", "NCCCCC(N)C(=O)O"),
@@ -261,9 +261,12 @@ pub fn sequence_to_biopolymer_molecule(
     // Named-monomer mode ("Ala-Cys", "dA-dC", "ALA.GLY") only when every token is a monomer name;
     // otherwise `-`/`.` are FASTA alignment gaps ("AC-DE" = A,C,D,E).
     let is_name = |s: &str| {
-        s.chars().count() == 1
+        let n_chars = s.chars().count();
+        n_chars == 1
             || (kind == PolymerKind::Peptide && canonical_three(s).is_some())
-            || (s.chars().any(|c| c.is_ascii_lowercase()) && s.chars().any(|c| c.is_ascii_uppercase()))
+            || (n_chars <= 4
+                && s.chars().any(|c| c.is_ascii_lowercase())
+                && s.chars().any(|c| c.is_ascii_uppercase()))
     };
     let named_mode = (trimmed.contains('-') || trimmed.contains('.'))
         && tokens.iter().any(|s| s.chars().count() > 1)
@@ -532,62 +535,148 @@ fn strip_rgroup_atoms(smi: &str) -> String {
         let (sym, map) = inner.split_once(':').unwrap_or((inner, ""));
         let is_map = !map.is_empty() && map.bytes().all(|b| b.is_ascii_digit());
         match sym {
-            "*" | "H" if is_map => {}
+            "*" | "H" if is_map => {
+                if out.ends_with('-') {
+                    out.pop();
+                }
+            }
             "OH" if is_map => out.push('O'),
             _ => out.push_str(&after[..=q]),
         }
         rest = &after[q + 1..];
     }
     out.push_str(rest);
-    while out.contains("()") {
-        out = out.replace("()", "");
+    loop {
+        let next = out.replace("()", "").replace("(-)", "");
+        if next.len() == out.len() {
+            break;
+        }
+        out = next;
     }
     out
 }
 
+fn is_helm_nucleotide_token(lbl: &str) -> bool {
+    let Some(open) = lbl.find('(') else {
+        return false;
+    };
+    let Some(close) = lbl[open + 1..].find(')').map(|p| open + 1 + p) else {
+        return false;
+    };
+    if close == open + 1 {
+        return false;
+    }
+    let sugar = &lbl[..open];
+    let is_sugar = sugar == "R"
+        || sugar == "dR"
+        || (sugar.starts_with('[')
+            && sugar.ends_with(']')
+            && sugar.len() > 2
+            && !sugar[1..sugar.len() - 1].contains(['[', ']']));
+    let tail = &lbl[close + 1..];
+    let is_tail = tail.is_empty() || tail == "P" || (tail.starts_with('[') && tail.ends_with(']'));
+    is_sugar && is_tail
+}
+
+fn is_dna_short_label(lbl: &str) -> bool {
+    lbl.starts_with('d') && lbl.len() == 2 && matches!(&lbl[1..], "A" | "C" | "G" | "T" | "U")
+}
+
 /// Serializes a biopolymer or peptide molecule into **HELM v2.0** notation (`PEPTIDE1{A.C.D}$$$$V2.0`).
 pub fn molecule_to_helm(mol: &ChemMolecule) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut atom_to_monomer: HashMap<usize, usize> = HashMap::new();
-    let mut is_nucleic = false;
-    for (ai, a) in mol.atoms.iter().enumerate() {
-        if let Some(lbl) = &a.label {
-            let tok = if let Some(one) = three_to_one_aa(lbl) {
-                one.to_string()
-            } else if lbl.starts_with("R(") || lbl.starts_with("[dR](") || lbl.starts_with("dR(") {
-                is_nucleic = true;
-                lbl.clone()
-            } else if lbl.starts_with('d') && lbl.len() == 2 && matches!(&lbl[1..], "A" | "C" | "G" | "T") {
-                is_nucleic = true;
-                format!("[dR]({})P", &lbl[1..])
-            } else if matches!(lbl.as_str(), "A" | "C" | "G" | "U" | "T") {
-                is_nucleic = true;
-                format!("R({lbl})P")
-            } else if lbl.len() > 1 && strip_helm_brackets(lbl).len() == lbl.len() {
-                format!("[{lbl}]")
-            } else {
-                lbl.clone()
-            };
-            tokens.push(tok);
-            atom_to_monomer.insert(ai, tokens.len());
-        }
-    }
-    if tokens.is_empty() {
+    let labeled: Vec<(usize, &str)> = mol
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(ai, a)| a.label.as_deref().map(|lbl| (ai, lbl)))
+        .collect();
+    if labeled.is_empty() {
         let smi = crate::molecule_to_smiles(mol);
         return format!("CHEM1{{[{smi}]}}$$$$V2.0");
     }
-    let poly_id = if is_nucleic { "RNA1" } else { "PEPTIDE1" };
-    // Preserve non-backbone cross-links (cyclic / disulfide bonds)
+
+    let bond_set: std::collections::HashSet<(usize, usize)> = mol
+        .bonds
+        .iter()
+        .map(|b| (b.begin_atom.min(b.end_atom), b.begin_atom.max(b.end_atom)))
+        .collect();
+
+    // Partition consecutive labeled atoms into separate chains whenever there is no backbone bond between them.
+    let mut chains: Vec<Vec<(usize, &str)>> = Vec::new();
+    for &(ai, lbl) in &labeled {
+        let same_chain = chains
+            .last()
+            .and_then(|c| c.last())
+            .is_some_and(|&(prev_ai, _)| bond_set.contains(&(prev_ai.min(ai), prev_ai.max(ai))));
+        if same_chain {
+            chains.last_mut().unwrap().push((ai, lbl));
+        } else {
+            chains.push(vec![(ai, lbl)]);
+        }
+    }
+
+    let mut poly_defs: Vec<String> = Vec::with_capacity(chains.len());
+    let mut atom_to_monomer: HashMap<usize, (usize, String, usize)> = HashMap::new();
+    let mut pep_n = 0usize;
+    let mut rna_n = 0usize;
+
+    for (chain_idx, chain) in chains.iter().enumerate() {
+        let has_explicit_nucleic = chain
+            .iter()
+            .any(|&(_, lbl)| is_helm_nucleotide_token(lbl) || is_dna_short_label(lbl));
+        let has_three_letter_aa = chain.iter().any(|&(_, lbl)| three_to_one_aa(lbl).is_some());
+        let all_nucleobases = chain
+            .iter()
+            .all(|&(_, lbl)| matches!(lbl, "A" | "C" | "G" | "T" | "U"));
+        let is_nucleic = has_explicit_nucleic || (!has_three_letter_aa && all_nucleobases);
+
+        let poly_id = if is_nucleic {
+            rna_n += 1;
+            format!("RNA{rna_n}")
+        } else {
+            pep_n += 1;
+            format!("PEPTIDE{pep_n}")
+        };
+
+        let mut tokens: Vec<String> = Vec::with_capacity(chain.len());
+        for (pos, &(ai, lbl)) in chain.iter().enumerate() {
+            let tok = if is_helm_nucleotide_token(lbl) {
+                lbl.to_string()
+            } else if is_dna_short_label(lbl) {
+                format!("[dR]({})P", &lbl[1..])
+            } else if is_nucleic && matches!(lbl, "A" | "C" | "G" | "U" | "T") {
+                format!("R({lbl})P")
+            } else if let Some(one) = three_to_one_aa(lbl) {
+                one.to_string()
+            } else if lbl.len() > 1 && strip_helm_brackets(lbl).len() == lbl.len() {
+                format!("[{lbl}]")
+            } else {
+                lbl.to_string()
+            };
+            tokens.push(tok);
+            atom_to_monomer.insert(ai, (chain_idx, poly_id.clone(), pos + 1));
+        }
+        poly_defs.push(format!("{poly_id}{{{}}}", tokens.join(".")));
+    }
+
+    // Preserve non-backbone intra-chain and cross-chain links (cyclic / disulfide / conjugate bonds).
     let mut conns: Vec<String> = Vec::new();
     for b in &mol.bonds {
-        if let (Some(&m1), Some(&m2)) = (atom_to_monomer.get(&b.begin_atom), atom_to_monomer.get(&b.end_atom)) {
-            if m1.abs_diff(m2) > 1 {
-                let (lo, hi) = if m1 < m2 { (m1, m2) } else { (m2, m1) };
-                conns.push(format!("{poly_id},{poly_id},{lo}:R3-{hi}:R3"));
+        if let (Some((c1, p1, m1)), Some((c2, p2, m2))) = (
+            atom_to_monomer.get(&b.begin_atom),
+            atom_to_monomer.get(&b.end_atom),
+        ) {
+            if c1 == c2 && m1.abs_diff(*m2) <= 1 {
+                continue;
+            }
+            if (c1, m1) <= (c2, m2) {
+                conns.push(format!("{p1},{p2},{m1}:R3-{m2}:R3"));
+            } else {
+                conns.push(format!("{p2},{p1},{m2}:R3-{m1}:R3"));
             }
         }
     }
-    format!("{poly_id}{{{}}}${}$$$V2.0", tokens.join("."), conns.join("|"))
+    format!("{}${}$$$V2.0", poly_defs.join("|"), conns.join("|"))
 }
 
 /// Serializes a biopolymer molecule into **FASTA** format (`>ChiralCraft_Sequence\nACDEF...`).
@@ -722,7 +811,11 @@ pub fn molecule_to_3mf_xml(mol: &ChemMolecule, ball_and_stick: bool) -> String {
         let ux = dx / len;
         let uy = dy / len;
         let uz = dz / len;
-        let (rx, ry, rz) = if uz.abs() < 0.9 { (-uy, ux, 0.0) } else { (1.0, 0.0, 0.0) };
+        let (rx, ry, rz) = if uz.abs() < 0.9 {
+            (-uy, ux, 0.0)
+        } else {
+            (0.0, -uz, uy)
+        };
         let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
         let nx = rx / rlen;
         let ny = ry / rlen;
@@ -748,8 +841,8 @@ pub fn molecule_to_3mf_xml(mol: &ChemMolecule, ball_and_stick: bool) -> String {
             let v1 = base + k * 2 + 1;
             let v2 = base + kn * 2;
             let v3 = base + kn * 2 + 1;
-            tris.push((v0, v1, v3));
-            tris.push((v0, v3, v2));
+            tris.push((v0, v3, v1));
+            tris.push((v0, v2, v3));
         }
     }
 
@@ -833,5 +926,55 @@ mod tests {
         assert_eq!(strip_rgroup_atoms(&lib.entries[0].smiles), "C");
         assert_eq!(strip_rgroup_atoms("[*:1]N[C@@H](C)C([*:2])=O"), "N[C@@H](C)C=O");
         assert_eq!(strip_rgroup_atoms("C(=O)[OH:2]"), "C(=O)O");
+    }
+
+    #[test]
+    fn test_biopolymer_wave2_fixes() {
+        // #57: Histidine SMILES parses cleanly and attaches sidechain to imidazole C (not N)
+        let mut lib = MonomerLibrary::default();
+        lib.populate_builtin_defaults();
+        let his = monomer_to_all_atom_molecule(&lib, "PEPTIDE", "H").expect("Histidine parses");
+        assert_eq!(his.atoms.iter().filter(|a| a.z == 7).count(), 3); // 2 imidazole N + 1 alpha-NH2
+        assert_eq!(his.atoms.iter().filter(|a| a.z == 6).count(), 6);
+
+        // #58: Multi-chain HELM round-trip with cross-chain disulfide link
+        let two_chain = "PEPTIDE1{A.C}|PEPTIDE2{D.C}$PEPTIDE1,PEPTIDE2,2:R3-2:R3$$$V2.0";
+        let m2 = helm_to_molecule(two_chain, 14.4).unwrap();
+        assert_eq!(molecule_to_helm(&m2), two_chain);
+
+        // #58: Selenocysteine 'U' in peptide ACUG is NOT misclassified as RNA
+        let sec_pep = sequence_to_biopolymer_molecule("ACUG", PolymerKind::Peptide, 14.4).unwrap();
+        assert_eq!(molecule_to_helm(&sec_pep), "PEPTIDE1{A.C.U.G}$$$$V2.0");
+
+        // #58: Pure RNA ACUG IS classified as RNA
+        let rna = sequence_to_biopolymer_molecule("ACUG", PolymerKind::Rna, 14.4).unwrap();
+        assert_eq!(molecule_to_helm(&rna), "RNA1{R(A)P.R(C)P.R(U)P.R(G)P}$$$$V2.0");
+
+        // #58: Modified sugar-base tokens like [mR](A)P stay nucleic without double-bracketing
+        let mod_rna = "RNA1{[mR](A)P.[mR](G)P}$$$$V2.0";
+        let mr = helm_to_molecule(mod_rna, 14.4).unwrap();
+        assert_eq!(molecule_to_helm(&mr), mod_rna);
+
+        // #88: strip_rgroup_atoms removes preceding '-' and '(-)'
+        assert_eq!(strip_rgroup_atoms("C(-[*:1])=O"), "C=O");
+        assert_eq!(strip_rgroup_atoms("C-[H:1]"), "C");
+
+        // #88: Soft-masked FASTA with '-' gap is parsed as 1-letter monomers, not 2 named monomers
+        let masked = sequence_to_biopolymer_molecule("acgATG-GCAtag", PolymerKind::Dna, 14.4).unwrap();
+        assert_eq!(masked.atoms.len(), 12);
+
+        // #88: 3MF vertical bond prism uses orthogonal basis and outward normals
+        let mut vert_mol = ChemMolecule::new();
+        let mut a1 = ChemAtom::new(1, 6);
+        a1.z_coord = 0.0;
+        let mut a2 = ChemAtom::new(2, 6);
+        a2.x = 1.0;
+        a2.z_coord = 14.4;
+        vert_mol.add_atom(a1);
+        vert_mol.add_atom(a2);
+        vert_mol.add_bond(3, 0, 1, 1, BondDisplay::Solid);
+        let xml = molecule_to_3mf_xml(&vert_mol, true);
+        assert!(xml.contains("<triangle v1=\"12\" v2=\"15\" v3=\"13\"/>"));
+        assert!(xml.contains("<triangle v1=\"12\" v2=\"14\" v3=\"15\"/>"));
     }
 }

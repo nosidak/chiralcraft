@@ -460,7 +460,9 @@ pub fn strip_nonessential_explicit_hydrogens(mol: &mut ChemMolecule) {
     if n <= 1 {
         return;
     }
+    let orig_val = CcVal::compute(mol);
     let mut keep = vec![true; n];
+    let mut pruned_by_nbr: HashMap<usize, Vec<usize>> = HashMap::new();
     for (ai, atom) in mol.atoms.iter().enumerate() {
         if atom.z != 1 || atom.charge != 0 || atom.isotope != 0 || atom.radical != 0 {
             continue;
@@ -473,41 +475,74 @@ pub fn strip_nonessential_explicit_hydrogens(mol: &mut ChemMolecule) {
                 incident.push((b.begin_atom, b.order, b.display));
             }
         }
-        // Only prune single-bonded terminal H attached to a heavy atom via a plain Solid bond
+        // Only prune single-bonded terminal H attached via a plain Solid bond to an organic non-metal
+        // with no explicit H/valence override.
         if incident.len() == 1 {
             let (nbr, order, disp) = incident[0];
-            let nbr_is_heavy = mol.atoms.get(nbr).map(|a| a.z > 1).unwrap_or(false);
             let is_plain_single = order == 1 && matches!(disp, BondDisplay::Solid);
-            if nbr_is_heavy && is_plain_single {
+            let nbr_ok = mol.atoms.get(nbr).map(|a| {
+                matches!(a.z, 5 | 6 | 7 | 8 | 9 | 14 | 15 | 16 | 17 | 35 | 53)
+                    && a.explicit_num_hydrogens.is_none()
+                    && a.valence_override.is_none()
+            }).unwrap_or(false);
+            if nbr_ok && is_plain_single {
                 keep[ai] = false;
+                pruned_by_nbr.entry(nbr).or_default().push(ai);
             }
         }
     }
     if keep.iter().all(|&k| k) {
         return;
     }
-    let mut remap: Vec<Option<usize>> = vec![None; n];
-    let mut new_atoms = Vec::with_capacity(n);
-    for (old_i, atom) in mol.atoms.iter().cloned().enumerate() {
-        if keep[old_i] {
-            remap[old_i] = Some(new_atoms.len());
-            new_atoms.push(atom);
+    let build_filtered = |mol: &ChemMolecule, keep: &[bool]| -> (ChemMolecule, Vec<Option<usize>>) {
+        let mut remap: Vec<Option<usize>> = vec![None; mol.atoms.len()];
+        let mut new_atoms = Vec::with_capacity(mol.atoms.len());
+        for (old_i, atom) in mol.atoms.iter().cloned().enumerate() {
+            if keep[old_i] {
+                remap[old_i] = Some(new_atoms.len());
+                new_atoms.push(atom);
+            }
+        }
+        let mut new_bonds = Vec::with_capacity(mol.bonds.len());
+        for b in &mol.bonds {
+            if let (Some(na), Some(nb)) = (
+                remap.get(b.begin_atom).copied().flatten(),
+                remap.get(b.end_atom).copied().flatten(),
+            ) {
+                let mut nbond = b.clone();
+                nbond.begin_atom = na;
+                nbond.end_atom = nb;
+                new_bonds.push(nbond);
+            }
+        }
+        let mut out = mol.clone();
+        out.atoms = new_atoms;
+        out.bonds = new_bonds;
+        (out, remap)
+    };
+
+    // Verify removing each neighbor's explicit H preserves `total_h` under `CcVal::compute`
+    let (mut candidate, remap) = build_filtered(mol, &keep);
+    let new_val = CcVal::compute(&candidate);
+    let mut restored_any = false;
+    for (&nbr, hs) in &pruned_by_nbr {
+        if let Some(new_nbr) = remap[nbr] {
+            if new_val.total_h(new_nbr) != orig_val.total_h(nbr) {
+                for &h_idx in hs {
+                    keep[h_idx] = true;
+                }
+                restored_any = true;
+            }
         }
     }
-    let mut new_bonds = Vec::with_capacity(mol.bonds.len());
-    for b in &mol.bonds {
-        if let (Some(na), Some(nb)) = (
-            remap.get(b.begin_atom).copied().flatten(),
-            remap.get(b.end_atom).copied().flatten(),
-        ) {
-            let mut nbond = b.clone();
-            nbond.begin_atom = na;
-            nbond.end_atom = nb;
-            new_bonds.push(nbond);
+    if restored_any {
+        if keep.iter().all(|&k| k) {
+            return;
         }
+        candidate = build_filtered(mol, &keep).0;
     }
-    mol.atoms = new_atoms;
-    mol.bonds = new_bonds;
+    mol.atoms = candidate.atoms;
+    mol.bonds = candidate.bonds;
 }
 
 /// Normalize a molecule's 2D coordinates so its median bond length matches `target_bond_length_pt`
@@ -858,6 +893,11 @@ fn http_get(url: &str, accept: &str, timeout_secs: u64) -> Result<String, String
     let output = Command::new("curl")
         .arg("-sS")
         .arg("-L")
+        .arg("--globoff")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("-H")
@@ -866,6 +906,7 @@ fn http_get(url: &str, accept: &str, timeout_secs: u64) -> Result<String, String
         .arg("User-Agent: ChiralCraft/1.0")
         .arg("-w")
         .arg("\n__HTTP_STATUS__:%{http_code}")
+        .arg("--")
         .arg(url)
         .output()
         .map_err(|e| format!("Failed to invoke curl: {e}"))?;
@@ -971,33 +1012,58 @@ fn query_pubchem(query: &str, mode: DbSearchMode, sim_threshold: u32) -> Result<
                 let url = format!(
                     "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/property/{PUBCHEM_PROPS}/JSON?name={enc}"
                 );
+                let mut first_err: Option<String> = None;
                 let mut res = match http_get(&url, "application/json", 12) {
                     Ok(body) => parse_pubchem_properties_json(&body).unwrap_or_default(),
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        if !e.contains("HTTP 404") {
+                            first_err = Some(e);
+                        }
+                        Vec::new()
+                    }
                 };
                 // Also try PubChem autocomplete if exact match returned empty (partial names like "ibuprof")
                 if res.is_empty() {
                     let ac_url = format!(
                         "https://pubchem.ncbi.nlm.nih.gov/rest/autocomplete/compound/{enc}/json?limit=6"
                     );
-                    if let Ok(ac_body) = http_get(&ac_url, "application/json", 8) {
-                        let terms = parse_pubchem_autocomplete_json(&ac_body);
-                        let mut seen_cids = HashSet::new();
-                        for term in terms.into_iter().take(5) {
-                            let t_url = format!(
-                                "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/property/{PUBCHEM_PROPS}/JSON?name={}",
-                                url_encode(&term)
-                            );
-                            if let Ok(tb) = http_get(&t_url, "application/json", 8) {
-                                if let Ok(mut th) = parse_pubchem_properties_json(&tb) {
-                                    for h in th.drain(..) {
-                                        if h.cid.map(|c| seen_cids.insert(c)).unwrap_or(true) {
-                                            res.push(h);
+                    match http_get(&ac_url, "application/json", 8) {
+                        Ok(ac_body) => {
+                            let terms = parse_pubchem_autocomplete_json(&ac_body);
+                            let mut seen_cids = HashSet::new();
+                            for term in terms.into_iter().take(5) {
+                                let t_url = format!(
+                                    "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/property/{PUBCHEM_PROPS}/JSON?name={}",
+                                    url_encode(&term)
+                                );
+                                match http_get(&t_url, "application/json", 8) {
+                                    Ok(tb) => {
+                                        if let Ok(mut th) = parse_pubchem_properties_json(&tb) {
+                                            for h in th.drain(..) {
+                                                if h.cid.map(|c| seen_cids.insert(c)).unwrap_or(true) {
+                                                    res.push(h);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !e.contains("HTTP 404") && first_err.is_none() {
+                                            first_err = Some(e);
                                         }
                                     }
                                 }
                             }
                         }
+                        Err(e) => {
+                            if !e.contains("HTTP 404") && first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if res.is_empty() {
+                    if let Some(e) = first_err {
+                        return Err(e);
                     }
                 }
                 res
@@ -1444,7 +1510,7 @@ fn paint_molecule_preview(painter: &egui::Painter, rect: Rect, mol: &ChemMolecul
             .unwrap_or_else(|| get_element(a.z).map(|e| e.symbol.to_string()).unwrap_or_else(|| "?".to_string()));
         let h_cnt = val.implicit_h(ai);
         let mut lbl = sym;
-        if a.z != 6 && h_cnt > 0 {
+        if a.label.is_none() && h_cnt > 0 {
             lbl.push('H');
             if h_cnt > 1 {
                 for ch in h_cnt.to_string().chars() {
@@ -2242,5 +2308,50 @@ $$$$
             format_chembl_phase(Some(&JsonValue::String("0.5".into()))).as_deref(),
             Some("Early Phase I")
         );
+    }
+
+    #[test]
+    fn test_strip_hydrogens_preserves_metal_hydrides() {
+        use chiralcraft_chem::{ChemAtom, ChemBond};
+        // LiAlH4 ([Li+] + [AlH4-]) must keep all 4 explicit Al-H hydrides
+        let mut lialh4 = ChemMolecule::default();
+        let mut li = ChemAtom::new(1, 3);
+        li.charge = 1;
+        let mut al = ChemAtom::new(2, 13);
+        al.charge = -1;
+        lialh4.atoms.push(li);
+        lialh4.atoms.push(al);
+        for i in 0..4 {
+            let h = ChemAtom::new((3 + i) as u32, 1);
+            lialh4.atoms.push(h);
+            lialh4.bonds.push(ChemBond {
+                id: (10 + i) as u32,
+                begin_atom: 1,
+                end_atom: 2 + i,
+                order: 1,
+                display: BondDisplay::Solid,
+                visible: true,
+                ignore_warnings: false,
+            });
+        }
+        strip_nonessential_explicit_hydrogens(&mut lialh4);
+        assert_eq!(lialh4.atoms.len(), 6, "LiAlH4 hydrides must not be pruned");
+        assert_eq!(lialh4.bonds.len(), 4);
+
+        // H-Co(CO)4 transition metal hydride must keep its explicit Co-H
+        let mut hco = ChemMolecule::default();
+        hco.atoms.push(ChemAtom::new(1, 27)); // Co
+        hco.atoms.push(ChemAtom::new(2, 1));  // H
+        hco.bonds.push(ChemBond {
+            id: 3,
+            begin_atom: 0,
+            end_atom: 1,
+            order: 1,
+            display: BondDisplay::Solid,
+            visible: true,
+            ignore_warnings: false,
+        });
+        strip_nonessential_explicit_hydrogens(&mut hco);
+        assert_eq!(hco.atoms.len(), 2, "HCo(CO)4 hydride must not be pruned");
     }
 }

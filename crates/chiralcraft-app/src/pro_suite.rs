@@ -701,6 +701,17 @@ pub fn show_retrosynthesis_window(
     act
 }
 
+/// Returns `true` when `scene.graphics` still contains a Rectangle matching `bbox`.
+pub fn toc_bbox_present_in_scene(scene: &DocumentScene, bbox: (f64, f64, f64, f64)) -> bool {
+    scene.graphics.iter().any(|g| {
+        g.graphic_type == "Rectangle"
+            && (g.bbox.0 - bbox.0).abs() < 1e-3
+            && (g.bbox.1 - bbox.1).abs() < 1e-3
+            && (g.bbox.2 - bbox.2).abs() < 1e-3
+            && (g.bbox.3 - bbox.3).abs() < 1e-3
+    })
+}
+
 // 6. Publication TOC Graphic & Multi-Step Scheme Composer Window
 pub fn show_publication_composer_window(
     ctx: &egui::Context,
@@ -733,15 +744,24 @@ pub fn show_publication_composer_window(
                         ui.selectable_value(&mut state.selected_toc_idx, i, pr.name);
                     }
                 });
-            if ui.button("Insert TOC Boundary Frame").clicked() {
-                act = ProSuiteAction::InsertTocFrame(presets[state.selected_toc_idx]);
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Insert TOC Boundary Frame").clicked() {
+                    act = ProSuiteAction::InsertTocFrame(presets[state.selected_toc_idx]);
+                }
+                if state.last_toc_bbox.is_some() && ui.small_button("Clear TOC Check").clicked() {
+                    state.last_toc_bbox = None;
+                }
+            });
             if let Some(bbox) = state.last_toc_bbox {
-                let over = count_molecules_overflowing_frame(scene, bbox);
-                if over == 0 {
-                    ui.label(RichText::new("✓ All molecules fit cleanly inside TOC frame").color(Color32::from_rgb(20, 145, 70)));
+                if !toc_bbox_present_in_scene(scene, bbox) {
+                    state.last_toc_bbox = None;
                 } else {
-                    ui.label(RichText::new(format!("⚠ {over} molecule(s) extend outside TOC boundary")).color(Color32::from_rgb(205, 115, 15)));
+                    let over = count_molecules_overflowing_frame(scene, bbox);
+                    if over == 0 {
+                        ui.label(RichText::new("✓ All molecules fit cleanly inside TOC frame").color(Color32::from_rgb(20, 145, 70)));
+                    } else {
+                        ui.label(RichText::new(format!("⚠ {over} molecule(s) extend outside TOC boundary")).color(Color32::from_rgb(205, 115, 15)));
+                    }
                 }
             }
 
@@ -774,4 +794,29 @@ pub fn show_publication_composer_window(
         });
     state.show_pub_composer = open;
     act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chiralcraft_doc::SceneGraphic;
+
+    #[test]
+    fn test_toc_bbox_present_in_scene_detects_stale_frame() {
+        let mut scene = DocumentScene::default();
+        let bbox = (45.0, 55.0, 278.85, 189.65);
+        assert!(!toc_bbox_present_in_scene(&scene, bbox));
+
+        scene.graphics.push(SceneGraphic {
+            id: 1,
+            graphic_type: "Rectangle".to_string(),
+            sub_type: Some("Plain".to_string()),
+            bbox,
+        });
+        assert!(toc_bbox_present_in_scene(&scene, bbox));
+
+        // Removing the TOC rectangle makes the cached bbox stale
+        scene.graphics.clear();
+        assert!(!toc_bbox_present_in_scene(&scene, bbox));
+    }
 }

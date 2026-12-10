@@ -298,6 +298,7 @@ pub struct DocumentScene {
     pub tables: Vec<SceneTable>,
     pub tlc_plates: Vec<SceneTlcPlate>,
     pub energy_profiles: Vec<EnergyProfile>,
+    pub gel_plates: Vec<SceneGelPlate>,
     pub header_footer: PageHeaderFooter,
     pub expanded_residues: Vec<ExpandedResidue>,
 }
@@ -377,10 +378,20 @@ impl InteractiveDocument {
         });
     }
 
-    /// Scale all molecules around their combined center as a single Undo transaction (`Object > Scale...`).
+    /// Scale all molecules (and aromatic circles) around their combined center as a single Undo transaction (`Object > Scale...`).
     pub fn scale_all_tx(&mut self, factor: f64) {
         self.apply_scene_tx("Scale", |scene, _| {
+            let center = selection_bounds(&scene.molecules)
+                .map(|b| (0.5 * (b.left + b.right), 0.5 * (b.top + b.bottom)));
             scale_molecules_around_center(&mut scene.molecules, factor);
+            if let Some((cx, cy)) = center {
+                let scale_r = factor.abs();
+                for circ in &mut scene.aromatic_circles {
+                    circ.center_x = cx + (circ.center_x - cx) * factor;
+                    circ.center_y = cy + (circ.center_y - cy) * factor;
+                    circ.radius *= scale_r;
+                }
+            }
         });
     }
 
@@ -389,17 +400,10 @@ impl InteractiveDocument {
         let nicks = self.nicknames.clone();
         let blen = self.settings.bond_length_pt;
         let mut trial_scene = self.scene.clone();
-        let mut trial_next_id = self.next_id;
+        let mut trial_next_id = self
+            .next_id
+            .max(max_scene_object_id(&self.scene).saturating_add(1));
         let ok = if let Some(mol) = trial_scene.molecules.get_mut(mol_idx) {
-            // Atoms added by per-molecule editors (max id + 1) can exceed `next_id`; never reuse an id in `mol`.
-            let mol_max = mol
-                .atoms
-                .iter()
-                .map(|a| a.id)
-                .chain(mol.bonds.iter().map(|b| b.id))
-                .max()
-                .unwrap_or(0);
-            trial_next_id = trial_next_id.max(mol_max.saturating_add(1));
             if let Some(res) = nicks.expand_label_at_atom(mol, atom_idx, label, blen, &mut trial_next_id) {
                 trial_scene.expanded_residues.push(res);
                 true
@@ -421,13 +425,23 @@ impl InteractiveDocument {
     /// Symmetrically contract the most recent expanded residue on `mol_idx` (`Structure > Contract Label`).
     pub fn contract_last_residue_tx(&mut self, mol_idx: usize) -> bool {
         let mut trial_scene = self.scene.clone();
+        let live_atom_ids: HashSet<u32> = trial_scene
+            .molecules
+            .iter()
+            .flat_map(|m| m.atoms.iter().map(|a| a.id))
+            .collect();
+        trial_scene.expanded_residues.retain(|r| {
+            r.expanded_atom_ids
+                .first()
+                .is_some_and(|aid| live_atom_ids.contains(aid))
+        });
         let mut ok = false;
         if let Some(mol) = trial_scene.molecules.get_mut(mol_idx) {
-            // Only pop an ExpandedResidue whose atoms actually belong to `mol`
+            // Only pop an ExpandedResidue whose anchor atom still exists in `mol`.
             if let Some(pos) = trial_scene.expanded_residues.iter().rposition(|r| {
-                mol.atoms
-                    .iter()
-                    .any(|a| a.id == r.parent_atom_id || r.expanded_atom_ids.contains(&a.id))
+                r.expanded_atom_ids
+                    .first()
+                    .is_some_and(|&aid| mol.atoms.iter().any(|a| a.id == aid))
             }) {
                 let res = trial_scene.expanded_residues.remove(pos);
                 ok = NicknameTable::contract_residue_group(mol, &res);
@@ -694,7 +708,7 @@ impl InteractiveDocument {
                         text,
                         element: None,
                         generic_nickname: None,
-                        warning: None,
+                        warning: el.attr("Warning").map(str::to_string),
                         justification: just,
                     });
                 }
@@ -731,6 +745,8 @@ impl InteractiveDocument {
             &mut tlc_plates,
         );
 
+        let gel_plates = restore_gel_plates_from_cdxml(&cdxml.to_xml_string());
+
         let scene = DocumentScene {
             captions,
             molecules,
@@ -741,6 +757,7 @@ impl InteractiveDocument {
             tables,
             tlc_plates,
             energy_profiles,
+            gel_plates,
             header_footer: extract_page_header_footer(cdxml),
             expanded_residues: Vec::new(),
         };
@@ -766,8 +783,21 @@ impl InteractiveDocument {
         if let Some(ftr) = &self.scene.header_footer.footer {
             page_attrs.push_str(&format!("\n Footer=\"{}\"", escape_xml_attr(ftr)));
         }
+        let caption_font_id = if self.settings.caption_font != self.settings.label_font {
+            "4"
+        } else {
+            "3"
+        };
+        let extra_font_xml = if self.settings.caption_font != self.settings.label_font {
+            format!(
+                "<font id=\"4\" charset=\"iso-8859-1\" name=\"{}\"/>\n",
+                escape_xml_attr(&self.settings.caption_font)
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "<CDXML\n CreationProgram=\"{}\"\n Name=\"{}\"\n InterpretChemically=\"{}\"\n LabelFont=\"3\"\n LabelSize=\"{:.2}\"\n CaptionFont=\"3\"\n CaptionSize=\"{:.2}\"\n HashSpacing=\"{:.2}\"\n MarginWidth=\"{:.2}\"\n LineWidth=\"{:.2}\"\n BoldWidth=\"{:.2}\"\n BondLength=\"{:.2}\"\n BondSpacing=\"{:.0}\"\n ChainAngle=\"{:.0}\"\n LabelJustification=\"{}\"\n color=\"0\"\n bgcolor=\"1\"\n><colortable>\n<color r=\"1\" g=\"1\" b=\"1\"/>\n<color r=\"0\" g=\"0\" b=\"0\"/>\n</colortable><fonttable>\n<font id=\"3\" charset=\"iso-8859-1\" name=\"{}\"/>\n</fonttable><page{}\n>",
+            "<CDXML\n CreationProgram=\"{}\"\n Name=\"{}\"\n InterpretChemically=\"{}\"\n LabelFont=\"3\"\n LabelSize=\"{:.2}\"\n CaptionFont=\"{caption_font_id}\"\n CaptionSize=\"{:.2}\"\n HashSpacing=\"{:.2}\"\n MarginWidth=\"{:.2}\"\n LineWidth=\"{:.2}\"\n BoldWidth=\"{:.2}\"\n BondLength=\"{:.2}\"\n BondSpacing=\"{:.0}\"\n ChainAngle=\"{:.0}\"\n LabelJustification=\"{}\"\n color=\"0\"\n bgcolor=\"1\"\n><colortable>\n<color r=\"1\" g=\"1\" b=\"1\"/>\n<color r=\"0\" g=\"0\" b=\"0\"/>\n</colortable><fonttable>\n<font id=\"3\" charset=\"iso-8859-1\" name=\"{}\"/>\n{extra_font_xml}</fonttable><page{}\n>",
             escape_xml_attr(&self.settings.creation_program),
             escape_xml_attr(&self.name),
             if self.settings.interpret_chemically { "yes" } else { "no" },
@@ -815,8 +845,13 @@ impl InteractiveDocument {
                     escape_xml_text(&cap.text),
                 ));
             } else {
+                let warn_attr = if let Some(warn) = &cap.warning {
+                    format!(" Warning=\"{}\"", escape_xml_attr(warn))
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "<t id=\"{}\" p=\"{:.2} {:.2}\" Justification=\"{}\"><s font=\"3\" size=\"{:.0}\" color=\"0\">{}</s></t>",
+                    "<t id=\"{}\" p=\"{:.2} {:.2}\" Justification=\"{}\"{warn_attr}><s font=\"{caption_font_id}\" size=\"{:.0}\" color=\"0\">{}</s></t>",
                     cap.id,
                     cap.x,
                     cap.y,
@@ -972,6 +1007,10 @@ impl InteractiveDocument {
             &self.scene.tlc_plates,
         ) {
             out.push_str(&ext_tag);
+        }
+        let gel_xml = serialize_gel_plates_cdxml(&self.scene.gel_plates);
+        if !gel_xml.is_empty() {
+            out.push_str(&gel_xml);
         }
 
         out.push_str("</page></CDXML>");
@@ -1249,9 +1288,9 @@ fn resolve_known_nickname(
     let valid_single = incident_bond_order <= 1;
     match label {
         "Me" => Some((6, "C", vec![(1, 3)], valid_single)),
-        "Et" => Some((6, "C", vec![(1, 2), (6, 1)], valid_single)),
-        "nPr" | "Pr" | "iPr" => Some((6, "C", vec![(1, 1), (6, 2)], valid_single)),
-        "Bu" | "nBu" | "iBu" | "sBu" => Some((6, "C", vec![(1, 2), (6, 1)], valid_single)),
+        "Et" | "nPr" | "Pr" => Some((6, "C", vec![(1, 2), (6, 1)], valid_single)),
+        "iPr" | "sBu" => Some((6, "C", vec![(1, 1), (6, 2)], valid_single)),
+        "Bu" | "nBu" | "iBu" => Some((6, "C", vec![(1, 2), (6, 1)], valid_single)),
         "tBu" => Some((6, "C", vec![(6, 3)], valid_single)),
         "Ph" | "Ar" => Some((6, "C", vec![(6, 2)], valid_single)),
         "OMe" | "MeO" => Some((8, "O", vec![(6, 1)], valid_single)),
@@ -1391,8 +1430,8 @@ pub fn analyze_endpoint_label(
 
     if let Some(mut tokens) = tokenize_condensed_formula(trimmed) {
         let mut att_idx = pick_attachment_token_idx(&tokens, side, justification);
-        let att_z = tokens[att_idx].z;
-        let att_sym = tokens[att_idx].symbol.clone();
+        let mut att_z = tokens[att_idx].z;
+        let mut att_sym = tokens[att_idx].symbol.clone();
 
         // General H-rectification (`CH3` + bond order 2 -> `CH2`, `NH2` + bond order 2 -> `NH`, etc.)
         if auto_rectify_hydrogens
@@ -1421,7 +1460,11 @@ pub fn analyze_endpoint_label(
                         }
                     }
                     tokens.retain(|t| t.count > 0);
-                    att_idx = pick_attachment_token_idx(&tokens, side, justification);
+                    if !tokens.is_empty() {
+                        att_idx = pick_attachment_token_idx(&tokens, side, justification);
+                        att_z = tokens[att_idx].z;
+                        att_sym = tokens[att_idx].symbol.clone();
+                    }
                 }
             }
         }
@@ -1504,9 +1547,51 @@ pub fn expand_contracted_label(
         return Err(format!("Atom index {atom_idx} out of range"));
     }
     mol.atoms[atom_idx].z = parsed.attached_element_z;
+    mol.atoms[atom_idx].label = None;
+    mol.atoms[atom_idx].explicit_num_hydrogens = None;
     let cx = mol.atoms[atom_idx].x;
     let cy = mol.atoms[atom_idx].y;
-    let angles = [std::f64::consts::PI, std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2];
+    let total_subs: usize = parsed.terminal_substituents.iter().map(|&(_, c)| c).sum();
+    let mut existing_angles: Vec<f64> = mol
+        .neighbors(atom_idx)
+        .into_iter()
+        .filter_map(|(ni, _)| {
+            let dx = mol.atoms[ni].x - cx;
+            let dy = mol.atoms[ni].y - cy;
+            (dx.hypot(dy) > 1e-6).then(|| dy.atan2(dx))
+        })
+        .collect();
+    let angles: Vec<f64> = if total_subs == 0 {
+        Vec::new()
+    } else if existing_angles.is_empty() {
+        (0..total_subs)
+            .map(|i| (i as f64) * std::f64::consts::TAU / (total_subs as f64))
+            .collect()
+    } else if existing_angles.len() == 1 {
+        let base = existing_angles[0];
+        let step = std::f64::consts::TAU / ((total_subs + 1) as f64);
+        (1..=total_subs).map(|i| base + (i as f64) * step).collect()
+    } else {
+        existing_angles.sort_by(|a, b| a.total_cmp(b));
+        let m = existing_angles.len();
+        let mut best_start = existing_angles[0];
+        let mut best_gap = -1.0_f64;
+        for i in 0..m {
+            let a0 = existing_angles[i];
+            let a1 = if i + 1 < m {
+                existing_angles[i + 1]
+            } else {
+                existing_angles[0] + std::f64::consts::TAU
+            };
+            let gap = a1 - a0;
+            if gap > best_gap {
+                best_gap = gap;
+                best_start = a0;
+            }
+        }
+        let step = best_gap / ((total_subs + 1) as f64);
+        (1..=total_subs).map(|i| best_start + (i as f64) * step).collect()
+    };
     let mut created = Vec::new();
     let mut slot = 0usize;
     // Fresh ids above every existing atom/bond id: duplicate atom ids in one fragment drop bonds on CDXML reload.
@@ -1521,7 +1606,7 @@ pub fn expand_contracted_label(
 
     for &(sub_z, count) in &parsed.terminal_substituents {
         for _ in 0..count {
-            let ang = angles[slot % angles.len()];
+            let ang = angles[slot];
             slot += 1;
             let mut sub_atom = ChemAtom::new(next_id, sub_z);
             next_id += 1;
@@ -1615,6 +1700,9 @@ pub fn hit_tolerance_pt(screen_px_tol: f64, zoom_scale: f64) -> f64 {
 pub fn hit_test_atom(mol: &ChemMolecule, px: f64, py: f64, tol_pt: f64) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (i, a) in mol.atoms.iter().enumerate() {
+        if !a.visible {
+            continue;
+        }
         let d = ((a.x - px).powi(2) + (a.y - py).powi(2)).sqrt();
         if d <= tol_pt && best.is_none_or(|(_, bd)| d < bd) {
             best = Some((i, d));
@@ -1627,8 +1715,14 @@ pub fn hit_test_atom(mol: &ChemMolecule, px: f64, py: f64, tol_pt: f64) -> Optio
 pub fn hit_test_bond(mol: &ChemMolecule, px: f64, py: f64, tol_pt: f64) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (bi, b) in mol.bonds.iter().enumerate() {
+        if !b.visible {
+            continue;
+        }
         let a1 = &mol.atoms[b.begin_atom];
         let a2 = &mol.atoms[b.end_atom];
+        if !a1.visible || !a2.visible {
+            continue;
+        }
         let vx = a2.x - a1.x;
         let vy = a2.y - a1.y;
         let len_sq = vx * vx + vy * vy;
@@ -1985,8 +2079,35 @@ impl InteractiveDocument {
         rear_opacity: f32,
         crossing_clearance_pt: f64,
     ) -> String {
+        self.selection_to_svg_styled_padded(
+            selected_mols,
+            transparent_bg,
+            dark_ink,
+            rear_opacity,
+            crossing_clearance_pt,
+            14.0,
+        )
+    }
+
+    /// Exports only the selected molecules (or full scene) with explicit ink theme, 3D rear opacity,
+    /// crossing clearance, and outer SVG `viewBox` padding in points.
+    pub fn selection_to_svg_styled_padded(
+        &self,
+        selected_mols: &[usize],
+        transparent_bg: bool,
+        dark_ink: bool,
+        rear_opacity: f32,
+        crossing_clearance_pt: f64,
+        padding_pt: f64,
+    ) -> String {
         if selected_mols.is_empty() {
-            return self.to_svg_styled(transparent_bg, dark_ink, rear_opacity, crossing_clearance_pt);
+            return self.to_svg_styled_padded(
+                transparent_bg,
+                dark_ink,
+                rear_opacity,
+                crossing_clearance_pt,
+                padding_pt,
+            );
         }
         let mut sub = InteractiveDocument::new_saved_seed(&self.name, self.settings.clone());
         let mut idx_map: HashMap<usize, usize> = HashMap::new();
@@ -2006,7 +2127,13 @@ impl InteractiveDocument {
                 }
             }
         }
-        sub.to_svg_styled(transparent_bg, dark_ink, rear_opacity, crossing_clearance_pt)
+        sub.to_svg_styled_padded(
+            transparent_bg,
+            dark_ink,
+            rear_opacity,
+            crossing_clearance_pt,
+            padding_pt,
+        )
     }
 
     /// Exports all molecules, reactions, graphics, and captions in the document scene to clean 2D vector SVG
@@ -2031,6 +2158,24 @@ impl InteractiveDocument {
         dark_ink: bool,
         rear_opacity: f32,
         crossing_clearance_pt: f64,
+    ) -> String {
+        self.to_svg_styled_padded(
+            transparent_bg,
+            dark_ink,
+            rear_opacity,
+            crossing_clearance_pt,
+            14.0,
+        )
+    }
+
+    /// Exports editable SVG with full styling options and explicit outer `viewBox` padding (`padding_pt`).
+    pub fn to_svg_styled_padded(
+        &self,
+        transparent_bg: bool,
+        dark_ink: bool,
+        rear_opacity: f32,
+        crossing_clearance_pt: f64,
+        padding_pt: f64,
     ) -> String {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -2073,6 +2218,19 @@ impl InteractiveDocument {
         for arr in &self.scene.arrows {
             expand(arr.tail.0, arr.tail.1);
             expand(arr.head.0, arr.head.1);
+            if arr.arrowhead_head == "Curved" || arr.arrowhead_head == "CurvedCCW" {
+                let dx = arr.head.0 - arr.tail.0;
+                let dy = arr.head.1 - arr.tail.1;
+                let len = dx.hypot(dy);
+                if len > 1e-6 {
+                    let nx = -dy / len;
+                    let ny = dx / len;
+                    let sign = if arr.arrowhead_head == "CurvedCCW" { 1.0 } else { -1.0 };
+                    let ctrl_x = 0.5 * (arr.tail.0 + arr.head.0) + sign * nx * (len * 0.35);
+                    let ctrl_y = 0.5 * (arr.tail.1 + arr.head.1) + sign * ny * (len * 0.35);
+                    expand(ctrl_x, ctrl_y);
+                }
+            }
         }
         for curve in &self.scene.curves {
             for &(px, py) in &curve.points {
@@ -2095,17 +2253,40 @@ impl InteractiveDocument {
             expand(ep.bbox.0, ep.bbox.1);
             expand(ep.bbox.2, ep.bbox.3);
         }
+        for gp in &self.scene.gel_plates {
+            expand(gp.bbox.0, gp.bbox.1);
+            expand(gp.bbox.2, gp.bbox.3);
+        }
         if !min_x.is_finite() {
             min_x = 0.0;
             min_y = 0.0;
             max_x = 100.0;
             max_y = 100.0;
         }
-        let pad = self.settings.bond_length_pt.max(12.0);
+        let pad = padding_pt.max(0.0);
+        let has_header = self
+            .scene
+            .header_footer
+            .header
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_footer = self
+            .scene
+            .header_footer
+            .footer
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
         let vx = min_x - pad;
-        let vy = min_y - pad;
+        let mut vy = min_y - pad;
         let vw = (max_x - min_x + 2.0 * pad).max(40.0);
-        let vh = (max_y - min_y + 2.0 * pad).max(40.0);
+        let mut vh = (max_y - min_y + 2.0 * pad).max(40.0);
+        if has_header {
+            vy -= 16.0;
+            vh += 16.0;
+        }
+        if has_footer {
+            vh += 16.0;
+        }
 
         let lw = self.settings.line_width_pt.max(0.2);
         let bw = self.settings.bold_width_pt.max(lw * 1.5);
@@ -2188,6 +2369,7 @@ impl InteractiveDocument {
                 let dx = x2 - x1;
                 let dy = y2 - y1;
                 let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+                let len_sq = len * len;
                 let nx = -dy / len;
                 let ny = dx / len;
                 let b_op = 0.5 * (atom_opacities[b.begin_atom] + atom_opacities[b.end_atom]);
@@ -2200,6 +2382,19 @@ impl InteractiveDocument {
                     split_segment_for_crossings(x1, y1, x2, y2, xpts, crossing_clearance_pt)
                 } else {
                     vec![((x1, y1), (x2, y2))]
+                };
+                let seg_intervals: Vec<(f64, f64)> = segs
+                    .iter()
+                    .map(|&((sx1, sy1), (sx2, sy2))| {
+                        let t0 = ((sx1 - x1) * dx + (sy1 - y1) * dy) / len_sq;
+                        let t1 = ((sx2 - x1) * dx + (sy2 - y1) * dy) / len_sq;
+                        (t0.min(t1), t0.max(t1))
+                    })
+                    .collect();
+                let param_visible = |u_param: f64| -> bool {
+                    seg_intervals
+                        .iter()
+                        .any(|&(lo, hi)| u_param >= lo - 1e-6 && u_param <= hi + 1e-6)
                 };
 
                 match b.display {
@@ -2225,14 +2420,36 @@ impl InteractiveDocument {
                             "<polygon points=\"{x2:.2},{y2:.2} {p1x:.2},{p1y:.2} {p2x:.2},{p2y:.2}\" fill=\"{fill}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
                         ));
                     }
-                    BondDisplay::WedgedHashBegin | BondDisplay::Hash => {
+                    BondDisplay::WedgedHashBegin => {
                         let hw = 0.75 * bw;
                         let steps = (len / hash_step).floor().max(3.0) as usize;
                         for s in 1..=steps {
                             let t = (s as f64) / (steps as f64);
+                            if !param_visible(t) {
+                                continue;
+                            }
                             let cx = x1 + dx * t;
                             let cy = y1 + dy * t;
                             let w = hw * t;
+                            svg.push_str(&format!(
+                                "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n",
+                                cx + nx * w,
+                                cy + ny * w,
+                                cx - nx * w,
+                                cy - ny * w
+                            ));
+                        }
+                    }
+                    BondDisplay::Hash => {
+                        let w = 0.5 * bw;
+                        let steps = (len / hash_step).floor().max(3.0) as usize;
+                        for s in 1..=steps {
+                            let t = (s as f64) / (steps as f64);
+                            if !param_visible(t) {
+                                continue;
+                            }
+                            let cx = x1 + dx * t;
+                            let cy = y1 + dy * t;
                             svg.push_str(&format!(
                                 "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n",
                                 cx + nx * w,
@@ -2247,6 +2464,9 @@ impl InteractiveDocument {
                         let steps = (len / hash_step).floor().max(3.0) as usize;
                         for s in 1..=steps {
                             let t = (s as f64) / (steps as f64);
+                            if !param_visible(1.0 - t) {
+                                continue;
+                            }
                             let cx = x2 - dx * t;
                             let cy = y2 - dy * t;
                             let w = hw * t;
@@ -2278,9 +2498,11 @@ impl InteractiveDocument {
                         let uy = dy / len;
                         let hl = (bw * 2.0).max(3.5);
                         let hw = (bw * 0.75).max(1.4);
-                        svg.push_str(&format!(
-                            "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
-                        ));
+                        for ((sx1, sy1), (sx2, sy2)) in &segs {
+                            svg.push_str(&format!(
+                                "<line x1=\"{sx1:.2}\" y1=\"{sy1:.2}\" x2=\"{sx2:.2}\" y2=\"{sy2:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
+                            ));
+                        }
                         svg.push_str(&format!(
                             "<polygon points=\"{x2:.2},{y2:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"{op_attr}/>\n",
                             x2 - ux * hl + nx * hw, y2 - uy * hl + ny * hw,
@@ -2288,11 +2510,13 @@ impl InteractiveDocument {
                         ));
                     }
                     BondDisplay::Wavy => {
-                        let mx = 0.5 * (x1 + x2) + nx * lw * 2.0;
-                        let my = 0.5 * (y1 + y2) + ny * lw * 2.0;
-                        svg.push_str(&format!(
-                            "<path d=\"M {x1:.2} {y1:.2} Q {mx:.2} {my:.2} {x2:.2} {y2:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
-                        ));
+                        for &((sx1, sy1), (sx2, sy2)) in &segs {
+                            let mx = 0.5 * (sx1 + sx2) + nx * lw * 2.0;
+                            let my = 0.5 * (sy1 + sy2) + ny * lw * 2.0;
+                            svg.push_str(&format!(
+                                "<path d=\"M {sx1:.2} {sy1:.2} Q {mx:.2} {my:.2} {sx2:.2} {sy2:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
+                            ));
+                        }
                     }
                     _ => {
                         if b.order == 2 || b.order == 6 {
@@ -2312,13 +2536,19 @@ impl InteractiveDocument {
                                         "<line x1=\"{sx1:.2}\" y1=\"{sy1:.2}\" x2=\"{sx2:.2}\" y2=\"{sy2:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\" stroke-linecap=\"round\"{op_attr}/>\n"
                                     ));
                                 }
-                                svg.push_str(&format!(
-                                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{dash}{op_attr}/>\n",
-                                    x1 + 0.14 * dx + in_x,
-                                    y1 + 0.14 * dy + in_y,
-                                    x2 - 0.14 * dx + in_x,
-                                    y2 - 0.14 * dy + in_y,
-                                ));
+                                for &(lo, hi) in &seg_intervals {
+                                    let t0 = lo.max(0.14);
+                                    let t1 = hi.min(0.86);
+                                    if t1 > t0 + 1e-4 {
+                                        svg.push_str(&format!(
+                                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{dash}{op_attr}/>\n",
+                                            x1 + t0 * dx + in_x,
+                                            y1 + t0 * dy + in_y,
+                                            x1 + t1 * dx + in_x,
+                                            y1 + t1 * dy + in_y,
+                                        ));
+                                    }
+                                }
                             } else {
                                 let ho = 0.5 * bond_off;
                                 for ((sx1, sy1), (sx2, sy2)) in &segs {
@@ -2347,6 +2577,40 @@ impl InteractiveDocument {
                                     ));
                                 }
                             }
+                        } else if b.order == 4 {
+                            let step = bond_off * 0.7;
+                            for ((sx1, sy1), (sx2, sy2)) in &segs {
+                                for s in [-1.5, -0.5, 0.5, 1.5] {
+                                    svg.push_str(&format!(
+                                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n",
+                                        sx1 + nx * s * step,
+                                        sy1 + ny * s * step,
+                                        sx2 + nx * s * step,
+                                        sy2 + ny * s * step,
+                                    ));
+                                }
+                            }
+                        } else if b.order == 5 {
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            let hl = (bw * 2.0).max(3.5);
+                            let hw = (bw * 0.75).max(1.4);
+                            for ((sx1, sy1), (sx2, sy2)) in &segs {
+                                svg.push_str(&format!(
+                                    "<line x1=\"{sx1:.2}\" y1=\"{sy1:.2}\" x2=\"{sx2:.2}\" y2=\"{sy2:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\"{op_attr}/>\n"
+                                ));
+                            }
+                            svg.push_str(&format!(
+                                "<polygon points=\"{x2:.2},{y2:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"{op_attr}/>\n",
+                                x2 - ux * hl + nx * hw, y2 - uy * hl + ny * hw,
+                                x2 - ux * hl - nx * hw, y2 - uy * hl - ny * hw,
+                            ));
+                        } else if b.order == 7 {
+                            for ((sx1, sy1), (sx2, sy2)) in &segs {
+                                svg.push_str(&format!(
+                                    "<line x1=\"{sx1:.2}\" y1=\"{sy1:.2}\" x2=\"{sx2:.2}\" y2=\"{sy2:.2}\" stroke=\"{ink}\" stroke-width=\"{lw:.2}\" stroke-dasharray=\"1.5,2.0\"{op_attr}/>\n"
+                                ));
+                            }
                         } else {
                             for ((sx1, sy1), (sx2, sy2)) in &segs {
                                 svg.push_str(&format!(
@@ -2371,7 +2635,7 @@ impl InteractiveDocument {
                 ));
             }
 
-            // Atom labels (IUPAC GR-2.1: left-facing HO-/H2N-, superscript charges & isotopes, subscript H counts)
+            // Atom labels (IUPAC GR-2.1: left-facing HO-/H2N-, superscript charges/isotopes/radicals, subscript H counts)
             for (ai, a) in mol.atoms.iter().enumerate() {
                 if !a.visible {
                     continue;
@@ -2384,11 +2648,15 @@ impl InteractiveDocument {
                 if let Some(custom_lbl) = &a.label {
                     inner_svg.push_str(&escape_xml_text(custom_lbl));
                 } else {
-                    let sym = chiralcraft_chem::get_element(a.z).map(|e| e.symbol).unwrap_or("?");
+                    let sym = chiralcraft_chem::get_element(a.z)
+                        .map(|e| e.symbol)
+                        .or_else(|| chiralcraft_chem::get_pseudo_atom(a.z).map(|p| p.symbol))
+                        .unwrap_or("?");
                     let h_cnt = val.implicit_h_counts[ai];
                     let flip_left = h_cnt > 0
                         && a.isotope == 0
                         && a.charge == 0
+                        && a.radical == 0
                         && nbrs.len() == 1
                         && mol.atoms[nbrs[0].0].x > a.x + 0.5;
                     if flip_left {
@@ -2416,6 +2684,15 @@ impl InteractiveDocument {
                                 c => format!("{}−", -c),
                             };
                             inner_svg.push_str(&format!("<tspan baseline-shift=\"super\" font-size=\"72%\">{chg_s}</tspan>"));
+                        }
+                        if a.radical != 0 {
+                            let rad_s = match a.radical {
+                                1 => "•",
+                                2 => ":",
+                                3 => "••",
+                                _ => "•",
+                            };
+                            inner_svg.push_str(&format!("<tspan baseline-shift=\"super\" font-size=\"72%\">{rad_s}</tspan>"));
                         }
                     }
                 }
@@ -2470,16 +2747,26 @@ impl InteractiveDocument {
             ));
         }
 
+        let empty_hf = PageHeaderFooter::default();
         svg.push_str(&render_scene_ext_svg_styled(
             &self.scene.arrows,
             &self.scene.curves,
             &self.scene.graphics,
             &self.scene.tables,
             &self.scene.tlc_plates,
+            &empty_hf,
+            ink,
+        ));
+        svg.push_str(&render_header_footer_svg(
             &self.scene.header_footer,
+            vx,
+            vy,
+            vw,
+            vh,
             ink,
         ));
         svg.push_str(&render_energy_profiles_svg(&self.scene.energy_profiles, ink));
+        svg.push_str(&render_gel_plates_svg(&self.scene.gel_plates, dark_ink));
 
         svg.push_str("</svg>\n");
         svg
@@ -2496,13 +2783,20 @@ pub fn add_bond_from_atom(
     let anchor = mol.atoms.get(atom_idx)?;
     let (ax, ay) = (anchor.x, anchor.y);
     let rad = angle_deg.to_radians();
-    let next_aid = (mol.atoms.iter().map(|a| a.id).max().unwrap_or(0) + 1).max(1);
-    let next_bid = (mol.bonds.iter().map(|b| b.id).max().unwrap_or(0) + 1).max(1);
-    let mut new_atom = ChemAtom::new(next_aid, 6);
+    let next_id = mol
+        .atoms
+        .iter()
+        .map(|a| a.id)
+        .chain(mol.bonds.iter().map(|b| b.id))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    let mut new_atom = ChemAtom::new(next_id, 6);
     new_atom.x = ax + settings.bond_length_pt * rad.cos();
     new_atom.y = ay + settings.bond_length_pt * rad.sin();
     let new_idx = mol.add_atom(new_atom);
-    let bi = mol.add_bond(next_bid, atom_idx, new_idx, 1, BondDisplay::Solid);
+    let bi = mol.add_bond(next_id.saturating_add(1), atom_idx, new_idx, 1, BondDisplay::Solid);
     Some((new_idx, bi))
 }
 
@@ -2608,8 +2902,15 @@ pub fn fuse_ring_on_bond(
     }
     let step = if d_uv >= 0.0 { 2.0 * half_angle } else { -2.0 * half_angle };
 
-    let mut next_aid = (mol.atoms.iter().map(|a| a.id).max().unwrap_or(0) + 1).max(1);
-    let mut next_bid = (mol.bonds.iter().map(|b| b.id).max().unwrap_or(0) + 1).max(1);
+    let mut next_id = mol
+        .atoms
+        .iter()
+        .map(|a| a.id)
+        .chain(mol.bonds.iter().map(|b| b.id))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
     let order = if aromatic { 6 } else { 1 };
     if aromatic {
         mol.bonds[bond_idx].order = 6;
@@ -2619,17 +2920,17 @@ pub fn fuse_ring_on_bond(
     let mut prev = v;
     for offset in 2..ring_size {
         let theta = theta_u + (offset as f64) * step;
-        let mut na = ChemAtom::new(next_aid, 6);
-        next_aid += 1;
+        let mut na = ChemAtom::new(next_id, 6);
+        next_id = next_id.saturating_add(1);
         na.x = cx + radius * theta.cos();
         na.y = cy + radius * theta.sin();
         let ni = mol.add_atom(na);
-        mol.add_bond(next_bid, prev, ni, order, BondDisplay::Solid);
-        next_bid += 1;
+        mol.add_bond(next_id, prev, ni, order, BondDisplay::Solid);
+        next_id = next_id.saturating_add(1);
         added.push(ni);
         prev = ni;
     }
-    mol.add_bond(next_bid, prev, u, order, BondDisplay::Solid);
+    mol.add_bond(next_id, prev, u, order, BondDisplay::Solid);
     added
 }
 
@@ -2672,25 +2973,32 @@ pub fn spiro_ring_on_atom(
     let theta0 = out_ang + std::f64::consts::PI;
     let step = 2.0 * std::f64::consts::PI / k_f;
 
-    let mut next_aid = (mol.atoms.iter().map(|a| a.id).max().unwrap_or(0) + 1).max(1);
-    let mut next_bid = (mol.bonds.iter().map(|b| b.id).max().unwrap_or(0) + 1).max(1);
+    let mut next_id = mol
+        .atoms
+        .iter()
+        .map(|a| a.id)
+        .chain(mol.bonds.iter().map(|b| b.id))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
     let order = if aromatic { 6 } else { 1 };
 
     let mut added = Vec::new();
     let mut prev = atom_idx;
     for i in 1..ring_size {
         let theta = theta0 + (i as f64) * step;
-        let mut na = ChemAtom::new(next_aid, 6);
-        next_aid += 1;
+        let mut na = ChemAtom::new(next_id, 6);
+        next_id = next_id.saturating_add(1);
         na.x = cx + radius * theta.cos();
         na.y = cy + radius * theta.sin();
         let ni = mol.add_atom(na);
-        mol.add_bond(next_bid, prev, ni, order, BondDisplay::Solid);
-        next_bid += 1;
+        mol.add_bond(next_id, prev, ni, order, BondDisplay::Solid);
+        next_id = next_id.saturating_add(1);
         added.push(ni);
         prev = ni;
     }
-    mol.add_bond(next_bid, prev, atom_idx, order, BondDisplay::Solid);
+    mol.add_bond(next_id, prev, atom_idx, order, BondDisplay::Solid);
     added
 }
 
@@ -2743,8 +3051,17 @@ pub fn join_molecules_at_atoms(
     }
     let dx = keep_mol.atoms[keep_atom].x - drop_mol.atoms[drop_atom].x;
     let dy = keep_mol.atoms[keep_atom].y - drop_mol.atoms[drop_atom].y;
-    let mut next_aid = (keep_mol.atoms.iter().map(|a| a.id).max().unwrap_or(0) + 1).max(1);
-    let mut next_bid = (keep_mol.bonds.iter().map(|b| b.id).max().unwrap_or(0) + 1).max(1);
+    let dz = keep_mol.atoms[keep_atom].z_coord - drop_mol.atoms[drop_atom].z_coord;
+    keep_mol.has_3d_coords |= drop_mol.has_3d_coords;
+    let mut next_id = keep_mol
+        .atoms
+        .iter()
+        .map(|a| a.id)
+        .chain(keep_mol.bonds.iter().map(|b| b.id))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
 
     let mut idx_map = vec![0usize; drop_mol.atoms.len()];
     for (i, a) in drop_mol.atoms.iter().enumerate() {
@@ -2754,8 +3071,9 @@ pub fn join_molecules_at_atoms(
             let mut na = a.clone();
             na.x += dx;
             na.y += dy;
-            na.id = next_aid;
-            next_aid += 1;
+            na.z_coord += dz;
+            na.id = next_id;
+            next_id = next_id.saturating_add(1);
             idx_map[i] = keep_mol.add_atom(na);
         }
     }
@@ -2769,8 +3087,10 @@ pub fn join_molecules_at_atoms(
         let bi = idx_map[b.begin_atom];
         let ei = idx_map[b.end_atom];
         if bi != ei && seen.insert((bi.min(ei), bi.max(ei))) {
-            keep_mol.add_bond(next_bid, bi, ei, b.order, b.display);
-            next_bid += 1;
+            let new_bi = keep_mol.add_bond(next_id, bi, ei, b.order, b.display);
+            keep_mol.bonds[new_bi].visible = b.visible;
+            keep_mol.bonds[new_bi].ignore_warnings = b.ignore_warnings;
+            next_id = next_id.saturating_add(1);
         }
     }
     true
@@ -2872,7 +3192,10 @@ pub fn distribute_molecules(mols: &mut [ChemMolecule], axis: DistributeAxis) {
         DistributeAxis::Horizontal => {
             indexed.sort_by(|a, b| a.1.left.total_cmp(&b.1.left));
             let min_edge = indexed.first().unwrap().1.left;
-            let max_edge = indexed.last().unwrap().1.right;
+            let max_edge = indexed
+                .iter()
+                .map(|(_, b)| b.right)
+                .fold(f64::NEG_INFINITY, f64::max);
             let total_widths: f64 = indexed.iter().map(|(_, b)| b.right - b.left).sum();
             let gap = ((max_edge - min_edge) - total_widths) / ((indexed.len() - 1) as f64);
             let mut cursor = min_edge;
@@ -2884,7 +3207,10 @@ pub fn distribute_molecules(mols: &mut [ChemMolecule], axis: DistributeAxis) {
         DistributeAxis::Vertical => {
             indexed.sort_by(|a, b| a.1.top.total_cmp(&b.1.top));
             let min_edge = indexed.first().unwrap().1.top;
-            let max_edge = indexed.last().unwrap().1.bottom;
+            let max_edge = indexed
+                .iter()
+                .map(|(_, b)| b.bottom)
+                .fold(f64::NEG_INFINITY, f64::max);
             let total_heights: f64 = indexed.iter().map(|(_, b)| b.bottom - b.top).sum();
             let gap = ((max_edge - min_edge) - total_heights) / ((indexed.len() - 1) as f64);
             let mut cursor = min_edge;
@@ -2967,13 +3293,20 @@ pub fn rescale_angstrom_molecules(mols: &mut [ChemMolecule], bond_length_pt: f64
     }
 }
 
-/// Largest atom/bond/caption id in `scene` (these share one id space in CDXML and warnings).
+/// Largest object id across all scene collections (these share one id space in CDXML and warnings).
 pub fn max_scene_object_id(scene: &DocumentScene) -> u32 {
     scene
         .molecules
         .iter()
         .flat_map(|m| m.atoms.iter().map(|a| a.id).chain(m.bonds.iter().map(|b| b.id)))
         .chain(scene.captions.iter().map(|c| c.id))
+        .chain(scene.arrows.iter().map(|a| a.id))
+        .chain(scene.curves.iter().map(|c| c.id))
+        .chain(scene.graphics.iter().map(|g| g.id))
+        .chain(scene.tables.iter().map(|t| t.id))
+        .chain(scene.tlc_plates.iter().map(|p| p.id))
+        .chain(scene.energy_profiles.iter().map(|e| e.id))
+        .chain(scene.gel_plates.iter().map(|g| g.id))
         .max()
         .unwrap_or(0)
 }
@@ -3000,10 +3333,16 @@ pub fn renumber_molecule_ids(mols: &mut [ChemMolecule], first: u32) -> u32 {
 /// page (e.g. molfile coordinates centred on the origin) is centred on it.
 pub fn layout_imported_molecules(mols: &mut [ChemMolecule], page_width_pt: f64, page_height_pt: f64) {
     const GAP: f64 = 28.8;
+    const PAD: f64 = 1.0;
     let bounds: Vec<Option<Rect2D>> = mols.iter().map(mol_bounds).collect();
     let overlaps = bounds.iter().enumerate().any(|(i, a)| {
         bounds[i + 1..].iter().any(|b| match (a, b) {
-            (Some(a), Some(b)) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom,
+            (Some(a), Some(b)) => {
+                a.left - PAD <= b.right + PAD
+                    && b.left - PAD <= a.right + PAD
+                    && a.top - PAD <= b.bottom + PAD
+                    && b.top - PAD <= a.bottom + PAD
+            }
             _ => false,
         })
     });
@@ -3188,6 +3527,7 @@ pub fn check_structure(mol: &ChemMolecule, captions: &[CaptionNode]) -> Vec<Stru
         }
         if atom_has_valence_warning(mol, &val, i) {
             let unlabeled_c = a.z == 6
+                && a.label.is_none()
                 && a.charge == 0
                 && a.isotope == 0
                 && a.radical == 0
@@ -3215,8 +3555,8 @@ pub fn check_structure(mol: &ChemMolecule, captions: &[CaptionNode]) -> Vec<Stru
         let a0 = &mol.atoms[0];
         let a1 = &mol.atoms[1];
         let b0 = &mol.bonds[0];
-        let plain_c0 = a0.z == 6 && a0.charge == 0 && a0.radical == 0 && a0.isotope == 0 && a0.valence_override.is_none() && a0.explicit_num_hydrogens.is_none() && !a0.is_unspecified_label && !a0.ignore_warnings && a0.visible;
-        let plain_c1 = a1.z == 6 && a1.charge == 0 && a1.radical == 0 && a1.isotope == 0 && a1.valence_override.is_none() && a1.explicit_num_hydrogens.is_none() && !a1.is_unspecified_label && !a1.ignore_warnings && a1.visible;
+        let plain_c0 = a0.z == 6 && a0.label.is_none() && a0.charge == 0 && a0.radical == 0 && a0.isotope == 0 && a0.valence_override.is_none() && a0.explicit_num_hydrogens.is_none() && !a0.is_query && !a0.is_unspecified_label && !a0.ignore_warnings && a0.visible;
+        let plain_c1 = a1.z == 6 && a1.label.is_none() && a1.charge == 0 && a1.radical == 0 && a1.isotope == 0 && a1.valence_override.is_none() && a1.explicit_num_hydrogens.is_none() && !a1.is_query && !a1.is_unspecified_label && !a1.ignore_warnings && a1.visible;
         if plain_c0 && plain_c1 && !b0.ignore_warnings && b0.visible {
             warnings.push(StructureWarning {
                 target: StructureWarningTarget::Bond(0),
@@ -3255,6 +3595,7 @@ pub fn check_structure(mol: &ChemMolecule, captions: &[CaptionNode]) -> Vec<Stru
 
     for (i, a) in mol.atoms.iter().enumerate() {
         let is_unlabeled_c = a.z == 6
+            && a.label.is_none()
             && a.charge == 0
             && a.isotope == 0
             && a.radical == 0
@@ -3608,13 +3949,13 @@ pub fn flatten_molecule_to_2d(mol: &mut ChemMolecule) {
     }
 }
 
-fn polygon_signed_area(mol: &ChemMolecule, ring: &[usize]) -> f64 {
+fn polygon_signed_area(orig_pos: &[(f64, f64)], ring: &[usize]) -> f64 {
     let k = ring.len();
     let mut area = 0.0;
     for i in 0..k {
-        let a = &mol.atoms[ring[i]];
-        let b = &mol.atoms[ring[(i + 1) % k]];
-        area += a.x * b.y - b.x * a.y;
+        let a = orig_pos[ring[i]];
+        let b = orig_pos[ring[(i + 1) % k]];
+        area += a.0 * b.1 - b.0 * a.1;
     }
     0.5 * area
 }
@@ -3760,7 +4101,7 @@ fn idealize_isolated_ring(
     cx /= k_f;
     cy /= k_f;
 
-    let area = polygon_signed_area(mol, ring);
+    let area = polygon_signed_area(orig_pos, ring);
     let winding = if area < 0.0 { -1.0 } else { 1.0 };
     let step = winding * 2.0 * std::f64::consts::PI / k_f;
 
@@ -3797,6 +4138,12 @@ fn idealize_fused_ring(
     target_bond_length_pt: f64,
 ) -> bool {
     let k = ring.len();
+    // Only idealize true edge-fused rings sharing exactly 2 adjacent vertices.
+    // Bridged polycycles (shared_count >= 3 or non-adjacent shared vertices) must not be flattened here.
+    let shared_count = ring.iter().filter(|vi| pinned_atoms.contains(vi)).count();
+    if shared_count != 2 {
+        return false;
+    }
     // Find shared edge (u, v) in ring order
     let mut shared_pos = None;
     for i in 0..k {
@@ -3816,7 +4163,8 @@ fn idealize_fused_ring(
     let edge_dx = vx - ux;
     let edge_dy = vy - uy;
     let edge_len = (edge_dx * edge_dx + edge_dy * edge_dy).sqrt();
-    if edge_len <= 1e-9 {
+    let max_bond_len = 1.6 * target_bond_length_pt;
+    if edge_len <= 1e-9 || edge_len > max_bond_len {
         return false;
     }
 
@@ -3894,16 +4242,41 @@ fn idealize_fused_ring(
     } else {
         -2.0 * half_angle
     };
-    let _ = target_bond_length_pt; // shared edge fixes ring radius when core ring has target length
 
+    let mut candidates: HashMap<usize, (f64, f64)> = HashMap::new();
     for offset in 2..k {
         let idx = (start_i + offset) % k;
         let vi = ring[idx];
         if !pinned_atoms.contains(&vi) {
             let theta = theta_u + (offset as f64) * step;
-            mol.atoms[vi].x = cx + radius * theta.cos();
-            mol.atoms[vi].y = cy + radius * theta.sin();
+            candidates.insert(vi, (cx + radius * theta.cos(), cy + radius * theta.sin()));
         }
+    }
+
+    // Validate that no bond among placed/pinned atoms blows up beyond 1.6x target bond length.
+    for b in &mol.bonds {
+        let p1 = candidates.get(&b.begin_atom).copied().or_else(|| {
+            pinned_atoms
+                .contains(&b.begin_atom)
+                .then_some((mol.atoms[b.begin_atom].x, mol.atoms[b.begin_atom].y))
+        });
+        let p2 = candidates.get(&b.end_atom).copied().or_else(|| {
+            pinned_atoms
+                .contains(&b.end_atom)
+                .then_some((mol.atoms[b.end_atom].x, mol.atoms[b.end_atom].y))
+        });
+        if let (Some((x1, y1)), Some((x2, y2))) = (p1, p2) {
+            if candidates.contains_key(&b.begin_atom) || candidates.contains_key(&b.end_atom) {
+                if (x2 - x1).hypot(y2 - y1) > max_bond_len {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for (vi, (nx_pos, ny_pos)) in candidates {
+        mol.atoms[vi].x = nx_pos;
+        mol.atoms[vi].y = ny_pos;
     }
     true
 }
@@ -3945,14 +4318,14 @@ pub fn clean_up_structure_preserving_stereo(
         .filter(|(_, r_bonds)| r_bonds.iter().all(|bi| selected_set.contains(bi)))
         .collect();
 
+    let n = mol.atoms.len();
     let mut idealized_ring_bonds = HashSet::new();
     let mut pinned_atoms = HashSet::new();
+    let mut ring_comp_id: Vec<Option<usize>> = vec![None; n];
+    let mut ring_comps: Vec<Vec<usize>> = Vec::new();
 
     if !whole_rings.is_empty() {
         let mut placed = vec![false; whole_rings.len()];
-        for &bi in whole_rings.iter().flat_map(|(_, rb)| rb.iter()) {
-            idealized_ring_bonds.insert(bi);
-        }
 
         // Order placement: aromatic or largest ring seeds each fused component, then fused/spiro neighbors
         let arom = CcAromaticityInfo::perceive(mol);
@@ -3967,13 +4340,21 @@ pub fn clean_up_structure_preserving_stereo(
         });
 
         for &seed_ri in &ring_order {
-            if placed[seed_ri] {
+            if placed[seed_ri] || whole_rings[seed_ri].0.iter().any(|vi| pinned_atoms.contains(vi)) {
                 continue;
             }
+            let comp_id = ring_comps.len();
+            let mut comp_atoms = Vec::new();
             placed[seed_ri] = true;
+            for &bi in &whole_rings[seed_ri].1 {
+                idealized_ring_bonds.insert(bi);
+            }
             idealize_isolated_ring(mol, &whole_rings[seed_ri].0, &orig_pos, target_bond_length_pt);
             for &vi in &whole_rings[seed_ri].0 {
-                pinned_atoms.insert(vi);
+                if pinned_atoms.insert(vi) {
+                    ring_comp_id[vi] = Some(comp_id);
+                    comp_atoms.push(vi);
+                }
             }
 
             loop {
@@ -3982,9 +4363,9 @@ pub fn clean_up_structure_preserving_stereo(
                     if placed[ri] {
                         continue;
                     }
-                    let (ref verts, _) = whole_rings[ri];
+                    let (ref verts, ref rbonds) = whole_rings[ri];
                     let shared_count = verts.iter().filter(|vi| pinned_atoms.contains(vi)).count();
-                    if shared_count >= 2
+                    if shared_count == 2
                         && idealize_fused_ring(
                             mol,
                             verts,
@@ -3994,34 +4375,156 @@ pub fn clean_up_structure_preserving_stereo(
                         )
                     {
                         placed[ri] = true;
+                        for &bi in rbonds {
+                            idealized_ring_bonds.insert(bi);
+                        }
                         for &vi in verts {
-                            pinned_atoms.insert(vi);
+                            if pinned_atoms.insert(vi) {
+                                ring_comp_id[vi] = Some(comp_id);
+                                comp_atoms.push(vi);
+                            }
                         }
                         progressed = true;
                     } else if shared_count == 1 {
-                        // Spiro ring: idealize centered then translate so shared vertex matches pinned position
+                        // Spiro ring: orient away from pinned neighbors if orig_pos is collapsed,
+                        // otherwise idealize preserving orig_pos orientation and translate to anchor.
                         let shared_v = *verts.iter().find(|vi| pinned_atoms.contains(vi)).unwrap();
                         let (anchor_x, anchor_y) = (mol.atoms[shared_v].x, mol.atoms[shared_v].y);
-                        idealize_isolated_ring(mol, verts, &orig_pos, target_bond_length_pt);
-                        let dx = anchor_x - mol.atoms[shared_v].x;
-                        let dy = anchor_y - mol.atoms[shared_v].y;
-                        for &vi in verts {
-                            mol.atoms[vi].x += dx;
-                            mol.atoms[vi].y += dy;
-                            pinned_atoms.insert(vi);
+                        let (ox0, oy0) = orig_pos[shared_v];
+                        let collapsed_spiro = verts
+                            .iter()
+                            .all(|&vi| (orig_pos[vi].0 - ox0).hypot(orig_pos[vi].1 - oy0) < 1e-6);
+                        if collapsed_spiro {
+                            let mut sum_vx = 0.0;
+                            let mut sum_vy = 0.0;
+                            for &(ni, _) in &mol.neighbors(shared_v) {
+                                if pinned_atoms.contains(&ni) {
+                                    let dx = mol.atoms[ni].x - anchor_x;
+                                    let dy = mol.atoms[ni].y - anchor_y;
+                                    let len = dx.hypot(dy);
+                                    if len > 1e-9 {
+                                        sum_vx += dx / len;
+                                        sum_vy += dy / len;
+                                    }
+                                }
+                            }
+                            let out_ang = if sum_vx * sum_vx + sum_vy * sum_vy > 1e-9 {
+                                (-sum_vy).atan2(-sum_vx)
+                            } else {
+                                0.0
+                            };
+                            let k = verts.len();
+                            let k_f = k as f64;
+                            let radius = target_bond_length_pt / (2.0 * (std::f64::consts::PI / k_f).sin());
+                            let cx = anchor_x + radius * out_ang.cos();
+                            let cy = anchor_y + radius * out_ang.sin();
+                            let shared_pos_idx = verts.iter().position(|&vi| vi == shared_v).unwrap();
+                            let theta_shared = out_ang + std::f64::consts::PI;
+                            let step = 2.0 * std::f64::consts::PI / k_f;
+                            for (i, &vi) in verts.iter().enumerate() {
+                                let offset = (i + k - shared_pos_idx) % k;
+                                let theta = theta_shared + (offset as f64) * step;
+                                mol.atoms[vi].x = cx + radius * theta.cos();
+                                mol.atoms[vi].y = cy + radius * theta.sin();
+                            }
+                            mol.atoms[shared_v].x = anchor_x;
+                            mol.atoms[shared_v].y = anchor_y;
+                        } else {
+                            idealize_isolated_ring(mol, verts, &orig_pos, target_bond_length_pt);
+                            let dx = anchor_x - mol.atoms[shared_v].x;
+                            let dy = anchor_y - mol.atoms[shared_v].y;
+                            for &vi in verts {
+                                mol.atoms[vi].x += dx;
+                                mol.atoms[vi].y += dy;
+                            }
                         }
                         placed[ri] = true;
+                        for &bi in rbonds {
+                            idealized_ring_bonds.insert(bi);
+                        }
+                        for &vi in verts {
+                            if pinned_atoms.insert(vi) {
+                                ring_comp_id[vi] = Some(comp_id);
+                                comp_atoms.push(vi);
+                            }
+                        }
                         progressed = true;
+                    } else if shared_count >= 2 && shared_count < verts.len() {
+                        // Bridged ring: preserve existing non-collapsed 2D cage geometry (and stereo),
+                        // but if unpinned bridge atoms come from collapsed (e.g. SMILES) coordinates,
+                        // lay each unpinned bridge chain cleanly along a curved arc between its bridgeheads.
+                        let k = verts.len();
+                        let ref_pinned = *verts.iter().find(|vi| pinned_atoms.contains(vi)).unwrap();
+                        let has_collapsed = verts.iter().any(|&vi| {
+                            !pinned_atoms.contains(&vi)
+                                && (orig_pos[vi].0 - orig_pos[ref_pinned].0)
+                                    .hypot(orig_pos[vi].1 - orig_pos[ref_pinned].1)
+                                    < 1e-6
+                        });
+                        if has_collapsed {
+                            let mut start_p = 0usize;
+                            while start_p < k && !pinned_atoms.contains(&verts[start_p]) {
+                                start_p += 1;
+                            }
+                            let mut cur = start_p;
+                            let mut steps = 0usize;
+                            let mut arc_idx = 0usize;
+                            while steps < k {
+                                let next = (cur + 1) % k;
+                                if pinned_atoms.contains(&verts[cur]) && !pinned_atoms.contains(&verts[next]) {
+                                    let u = verts[cur];
+                                    let mut chain = Vec::new();
+                                    let mut j = next;
+                                    while !pinned_atoms.contains(&verts[j]) && chain.len() < k {
+                                        chain.push(verts[j]);
+                                        j = (j + 1) % k;
+                                    }
+                                    let w = verts[j];
+                                    let (ux, uy) = (mol.atoms[u].x, mol.atoms[u].y);
+                                    let (wx, wy) = (mol.atoms[w].x, mol.atoms[w].y);
+                                    let dx = wx - ux;
+                                    let dy = wy - uy;
+                                    let chord = dx.hypot(dy).max(1e-6);
+                                    let (nx, ny) = (-dy / chord, dx / chord);
+                                    let sign = if (ri + arc_idx) % 2 == 0 { 1.0 } else { -1.0 };
+                                    let bulge = target_bond_length_pt * (0.48 + 0.18 * (arc_idx as f64));
+                                    let m = chain.len();
+                                    for (ci, &vi) in chain.iter().enumerate() {
+                                        let t = (ci + 1) as f64 / ((m + 1) as f64);
+                                        let h = (std::f64::consts::PI * t).sin() * bulge * sign;
+                                        mol.atoms[vi].x = ux + dx * t + nx * h;
+                                        mol.atoms[vi].y = uy + dy * t + ny * h;
+                                    }
+                                    arc_idx += 1;
+                                    steps += chain.len() + 1;
+                                    cur = j;
+                                } else {
+                                    steps += 1;
+                                    cur = next;
+                                }
+                            }
+                            placed[ri] = true;
+                            for &bi in rbonds {
+                                idealized_ring_bonds.insert(bi);
+                            }
+                            for &vi in verts {
+                                if pinned_atoms.insert(vi) {
+                                    ring_comp_id[vi] = Some(comp_id);
+                                    comp_atoms.push(vi);
+                                }
+                            }
+                            progressed = true;
+                        }
                     }
                 }
                 if !progressed {
                     break;
                 }
             }
+            ring_comps.push(comp_atoms);
         }
 
         // Rigidly translate attached non-pinned subtrees of idealized ring atoms
-        let n = mol.atoms.len();
         let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
         for (bi, b) in mol.bonds.iter().enumerate() {
             if !idealized_ring_bonds.contains(&bi) {
@@ -4050,7 +4553,6 @@ pub fn clean_up_structure_preserving_stereo(
 
     // Scale selected acyclic bridge bonds along their existing ray direction and propagate rigidly
     let bridges = find_bridge_bonds(mol);
-    let n = mol.atoms.len();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (bi, b) in mol.bonds.iter().enumerate() {
         adj[b.begin_atom].push((b.end_atom, bi));
@@ -4064,29 +4566,57 @@ pub fn clean_up_structure_preserving_stereo(
         .collect();
 
     if !acyclic_selected.is_empty() {
-        // Seed multi-source BFS with ALL pinned ring atoms simultaneously so every exocyclic ring
-        // substituent root (depth 1) is placed before deeper branches choose steric-avoiding angles!
-        let mut pinned_seeds: Vec<usize> = pinned_atoms.iter().copied().collect();
-        pinned_seeds.sort_unstable();
+        // Compute molecular connected components so we seed at most ONE ring component per connected
+        // component (disjoint ring systems linked by acyclic bridges, e.g. biphenyl, are reached
+        // across their bridge bond and translated/rotated rigidly rather than overlapping at origin!).
+        let mut mol_comp_id = vec![usize::MAX; n];
+        let mut num_mol_comps = 0usize;
+        for start in 0..n {
+            if mol_comp_id[start] != usize::MAX {
+                continue;
+            }
+            let cid = num_mol_comps;
+            num_mol_comps += 1;
+            let mut q_cc = VecDeque::new();
+            mol_comp_id[start] = cid;
+            q_cc.push_back(start);
+            while let Some(u) = q_cc.pop_front() {
+                for &(v, _) in &adj[u] {
+                    if mol_comp_id[v] == usize::MAX {
+                        mol_comp_id[v] = cid;
+                        q_cc.push_back(v);
+                    }
+                }
+            }
+        }
+
+        let mut seed_batches: Vec<Vec<usize>> = Vec::new();
+        let mut seeded_mol_comp = vec![false; num_mol_comps];
+        for comp_atoms in &ring_comps {
+            if let Some(&first_a) = comp_atoms.first() {
+                let cid = mol_comp_id[first_a];
+                if !seeded_mol_comp[cid] {
+                    seeded_mol_comp[cid] = true;
+                    let mut batch = comp_atoms.clone();
+                    batch.sort_unstable();
+                    seed_batches.push(batch);
+                }
+            }
+        }
+
         let mut remaining_seeds: Vec<usize> = (0..n)
             .filter(|i| !pinned_atoms.contains(i) && adj[*i].iter().any(|(_, bi)| acyclic_selected.contains(bi)))
             .collect();
         remaining_seeds.sort_by_key(|&i| std::cmp::Reverse(adj[i].len()));
-
-        let mut visited_atoms = vec![false; n];
-        let mut placed_atoms = vec![false; n];
-        for &ra in &pinned_atoms {
-            placed_atoms[ra] = true;
-        }
-        let mut depth_atoms = vec![0usize; n];
-        let mut q = VecDeque::new();
-        let mut seed_batches: Vec<Vec<usize>> = Vec::new();
-        if !pinned_seeds.is_empty() {
-            seed_batches.push(pinned_seeds);
-        }
         for s in remaining_seeds {
             seed_batches.push(vec![s]);
         }
+
+        let mut visited_atoms = vec![false; n];
+        let mut placed_atoms = vec![false; n];
+        let mut depth_atoms = vec![0usize; n];
+        let mut q = VecDeque::new();
+
         for batch in seed_batches {
             let mut pushed_any = false;
             for seed in batch {
@@ -4110,14 +4640,14 @@ pub fn clean_up_structure_preserving_stereo(
                     .collect();
                 let mut collapsed_children: Vec<(usize, usize)> = Vec::new();
                 for &(v, bi) in &children {
-                    visited_atoms[v] = true;
-                    depth_atoms[v] = depth_atoms[u] + 1;
+                    if visited_atoms[v] {
+                        continue;
+                    }
                     if acyclic_selected.contains(&bi) {
                         let ox = orig_pos[v].0 - orig_pos[u].0;
                         let oy = orig_pos[v].1 - orig_pos[u].1;
                         let olen = (ox * ox + oy * oy).sqrt();
                         if olen > 1e-9 {
-                            placed_atoms[v] = true;
                             let target_x = mol.atoms[u].x + target_bond_length_pt * (ox / olen);
                             let target_y = mol.atoms[u].y + target_bond_length_pt * (oy / olen);
                             let dx = target_x - mol.atoms[v].x;
@@ -4140,13 +4670,44 @@ pub fn clean_up_structure_preserving_stereo(
                                     }
                                 }
                             }
+                            if let Some(rc) = ring_comp_id[v] {
+                                for &ra in &ring_comps[rc] {
+                                    visited_atoms[ra] = true;
+                                    placed_atoms[ra] = true;
+                                    depth_atoms[ra] = depth_atoms[u] + 1;
+                                    q.push_back(ra);
+                                }
+                            } else {
+                                visited_atoms[v] = true;
+                                placed_atoms[v] = true;
+                                depth_atoms[v] = depth_atoms[u] + 1;
+                                q.push_back(v);
+                            }
                         } else {
+                            if let Some(rc) = ring_comp_id[v] {
+                                for &ra in &ring_comps[rc] {
+                                    visited_atoms[ra] = true;
+                                    depth_atoms[ra] = depth_atoms[u] + 1;
+                                }
+                            } else {
+                                visited_atoms[v] = true;
+                                depth_atoms[v] = depth_atoms[u] + 1;
+                            }
                             collapsed_children.push((v, bi));
                         }
+                    } else if let Some(rc) = ring_comp_id[v] {
+                        for &ra in &ring_comps[rc] {
+                            visited_atoms[ra] = true;
+                            placed_atoms[ra] = true;
+                            depth_atoms[ra] = depth_atoms[u] + 1;
+                            q.push_back(ra);
+                        }
                     } else {
+                        visited_atoms[v] = true;
                         placed_atoms[v] = true;
+                        depth_atoms[v] = depth_atoms[u] + 1;
+                        q.push_back(v);
                     }
-                    q.push_back(v);
                 }
 
                 // Synthesize clean IUPAC 2D geometry for any collapsed (SMILES/InChI) children of `u`
@@ -4154,7 +4715,7 @@ pub fn clean_up_structure_preserving_stereo(
                     let placed_nbrs: Vec<(usize, f64, i32)> = adj[u]
                         .iter()
                         .filter_map(|&(nb, bi)| {
-                            if collapsed_children.iter().any(|&(cv, _)| cv == nb) {
+                            if !placed_atoms[nb] || collapsed_children.iter().any(|&(cv, _)| cv == nb) {
                                 return None;
                             }
                             let dx = mol.atoms[nb].x - mol.atoms[u].x;
@@ -4262,7 +4823,11 @@ pub fn clean_up_structure_preserving_stereo(
                         // Outward bisector away from existing placed neighbors (e.g. exocyclic ring substituents)
                         let sx: f64 = placed_nbrs.iter().map(|(_, a, _)| a.cos()).sum();
                         let sy: f64 = placed_nbrs.iter().map(|(_, a, _)| a.sin()).sum();
-                        let out_ang = (-sy).atan2(-sx);
+                        let out_ang = if sx * sx + sy * sy > 1e-9 {
+                            (-sy).atan2(-sx)
+                        } else {
+                            placed_nbrs[0].1 + std::f64::consts::FRAC_PI_2
+                        };
                         if k == 1 {
                             vec![out_ang]
                         } else {
@@ -4273,9 +4838,40 @@ pub fn clean_up_structure_preserving_stereo(
                         }
                     };
                     for ((v, _), ang) in collapsed_children.into_iter().zip(angles.into_iter()) {
-                        mol.atoms[v].x = mol.atoms[u].x + target_bond_length_pt * ang.cos();
-                        mol.atoms[v].y = mol.atoms[u].y + target_bond_length_pt * ang.sin();
-                        placed_atoms[v] = true;
+                        let target_x = mol.atoms[u].x + target_bond_length_pt * ang.cos();
+                        let target_y = mol.atoms[u].y + target_bond_length_pt * ang.sin();
+                        if let Some(rc) = ring_comp_id[v] {
+                            let dx = target_x - mol.atoms[v].x;
+                            let dy = target_y - mol.atoms[v].y;
+                            for &ra in &ring_comps[rc] {
+                                mol.atoms[ra].x += dx;
+                                mol.atoms[ra].y += dy;
+                            }
+                            let cnt = ring_comps[rc].len() as f64;
+                            let rcx: f64 = ring_comps[rc].iter().map(|&ra| mol.atoms[ra].x).sum::<f64>() / cnt;
+                            let rcy: f64 = ring_comps[rc].iter().map(|&ra| mol.atoms[ra].y).sum::<f64>() / cnt;
+                            let cdx = rcx - target_x;
+                            let cdy = rcy - target_y;
+                            if cdx.hypot(cdy) > 1e-9 {
+                                let rot = ang - cdy.atan2(cdx);
+                                let (sr, cr) = rot.sin_cos();
+                                for &ra in &ring_comps[rc] {
+                                    let rx = mol.atoms[ra].x - target_x;
+                                    let ry = mol.atoms[ra].y - target_y;
+                                    mol.atoms[ra].x = target_x + rx * cr - ry * sr;
+                                    mol.atoms[ra].y = target_y + rx * sr + ry * cr;
+                                }
+                            }
+                            for &ra in &ring_comps[rc] {
+                                placed_atoms[ra] = true;
+                                q.push_back(ra);
+                            }
+                        } else {
+                            mol.atoms[v].x = target_x;
+                            mol.atoms[v].y = target_y;
+                            placed_atoms[v] = true;
+                            q.push_back(v);
+                        }
                     }
                 }
             }
@@ -4283,21 +4879,23 @@ pub fn clean_up_structure_preserving_stereo(
     }
 
     let stereo_after = perceive_stereochemistry(mol);
-    // Only assert preservation for stereocenters/double bonds that already had defined stereo BEFORE cleanup
+    // Preserve stereochemistry for any stereocenters/double bonds that had defined stereo BEFORE cleanup
     // (newly laid-out collapsed `(0,0)` SMILES alkenes legitimately gain E/Z descriptors once 2D coords exist).
-    for (ai, before_code) in &stereo_before.atom_stereo {
-        debug_assert_eq!(
-            stereo_after.atom_stereo.get(ai),
-            Some(before_code),
-            "Tetrahedral stereochemistry inverted during cleanup at atom {ai}"
-        );
-    }
-    for (bi, before_code) in &stereo_before.bond_stereo {
-        debug_assert_eq!(
-            stereo_after.bond_stereo.get(bi),
-            Some(before_code),
-            "Double-bond E/Z stereochemistry inverted during cleanup at bond {bi}"
-        );
+    // If cleanup inverted any pre-existing stereocenter or E/Z alkene (e.g. trans-cyclooctene),
+    // cleanly roll back to pre-cleanup coordinates in both debug and release builds.
+    let stereo_inverted = stereo_before
+        .atom_stereo
+        .iter()
+        .any(|(ai, before_code)| stereo_after.atom_stereo.get(ai) != Some(before_code))
+        || stereo_before
+            .bond_stereo
+            .iter()
+            .any(|(bi, before_code)| stereo_after.bond_stereo.get(bi) != Some(before_code));
+    if stereo_inverted {
+        for (a, &(ox, oy)) in mol.atoms.iter_mut().zip(orig_pos.iter()) {
+            a.x = ox;
+            a.y = oy;
+        }
     }
     let _ = CcVal::compute(mol);
 }
@@ -4854,7 +5452,7 @@ mod tests {
         for (i, a) in bs.iter().enumerate() {
             assert!(a.left >= 0.0 && a.top >= 0.0 && a.right <= 540.0 && a.bottom <= 719.75);
             for b in &bs[i + 1..] {
-                assert!(!(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+                assert!(!(a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom));
             }
         }
         // Already on-page, non-overlapping drawings are left untouched.
@@ -6144,7 +6742,7 @@ mod tests {
 
         // 537 real shipped ChiralCraft nicknames + real Expand/Contract Label + Undo/Redo + P35c override/delete semantics!
         let mut nicks = NicknameTable::with_factory_defaults();
-        assert_eq!(nicks.len(), 537);
+        assert_eq!(nicks.len(), chiralcraft_chem::SHIPPED_NICKNAMES.len());
         assert_eq!(nicks.lookup("Boc").unwrap().fragment.atoms.len(), 7);
         assert_eq!(nicks.lookup("Cbz").unwrap().fragment.atoms.len(), 10);
         assert_eq!(nicks.lookup("Ts").unwrap().fragment.atoms.len(), 10);
@@ -6455,5 +7053,262 @@ mod tests {
         assert_eq!(doc.settings.bond_length_pt, orig + 5.0);
         assert!(doc.revert());
         assert_eq!(doc.settings.bond_length_pt, orig);
+    }
+
+    #[test]
+    fn test_audit_wave3_biphenyl_cleanup_separates_rings() {
+        let mut biph = chiralcraft_formats::smiles_to_molecule("c1ccc(-c2ccccc2)cc1").unwrap();
+        clean_up_structure_preserving_stereo(&mut biph, &[], 14.4);
+        assert_eq!(biph.atoms.len(), 12);
+        for b in &biph.bonds {
+            let a1 = &biph.atoms[b.begin_atom];
+            let a2 = &biph.atoms[b.end_atom];
+            let d = (a2.x - a1.x).hypot(a2.y - a1.y);
+            assert!((d - 14.4).abs() < 0.2, "bond length {d} deviated from 14.4");
+        }
+        for i in 0..biph.atoms.len() {
+            for j in (i + 1)..biph.atoms.len() {
+                let d = (biph.atoms[i].x - biph.atoms[j].x).hypot(biph.atoms[i].y - biph.atoms[j].y);
+                assert!(d > 8.0, "biphenyl atoms {i} and {j} overlap at distance {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_audit_wave3_bridged_norbornane_and_trans_cyclooctene_stereo() {
+        let mut norb = build_norbornane_2d(14.4);
+        clean_up_structure_preserving_stereo(&mut norb, &[], 14.4);
+        for b in &norb.bonds {
+            let a1 = &norb.atoms[b.begin_atom];
+            let a2 = &norb.atoms[b.end_atom];
+            let d = (a2.x - a1.x).hypot(a2.y - a1.y);
+            assert!(d <= 1.6 * 14.4 + 1e-6, "norbornane bond blew up to {d}");
+        }
+
+        // trans-Cyclooctene (E alkene inside 8-membered ring): cleanup must not panic or invert E -> Z.
+        let mut tco = ChemMolecule::new();
+        let coords = [
+            (-7.2, 0.0),
+            (7.2, 0.0),
+            (14.4, 12.0),
+            (24.0, 2.0),
+            (18.0, -14.0),
+            (0.0, -22.0),
+            (-18.0, -22.0),
+            (-14.4, -12.0),
+        ];
+        for (i, &(x, y)) in coords.iter().enumerate() {
+            let mut a = ChemAtom::new((i + 1) as u32, 6);
+            a.x = x;
+            a.y = y;
+            tco.add_atom(a);
+        }
+        for i in 0..8 {
+            let ord = if i == 0 { 2 } else { 1 };
+            tco.add_bond((20 + i) as u32, i, (i + 1) % 8, ord, BondDisplay::Solid);
+        }
+        let before = perceive_stereochemistry(&tco);
+        assert!(
+            before.bond_stereo.contains_key(&0),
+            "trans-cyclooctene seed must have defined E/Z stereo before cleanup"
+        );
+        clean_up_structure_preserving_stereo(&mut tco, &[], 14.4);
+        let after = perceive_stereochemistry(&tco);
+        assert_eq!(after.bond_stereo.get(&0), before.bond_stereo.get(&0));
+    }
+
+    #[test]
+    fn test_audit_wave3_collapsed_spiro_cleanup() {
+        let mut spiro = chiralcraft_formats::smiles_to_molecule("C1CCCCC12CCCCC2").unwrap();
+        clean_up_structure_preserving_stereo(&mut spiro, &[], 14.4);
+        assert_eq!(spiro.atoms.len(), 11);
+        for i in 0..spiro.atoms.len() {
+            for j in (i + 1)..spiro.atoms.len() {
+                let d = (spiro.atoms[i].x - spiro.atoms[j].x).hypot(spiro.atoms[i].y - spiro.atoms[j].y);
+                assert!(d > 6.0, "collapsed spiro rings overlapped: atoms {i},{j} dist {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_audit_wave3_horizontal_and_single_atom_layout() {
+        let mk_horiz = || {
+            let mut m = ChemMolecule::new();
+            m.add_atom(ChemAtom::new(1, 6));
+            let mut c2 = ChemAtom::new(2, 6);
+            c2.x = 14.4;
+            m.add_atom(c2);
+            m.add_bond(3, 0, 1, 1, BondDisplay::Solid);
+            m
+        };
+        let mk_na = || {
+            let mut m = ChemMolecule::new();
+            let mut na = ChemAtom::new(1, 11);
+            na.charge = 1;
+            m.add_atom(na);
+            m
+        };
+        let mut mols = vec![mk_horiz(), mk_horiz(), mk_na(), mk_na()];
+        layout_imported_molecules(&mut mols, 540.0, 719.75);
+        let bs: Vec<Rect2D> = mols.iter().filter_map(mol_bounds).collect();
+        for (i, a) in bs.iter().enumerate() {
+            for b in &bs[i + 1..] {
+                assert!(!(a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom));
+            }
+        }
+    }
+
+    #[test]
+    fn test_audit_wave3_svg_radicals_hash_quadruple_and_padding() {
+        let mut doc = InteractiveDocument::new_saved_seed("svg_w3", DocumentSettings::acs_document_1996());
+        let mut mol = ChemMolecule::new();
+        let mut a0 = ChemAtom::new(1, 6);
+        a0.x = 0.0;
+        a0.y = 0.0;
+        a0.radical = 1;
+        let mut a1 = ChemAtom::new(2, 6);
+        a1.x = 20.0;
+        a1.y = 0.0;
+        a1.radical = 2;
+        let mut a2 = ChemAtom::new(3, 6);
+        a2.x = 40.0;
+        a2.y = 0.0;
+        a2.radical = 3;
+        let d_z = get_pseudo_atom_by_symbol("D").unwrap().z;
+        let mut a3 = ChemAtom::new(4, d_z);
+        a3.x = 60.0;
+        a3.y = 0.0;
+        mol.add_atom(a0);
+        mol.add_atom(a1);
+        mol.add_atom(a2);
+        mol.add_atom(a3);
+        mol.add_bond(5, 0, 1, 4, BondDisplay::Solid);
+        mol.add_bond(6, 1, 2, 1, BondDisplay::Hash);
+        mol.add_bond(7, 2, 3, 5, BondDisplay::Solid);
+        doc.scene.molecules.push(mol);
+        doc.scene.gel_plates.push(SceneGelPlate::default_at(50, 100.0, 20.0));
+        doc.scene.header_footer.header = Some("Wave3 Header".to_string());
+
+        let svg = doc.to_svg_styled_padded(false, false, 1.0, 3.6, 20.0);
+        assert!(svg.contains(">•<"), "doublet radical missing");
+        assert!(svg.contains(">:<"), "singlet radical missing");
+        assert!(svg.contains(">••<"), "triplet radical missing");
+        assert!(svg.contains(">D<"), "deuterium pseudo-atom symbol missing");
+        assert!(svg.contains("<polygon"), "dative order==5 arrowhead missing");
+        assert_eq!(
+            svg.matches("Wave3 Header").count(),
+            1,
+            "header must render once without duplication"
+        );
+        // Uniform Hash ticks: ticks on bond 1->2 (x in 20..40, horizontal) must all have identical |y2 - y1|.
+        let hash_y_spans: Vec<f64> = svg
+            .lines()
+            .filter(|l| l.starts_with("<line ") && !l.contains("stroke-dasharray"))
+            .filter_map(|l| {
+                let get = |k: &str| -> Option<f64> {
+                    let p = l.find(k)?;
+                    let rest = &l[p + k.len()..];
+                    let end = rest.find('"')?;
+                    rest[..end].parse::<f64>().ok()
+                };
+                let (x1, y1, x2, y2) = (get("x1=\"")?, get("y1=\"")?, get("x2=\"")?, get("y2=\"")?);
+                if (x1 - x2).abs() < 0.05 && x1 > 20.0 && x1 < 40.5 {
+                    Some((y2 - y1).abs())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(hash_y_spans.len() >= 3, "expected hash ticks, got {hash_y_spans:?}");
+        for &span in &hash_y_spans {
+            assert!((span - hash_y_spans[0]).abs() < 0.05, "Hash ticks must be uniform width: {hash_y_spans:?}");
+        }
+        // Quadruple bond between x=0 and x=20 must draw 4 horizontal parallel lines.
+        let quad_lines = svg
+            .lines()
+            .filter(|l| l.starts_with("<line ") && l.contains("x1=\"0.00\"") && l.contains("x2=\"20.00\""))
+            .count();
+        assert_eq!(quad_lines, 4, "quadruple bond must emit 4 parallel lines");
+
+        // CDXML round-trip for gel_plates
+        let rt = InteractiveDocument::from_cdxml(&doc.to_cdxml());
+        assert_eq!(rt.scene.gel_plates.len(), 1);
+    }
+
+    #[test]
+    fn test_audit_wave3_caption_font_and_warning_roundtrip() {
+        let mut settings = DocumentSettings::acs_document_1996();
+        settings.label_font = "Arial".to_string();
+        settings.caption_font = "Times New Roman".to_string();
+        let mut doc = InteractiveDocument::new_saved_seed("font_rt", settings);
+        doc.scene.captions.push(CaptionNode {
+            id: 10,
+            x: 50.0,
+            y: 60.0,
+            text: "CH5".to_string(),
+            element: None,
+            generic_nickname: None,
+            warning: Some("An atom in this label has an invalid valence.".to_string()),
+            justification: LabelJustification::Left,
+        });
+        let xml = doc.to_cdxml().to_xml_string();
+        assert!(xml.contains("<font id=\"4\""));
+        assert!(xml.contains("CaptionFont=\"4\""));
+        assert!(xml.contains("Warning=\"An atom in this label has an invalid valence.\""));
+        let back = InteractiveDocument::from_cdxml(&CdxmlDocument::parse(&xml).unwrap());
+        assert_eq!(back.settings.label_font, "Arial");
+        assert_eq!(back.settings.caption_font, "Times New Roman");
+        assert_eq!(
+            back.scene.captions[0].warning.as_deref(),
+            Some("An atom in this label has an invalid valence.")
+        );
+    }
+
+    #[test]
+    fn test_audit_wave3_distribute_molecules_wide_first() {
+        let mk_box = |x0: f64, x1: f64| {
+            let mut m = ChemMolecule::new();
+            let mut a = ChemAtom::new(1, 6);
+            a.x = x0;
+            let mut b = ChemAtom::new(2, 6);
+            b.x = x1;
+            m.add_atom(a);
+            m.add_atom(b);
+            m.add_bond(3, 0, 1, 1, BondDisplay::Solid);
+            m
+        };
+        let mut mols = vec![mk_box(0.0, 100.0), mk_box(10.0, 20.0), mk_box(30.0, 40.0)];
+        distribute_molecules(&mut mols, DistributeAxis::Horizontal);
+        let max_r = mols
+            .iter()
+            .filter_map(mol_bounds)
+            .map(|b| b.right)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_r - 100.0).abs() < 1e-6, "outermost right edge 100.0 must be preserved, got {max_r}");
+    }
+
+    #[test]
+    fn test_audit_wave3_analyze_endpoint_hcn_and_misc() {
+        let res = analyze_endpoint_label("HCN", EndpointSide::Left, LabelJustification::Auto, 2, true);
+        assert_eq!(res.raw_label, "CN");
+        assert_eq!(res.attached_element_z, 6);
+        assert_eq!(res.attached_symbol, "C");
+
+        let npr = analyze_left_endpoint_label("nPr", LabelJustification::Auto, 1, true);
+        assert_eq!(npr.terminal_substituents, vec![(1, 2), (6, 1)]);
+        let sbu = analyze_left_endpoint_label("sBu", LabelJustification::Auto, 1, true);
+        assert_eq!(sbu.terminal_substituents, vec![(1, 1), (6, 2)]);
+
+        // hit_test skips invisible atoms/bonds
+        let mut m = ChemMolecule::new();
+        let mut a0 = ChemAtom::new(1, 6);
+        a0.visible = false;
+        let mut a1 = ChemAtom::new(2, 6);
+        a1.x = 14.4;
+        m.add_atom(a0);
+        m.add_atom(a1);
+        m.add_bond(3, 0, 1, 1, BondDisplay::Solid);
+        assert_eq!(hit_test_atom(&m, 0.0, 0.0, 5.0), None);
+        assert_eq!(hit_test_bond(&m, 7.2, 0.0, 5.0), None);
     }
 }

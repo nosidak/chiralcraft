@@ -92,7 +92,6 @@ fn perceive_3d_bonds_and_scale_with_transform(
 ) -> (f64, (f64, f64, f64)) {
     let n = mol.atoms.len();
     let mut next_bid = (mol.bonds.len() as u32) + (n as u32) + 1;
-    let mut bond_lens_ang = Vec::new();
 
     // Deuterium/tritium pseudo-atoms (225/226) bond like hydrogen.
     let eff_z = |z: i32| if z == 225 || z == 226 { 1 } else { z };
@@ -126,32 +125,13 @@ fn perceive_3d_bonds_and_scale_with_transform(
                     };
                     mol.add_bond(next_bid, i, j, ord, BondDisplay::Solid);
                     next_bid += 1;
-                    if zi > 1 && zj > 1 {
-                        bond_lens_ang.push(d);
-                    }
-                }
-            }
-        }
-    } else {
-        for b in &mol.bonds {
-            if b.begin_atom < n && b.end_atom < n {
-                let (xi, yi, zci) = coords_ang[b.begin_atom];
-                let (xj, yj, zcj) = coords_ang[b.end_atom];
-                let d = ((xj - xi).powi(2) + (yj - yi).powi(2) + (zcj - zci).powi(2)).sqrt();
-                if d > 0.4 {
-                    bond_lens_ang.push(d);
                 }
             }
         }
     }
 
-    let median_ang = if !bond_lens_ang.is_empty() {
-        bond_lens_ang.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        bond_lens_ang[bond_lens_ang.len() / 2]
-    } else {
-        1.50
-    };
-    let scale = target_blen / median_ang.max(0.5);
+    // Fixed physical scale matching PT_PER_ANG = 14.40 / 1.50 = 9.60 pt/Å in forcefield.rs & quantum.rs.
+    let scale = target_blen / 1.50;
 
     let mut cx = 0.0;
     let mut cy = 0.0;
@@ -199,18 +179,8 @@ pub fn xyz_to_molecule(xyz: &str) -> Result<ChemMolecule, String> {
         if toks.len() < 4 {
             continue;
         }
-        // Atomic numbers ("6") are a common XYZ element form; otherwise strip label suffixes ("C12", "O2-").
-        let z = match toks[0].parse::<i32>() {
-            Ok(z) if (1..=118).contains(&z) => z,
-            _ => {
-                let sym = toks[0].trim_end_matches(|c: char| c.is_ascii_digit() || c == '+' || c == '-');
-                match sym {
-                    "D" => 225,
-                    "T" => 226,
-                    _ => get_element_by_symbol(sym).map(|e| e.z).unwrap_or(6),
-                }
-            }
-        };
+        // Atomic numbers ("6") or case-insensitive symbols ("CL", "fe", "d", "C12", "O2-").
+        let z = extract_cif_element(toks[0]);
         let parse_coord = |t: &str, axis: &str| -> Result<f64, String> {
             t.parse::<f64>()
                 .ok()
@@ -314,7 +284,12 @@ fn extract_cif_element(raw: &str) -> i32 {
 /// Extracts atomic number from PDB columns 76..78 (explicit element) or 12..16 (atom name),
 /// avoiding false matches of standard organic/protein atom names (`CA`, `CD`, `NE`, `HG`, `1HB`) as metals/noble gases!
 fn extract_pdb_element(line: &str) -> i32 {
-    if let Some(elem_col) = line.get(76..78).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(elem_col) = (line.len() > 76)
+        .then(|| line.get(76..line.len().min(78)))
+        .flatten()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         return extract_cif_element(elem_col);
     }
     let name_col = line.get(12..16).unwrap_or(" C  ");
@@ -361,9 +336,17 @@ pub fn cif_to_molecule_with_cell(cif: &str) -> Result<(ChemMolecule, CrystalUnit
     let mut gamma = 90.0_f64;
 
     let lines: Vec<&str> = cif.lines().collect();
+    let mut seen_data_block = false;
     for line in &lines {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data_")) {
+            if seen_data_block {
+                break;
+            }
+            seen_data_block = true;
             continue;
         }
         let mut parts = t.split_whitespace();
@@ -408,10 +391,19 @@ pub fn cif_to_molecule_with_cell(cif: &str) -> Result<(ChemMolecule, CrystalUnit
         if lines[i].trim().eq_ignore_ascii_case("loop_") {
             i += 1;
             let mut cols = Vec::new();
-            while i < lines.len() && lines[i].trim().starts_with('_') {
-                // A tag line holds just the data name (anything after it is a comment or stray text).
-                cols.push(normalize_cif_tag(lines[i].split_whitespace().next().unwrap_or("")));
-                i += 1;
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if lt.is_empty() || lt.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                if lt.starts_with('_') {
+                    // A tag line holds just the data name (anything after it is a comment or stray text).
+                    cols.push(normalize_cif_tag(lt.split_whitespace().next().unwrap_or("")));
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             let ix = cols.iter().position(|k| k == "_atom_site_fract_x");
             let iy = cols.iter().position(|k| k == "_atom_site_fract_y");
@@ -489,8 +481,9 @@ pub fn pdb_to_molecule(pdb: &str) -> Result<ChemMolecule, String> {
     let mut coords = Vec::new();
     let mut serial_to_idx: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     let mut conect_pairs: Vec<(i32, i32)> = Vec::new();
-    // Alternate locations (col 17): keep blank plus the first altLoc seen, not every conformer.
-    let mut first_alt: Option<u8> = None;
+    let mut is_hetatm: Vec<bool> = Vec::new();
+    // Alternate locations (col 17): keep blank plus the first altLoc seen per residue (chain, resSeq, iCode).
+    let mut first_alt: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
 
     let mut in_first_model = true;
     for line in pdb.lines() {
@@ -517,7 +510,12 @@ pub fn pdb_to_molecule(pdb: &str) -> Result<ChemMolecule, String> {
             }
             let alt = line.as_bytes().get(16).copied().unwrap_or(b' ');
             if alt != b' ' {
-                if *first_alt.get_or_insert(alt) != alt {
+                let res_key = (line.len() > 21)
+                    .then(|| line.get(21..line.len().min(27)))
+                    .flatten()
+                    .unwrap_or("")
+                    .to_string();
+                if *first_alt.entry(res_key).or_insert(alt) != alt {
                     continue;
                 }
             }
@@ -526,6 +524,7 @@ pub fn pdb_to_molecule(pdb: &str) -> Result<ChemMolecule, String> {
             serial_to_idx.insert(serial, idx);
             mol.add_atom(ChemAtom::new((idx + 1) as u32, z));
             coords.push((x, y, zc));
+            is_hetatm.push(line.starts_with("HETATM"));
         } else if line.starts_with("CONECT") {
             // Fixed-width 5-column PDB CONECT fields (handles >= 10,000 atoms where fields touch).
             // Only cols 7-31 (atom + 4 bonded atoms) are covalent bonds; legacy cols 32-61 are H-bonds/salt bridges.
@@ -574,8 +573,9 @@ pub fn pdb_to_molecule(pdb: &str) -> Result<ChemMolecule, String> {
             conect_bonds.push((key.0, key.1, n1.max(n2).clamp(1, 3)));
         }
     }
-    // CONECT usually covers only HETATM/non-standard links; atoms it never mentions (e.g. the protein)
-    // still need distance-based bonds, but perceived bonds touching CONECT atoms are discarded.
+    // CONECT usually covers HETATM ligands and inter-residue disulfide/metal links; only drop
+    // perceived bonds whose exact pair is in CONECT or where both endpoints are CONECT-covered HETATM
+    // atoms, so CONECT disulfide/metal links never sever standard ATOM protein covalent bonds.
     let mut covered = vec![false; mol.atoms.len()];
     for &(a, b, _) in &conect_bonds {
         covered[a] = true;
@@ -583,7 +583,16 @@ pub fn pdb_to_molecule(pdb: &str) -> Result<ChemMolecule, String> {
     }
     let _ = perceive_3d_bonds_and_scale_with_transform(&mut mol, &coords, 14.40, true);
     if !conect_bonds.is_empty() {
-        mol.bonds.retain(|b| !covered[b.begin_atom] && !covered[b.end_atom]);
+        mol.bonds.retain(|b| {
+            let key = (b.begin_atom.min(b.end_atom), b.begin_atom.max(b.end_atom));
+            if seen.contains(&key) {
+                return false;
+            }
+            if is_hetatm[b.begin_atom] && is_hetatm[b.end_atom] && covered[b.begin_atom] && covered[b.end_atom] {
+                return false;
+            }
+            true
+        });
         let mut next_bid = mol.bonds.iter().map(|b| b.id).max().unwrap_or(0).max(mol.atoms.len() as u32) + 1;
         for (a, b, ord) in conect_bonds {
             mol.add_bond(next_bid, a, b, ord, BondDisplay::Solid);
@@ -695,6 +704,7 @@ pub fn poscar_to_molecule_with_cell(poscar: &str) -> Result<(ChemMolecule, Cryst
             .split_whitespace()
             .take(3)
             .filter_map(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .collect();
         if vals.len() < 3 {
             continue;
@@ -854,5 +864,75 @@ END
         assert!(has(0, 1).is_some(), "protein N-CA perceived even though CONECT exists");
         assert_eq!(has(4, 5).map(|b| b.order), Some(2), "repeated CONECT entry = double bond");
         assert!(has(4, 0).is_none(), "H-bond column (atom 1) ignored");
+    }
+
+    #[test]
+    fn test_xyz_cif_pdb_poscar_wave2_fixes() {
+        // #54: Fixed physical scale (14.40 / 1.50 = 9.60 pt/Å) preserved for non-1.50Å bonds (e.g. C#C = 1.20Å)
+        let alkyne = "2\nacetylene core\nC 0.0 0.0 0.0\nC 1.20 0.0 0.0\n";
+        let am = xyz_to_molecule(alkyne).unwrap();
+        let dx = (am.atoms[1].x - am.atoms[0].x).abs();
+        assert!((dx - 1.20 * (14.40 / 1.50)).abs() < 1e-6, "got dx={dx}");
+
+        // #56: Case-insensitive XYZ element symbols including d/t
+        let ci_xyz = "4\nci\nCL 0.0 0.0 0.0\nfe 2.2 0.0 0.0\nd 0.0 1.27 0.0\nt 0.0 -1.27 0.0\n";
+        let cim = xyz_to_molecule(ci_xyz).unwrap();
+        assert_eq!(
+            cim.atoms.iter().map(|a| a.z).collect::<Vec<_>>(),
+            vec![17, 26, 225, 226]
+        );
+
+        // #55: Disulfide CONECT on ATOM records must NOT sever CB-SG protein covalent bonds
+        // #88: Per-residue altLoc (res 2 with B/C keeps B) & 77-char element column
+        let pdb = "\
+ATOM      1  CB  CYS A   1       0.000   0.000   0.000  1.00  0.00           C
+ATOM      2  SG  CYS A   1       1.810   0.000   0.000  1.00  0.00           S
+ATOM      3  SG  CYS A   2       3.850   0.000   0.000  1.00  0.00           S
+ATOM      4  CB  CYS A   2       5.660   0.000   0.000  1.00  0.00           C
+ATOM      5  CA AALA A   3      10.000   0.000   0.000  0.50  0.00           C
+ATOM      6  CA BALA A   3      10.100   0.000   0.000  0.50  0.00           C
+ATOM      7  CA BGLY A   4      15.000   0.000   0.000  0.50  0.00          N
+ATOM      8  CA CGLY A   4      15.100   0.000   0.000  0.50  0.00          N
+CONECT    2    3
+END
+";
+        let pm = pdb_to_molecule(pdb).unwrap();
+        assert_eq!(pm.atoms.len(), 6, "res 3 keeps A, res 4 keeps B");
+        assert_eq!(pm.atoms[5].z, 7, "77-char element column 'N' read cleanly");
+        let has_bond = |u: usize, v: usize| {
+            pm.bonds
+                .iter()
+                .any(|b| (b.begin_atom, b.end_atom) == (u, v) || (b.begin_atom, b.end_atom) == (v, u))
+        };
+        assert!(has_bond(0, 1), "CYS1 CB-SG preserved");
+        assert!(has_bond(1, 2), "disulfide SG-SG present");
+        assert!(has_bond(2, 3), "CYS2 SG-CB preserved");
+
+        // #88: CIF ignores second data_ block cell params and skips comments/blank lines inside loop_ tags
+        let cif = "\
+data_first
+_cell_length_a 5.0
+_cell_length_b 5.0
+_cell_length_c 5.0
+loop_
+# tag comment
+_atom_site_label
+
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 C 0.0 0.0 0.0
+data_second
+_cell_length_a 99.0
+";
+        let (cm, cell) = cif_to_molecule_with_cell(cif).unwrap();
+        assert_eq!(cm.atoms.len(), 1);
+        assert!((cell.a - 5.0).abs() < 1e-9);
+
+        // #88: POSCAR skips NaN coordinates
+        let poscar = "nan test\n1.0\n5 0 0\n0 5 0\n0 0 5\nC\n2\nDirect\nNaN 0 0\n0 0 0\n";
+        let (pmol, _) = poscar_to_molecule_with_cell(poscar).unwrap();
+        assert_eq!(pmol.atoms.len(), 1);
     }
 }

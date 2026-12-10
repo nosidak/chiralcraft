@@ -89,7 +89,7 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"predict_nmr","description":"Predict 1H-NMR (400 MHz) or 13C-NMR (100 MHz) chemical shifts and multiplicities from SMILES.","inputSchema":{"type":"object","properties":{"smiles":{"type":"string"},"nucleus":{"type":"string","enum":["1H","13C"]}},"required":["smiles"]}},"#,
         r#"{"name":"name_to_structure","description":"Convert an IUPAC or common chemical name into SMILES, MOL V3000, and an editable ChiralCraft SVG.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"stylesheet":{"type":"string"}},"required":["name"]}},"#,
         r#"{"name":"render_editable_svg","description":"Render a SMILES structure to a self-contained editable ChiralCraft SVG (compatible with WordCraft/DeckCraft) and optionally write it to output_path.","inputSchema":{"type":"object","properties":{"smiles":{"type":"string"},"stylesheet":{"type":"string"},"transparent":{"type":"boolean"},"dark_ink":{"type":"boolean"},"caption":{"type":"string"},"output_path":{"type":"string"}},"required":["smiles"]}},"#,
-        r#"{"name":"search_chem_db","description":"Search PubChem and/or ChEMBL by compound name, CAS, CID, ChEMBL ID, formula, or SMILES.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"source":{"type":"string","enum":["both","pubchem","chembl"]}},"required":["query"]}},"#,
+        r#"{"name":"search_chem_db","description":"Search PubChem and/or ChEMBL by compound name, CAS, CID, ChEMBL ID, formula, or SMILES.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"source":{"type":"string","enum":["both","pubchem","chembl"]},"mode":{"type":"string","enum":["name_or_id","smiles","similarity","substructure"]}},"required":["query"]}},"#,
         r#"{"name":"inspect_file","description":"Inspect a chemical or editable media file (.cdxml, .cdx, .mol, .sdf, .xyz, .cif, .pdb, POSCAR, .svg, .png, .pdf) and report molecules, formula, MW, and name.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},"#,
         r#"{"name":"convert_file","description":"Convert between supported chemical/vector formats (.cdxml, .cdx, .mol, .sdf, .rxn, .xyz, .cif, .pdb, POSCAR, .svg, .png, .pdf, .eps).","inputSchema":{"type":"object","properties":{"input_path":{"type":"string"},"output_path":{"type":"string"}},"required":["input_path","output_path"]}},"#,
         r#"{"name":"diff_files","description":"Perform a chemistry-aware diff between two chemical or editable media files (.cdxml, .svg, .png, .pdf, .mol, .sdf).","inputSchema":{"type":"object","properties":{"left_path":{"type":"string"},"right_path":{"type":"string"}},"required":["left_path","right_path"]}},"#,
@@ -122,6 +122,24 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
         return Some(rpc_err(None, -32600, "Invalid Request: expected JSON object"));
     }
     let id = root.get("id");
+    let valid_id = matches!(
+        id,
+        None | Some(JsonValue::String(_)) | Some(JsonValue::Number(_)) | Some(JsonValue::Null)
+    );
+    if !valid_id {
+        return Some(rpc_err(
+            None,
+            -32600,
+            "Invalid Request: id must be string, number, or null",
+        ));
+    }
+    if root.get("jsonrpc") != Some(&JsonValue::String("2.0".into())) {
+        return Some(rpc_err(
+            id,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
     let Some(method) = root.get("method").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) else {
         return Some(rpc_err(id, -32600, "Invalid Request: missing or invalid method"));
     };
@@ -166,21 +184,41 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
     }
 }
 
-fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String> {
-    let get_s = |k: &str| -> Option<&str> { args?.get(k)?.as_str() };
-    let get_b = |k: &str, default: bool| -> bool {
+fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, String> {
+    let req_str = |k: &str| -> Result<&'a str, String> {
         match args.and_then(|a| a.get(k)) {
-            Some(JsonValue::Bool(b)) => *b,
-            _ => default,
+            Some(JsonValue::String(s)) => Ok(s.as_str()),
+            Some(_) => Err(format!("Invalid argument '{k}': expected string")),
+            None => Err(format!("Missing required argument: {k}")),
         }
     };
+    let opt_str = |k: &str| -> Result<Option<&'a str>, String> {
+        match args.and_then(|a| a.get(k)) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(format!("Invalid argument '{k}': expected string")),
+        }
+    };
+    let opt_bool = |k: &str, default: bool| -> Result<bool, String> {
+        match args.and_then(|a| a.get(k)) {
+            None | Some(JsonValue::Null) => Ok(default),
+            Some(JsonValue::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("Invalid argument '{k}': expected boolean")),
+        }
+    };
+    macro_rules! tool_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(msg) => return Ok(tool_text_result(&msg, true)),
+            }
+        };
+    }
     let dict = NameDictionary::with_builtins();
 
     Ok(match name {
         "analyze_smiles" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], 14.40);
@@ -205,10 +243,8 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "predict_nmr" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
-            let is_13c = match get_s("nucleus") {
+            let smi = tool_try!(req_str("smiles"));
+            let is_13c = match tool_try!(opt_str("nucleus")) {
                 None => false,
                 Some(n) if n.eq_ignore_ascii_case("1h") => false,
                 Some(n) if n.eq_ignore_ascii_case("13c") => true,
@@ -229,10 +265,8 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "name_to_structure" => {
-            let Some(nm) = get_s("name") else {
-                return Ok(tool_text_result("Missing required argument: name", true));
-            };
-            let st = resolve_stylesheet(get_s("stylesheet"));
+            let nm = tool_try!(req_str("name"));
+            let st = resolve_stylesheet(tool_try!(opt_str("stylesheet")));
             match dict.name_to_smiles(nm).and_then(|s| Ok((s.clone(), smiles_to_molecule(&s)?))) {
                 Ok((smi, mut mol)) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], st.bond_length_pt);
@@ -247,12 +281,12 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "render_editable_svg" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
-            let st = resolve_stylesheet(get_s("stylesheet"));
-            let transparent = get_b("transparent", true);
-            let dark_ink = get_b("dark_ink", false);
+            let smi = tool_try!(req_str("smiles"));
+            let st = resolve_stylesheet(tool_try!(opt_str("stylesheet")));
+            let transparent = tool_try!(opt_bool("transparent", true));
+            let dark_ink = tool_try!(opt_bool("dark_ink", false));
+            let caption_opt = tool_try!(opt_str("caption"));
+            let out_path_opt = tool_try!(opt_str("output_path"));
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], st.bond_length_pt);
@@ -266,9 +300,10 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
                     };
                     let mut doc = InteractiveDocument::new_saved_seed("render.svg", st);
                     doc.scene.molecules.push(mol);
-                    if let Some(cap_txt) = get_s("caption") {
+                    if let Some(cap_txt) = caption_opt {
+                        let cap_id = chiralcraft_doc::max_scene_object_id(&doc.scene).saturating_add(1);
                         doc.scene.captions.push(chiralcraft_doc::CaptionNode {
-                            id: 900,
+                            id: cap_id,
                             text: cap_txt.to_string(),
                             x: cap_x,
                             y: cap_y,
@@ -279,7 +314,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
                         });
                     }
                     let svg = doc.to_svg_styled(transparent, dark_ink, 1.0, 3.6);
-                    if let Some(out_p) = get_s("output_path") {
+                    if let Some(out_p) = out_path_opt {
                         if let Err(e) = crate::io_bridge::atomic_write_text(out_p, &svg) {
                             return Ok(tool_text_result(&format!("Write error for {out_p}: {e}"), true));
                         }
@@ -291,37 +326,63 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "search_chem_db" => {
-            let Some(q) = get_s("query") else {
-                return Ok(tool_text_result("Missing required argument: query", true));
-            };
-            let src = get_s("source").unwrap_or("both").to_ascii_lowercase();
+            let q = tool_try!(req_str("query"));
+            let src = tool_try!(opt_str("source")).unwrap_or("both").to_ascii_lowercase();
             if !matches!(src.as_str(), "both" | "pubchem" | "chembl") {
                 return Ok(tool_text_result(
                     &format!("Invalid source '{src}': expected 'both', 'pubchem', or 'chembl'"),
                     true,
                 ));
             }
-            let mut lines = Vec::new();
-            let mut errs = Vec::new();
-            if src == "both" || src == "pubchem" {
-                match query_pubchem_public(q, DbSearchMode::NameOrId, 85) {
-                    Ok(hits) => {
-                        for h in hits.into_iter().take(5) {
-                            lines.push(format!("[PubChem] {} | {} | {} | MW {} | SMILES: {}", h.id, h.name, h.formula, h.molecular_weight, h.smiles));
-                        }
-                    }
-                    Err(e) => errs.push(format!("PubChem: {e}")),
+            let mode_opt = tool_try!(opt_str("mode"));
+            let (db_mode, allow_smiles_fallback) = match mode_opt.map(|m| m.to_ascii_lowercase()).as_deref() {
+                None | Some("name_or_id") => (DbSearchMode::NameOrId, true),
+                Some("smiles") => (DbSearchMode::ExactSmiles, false),
+                Some("similarity") => (DbSearchMode::Similarity2D, false),
+                Some("substructure") => (DbSearchMode::Substructure, false),
+                Some(other) => {
+                    return Ok(tool_text_result(
+                        &format!(
+                            "Invalid mode '{other}': expected 'name_or_id', 'smiles', 'similarity', or 'substructure'"
+                        ),
+                        true,
+                    ));
                 }
-            }
-            if src == "both" || src == "chembl" {
-                match query_chembl_public(q, DbSearchMode::NameOrId, 85) {
-                    Ok(hits) => {
-                        for h in hits.into_iter().take(5) {
-                            let ph = h.max_phase.as_deref().unwrap_or("—");
-                            lines.push(format!("[ChEMBL] {} | {} | {} | MW {} | Phase: {} | SMILES: {}", h.id, h.name, h.formula, h.molecular_weight, ph, h.smiles));
+            };
+            let run_db = |mode: DbSearchMode| -> (Vec<String>, Vec<String>) {
+                let mut lines = Vec::new();
+                let mut errs = Vec::new();
+                if src == "both" || src == "pubchem" {
+                    match query_pubchem_public(q, mode, 85) {
+                        Ok(hits) => {
+                            for h in hits.into_iter().take(5) {
+                                lines.push(format!("[PubChem] {} | {} | {} | MW {} | SMILES: {}", h.id, h.name, h.formula, h.molecular_weight, h.smiles));
+                            }
                         }
+                        Err(e) => errs.push(format!("PubChem: {e}")),
                     }
-                    Err(e) => errs.push(format!("ChEMBL: {e}")),
+                }
+                if src == "both" || src == "chembl" {
+                    match query_chembl_public(q, mode, 85) {
+                        Ok(hits) => {
+                            for h in hits.into_iter().take(5) {
+                                let ph = h.max_phase.as_deref().unwrap_or("—");
+                                lines.push(format!("[ChEMBL] {} | {} | {} | MW {} | Phase: {} | SMILES: {}", h.id, h.name, h.formula, h.molecular_weight, ph, h.smiles));
+                            }
+                        }
+                        Err(e) => errs.push(format!("ChEMBL: {e}")),
+                    }
+                }
+                (lines, errs)
+            };
+            let (mut lines, mut errs) = run_db(db_mode);
+            if lines.is_empty() && allow_smiles_fallback && smiles_to_molecule(q).is_ok() {
+                let (fb_lines, fb_errs) = run_db(DbSearchMode::ExactSmiles);
+                if !fb_lines.is_empty() {
+                    lines = fb_lines;
+                    errs.clear();
+                } else if errs.is_empty() {
+                    errs = fb_errs;
                 }
             }
             if lines.is_empty() {
@@ -335,9 +396,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "inspect_file" => {
-            let Some(path) = get_s("path") else {
-                return Ok(tool_text_result("Missing required argument: path", true));
-            };
+            let path = tool_try!(req_str("path"));
             match load_document_any(path) {
                 Ok(doc) => {
                     let mut lines = vec![format!(
@@ -359,18 +418,16 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "convert_file" => {
-            let (Some(inp), Some(outp)) = (get_s("input_path"), get_s("output_path")) else {
-                return Ok(tool_text_result("Missing input_path or output_path", true));
-            };
+            let inp = tool_try!(req_str("input_path"));
+            let outp = tool_try!(req_str("output_path"));
             match load_document_any(inp).and_then(|d| save_document_any(&d, outp)) {
                 Ok(()) => tool_text_result(&format!("Converted {inp} -> {outp}"), false),
                 Err(e) => tool_text_result(&format!("Convert failed: {e}"), true),
             }
         }
         "diff_files" => {
-            let (Some(lp), Some(rp)) = (get_s("left_path"), get_s("right_path")) else {
-                return Ok(tool_text_result("Missing left_path or right_path", true));
-            };
+            let lp = tool_try!(req_str("left_path"));
+            let rp = tool_try!(req_str("right_path"));
             match (load_document_any(lp), load_document_any(rp)) {
                 (Ok(ld), Ok(rd)) => {
                     let diff = chiralcraft_doc::compare_documents(&ld, &rd);
@@ -381,9 +438,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "medchem_scorecard" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mol) => {
                     let mc = chiralcraft_chem::compute_medchem_report(&mol);
@@ -406,10 +461,8 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "simulate_hrms" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
-            let adduct = get_s("adduct").unwrap_or("[M+H]+");
+            let smi = tool_try!(req_str("smiles"));
+            let adduct = tool_try!(opt_str("adduct")).unwrap_or("[M+H]+");
             match smiles_to_molecule(smi) {
                 Ok(mol) => {
                     let sim = chiralcraft_chem::simulate_hrms(&mol, adduct);
@@ -428,9 +481,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "retrosynthesis_suggest" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], 14.40);
@@ -450,9 +501,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "predict_spectroscopy" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mol) => {
                     let ir = chiralcraft_chem::predict_ir_spectrum(&mol);
@@ -471,9 +520,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "analyze_organometallic" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mol) => {
                     let reps = chiralcraft_chem::analyze_organometallic_complexes(&mol);
@@ -491,9 +538,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "export_latex" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], 14.40);
@@ -507,13 +552,11 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "generate_si_procedure" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
-            let cname = get_s("name").unwrap_or("Target Compound");
-            let solv = get_s("solvent").unwrap_or("THF");
+            let smi = tool_try!(req_str("smiles"));
+            let cname = tool_try!(opt_str("name")).unwrap_or("Target Compound");
+            let solv = tool_try!(opt_str("solvent")).unwrap_or("THF");
             let yld = match args.and_then(|a| a.get("yield_pct")) {
-                None => 90.0,
+                None | Some(JsonValue::Null) => 90.0,
                 Some(JsonValue::Number(n)) if n.is_finite() && *n > 0.0 && *n <= 100.0 => *n,
                 _ => {
                     return Ok(tool_text_result(
@@ -531,11 +574,10 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "export_quantum_input" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
+            let smi = tool_try!(req_str("smiles"));
             let mut spec = chiralcraft_formats::QuantumJobSpec::default();
-            spec.program = match get_s("program").unwrap_or("orca").to_ascii_lowercase().as_str() {
+            let prog_str = tool_try!(opt_str("program")).unwrap_or("orca").to_ascii_lowercase();
+            spec.program = match prog_str.as_str() {
                 "gaussian" | "gjf" => chiralcraft_formats::QuantumProgram::Gaussian,
                 "xtb" => chiralcraft_formats::QuantumProgram::Xtb,
                 "orca" => chiralcraft_formats::QuantumProgram::Orca,
@@ -546,9 +588,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
                     ));
                 }
             };
-            if let Some(m) = get_s("method") { spec.method = m.to_string(); }
-            if let Some(b) = get_s("basis") { spec.basis = b.to_string(); }
-            if let Some(s) = get_s("solvent") { spec.solvent = s.to_string(); }
+            if let Some(m) = tool_try!(opt_str("method")) { spec.method = m.to_string(); }
+            if let Some(b) = tool_try!(opt_str("basis")) { spec.basis = b.to_string(); }
+            if let Some(s) = tool_try!(opt_str("solvent")) { spec.solvent = s.to_string(); }
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], 14.40);
@@ -560,9 +602,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "parse_quantum_output" => {
-            let Some(path) = get_s("path") else {
-                return Ok(tool_text_result("Missing required argument: path", true));
-            };
+            let path = tool_try!(req_str("path"));
             match fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| chiralcraft_formats::parse_quantum_output(&s))
@@ -602,9 +642,8 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "parse_jcamp_ir" => {
-            let Some(path) = get_s("path") else {
-                return Ok(tool_text_result("Missing required argument: path", true));
-            };
+            let path = tool_try!(req_str("path"));
+            let compare_smi = tool_try!(opt_str("compare_smiles"));
             match fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| chiralcraft_formats::parse_experimental_ir_file(path, &s))
@@ -620,16 +659,24 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
                         spec.raw_points.len(),
                         pk_str.join(", ")
                     );
-                    if let Some(smi) = get_s("compare_smiles") {
-                        if let Ok(mol) = smiles_to_molecule(smi) {
-                            let ir = chiralcraft_chem::predict_ir_spectrum(&mol);
-                            let params = chiralcraft_chem::IrRenderParams::default();
-                            let calc_abs = ir.simulate_absorbance(&params, 400);
-                            let cmp = chiralcraft_chem::compare_ir_spectra(&calc_abs, &abs, 400.0, 4000.0);
-                            txt.push_str(&format!(
-                                "\nComparison vs '{}' (Rule IR): HQI = {:.1}% | Pearson r = {:.3}",
-                                smi, cmp.hqi_pct, cmp.pearson_r
-                            ));
+                    if let Some(smi) = compare_smi {
+                        match smiles_to_molecule(smi) {
+                            Ok(mol) => {
+                                let ir = chiralcraft_chem::predict_ir_spectrum(&mol);
+                                let params = chiralcraft_chem::IrRenderParams::default();
+                                let calc_abs = ir.simulate_absorbance(&params, 400);
+                                let cmp = chiralcraft_chem::compare_ir_spectra(&calc_abs, &abs, 400.0, 4000.0);
+                                txt.push_str(&format!(
+                                    "\nComparison vs '{}' (Rule IR): HQI = {:.1}% | Pearson r = {:.3}",
+                                    smi, cmp.hqi_pct, cmp.pearson_r
+                                ));
+                            }
+                            Err(e) => {
+                                return Ok(tool_text_result(
+                                    &format!("Invalid compare_smiles '{smi}': {e}"),
+                                    true,
+                                ));
+                            }
                         }
                     }
                     tool_text_result(&txt, false)
@@ -638,15 +685,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
             }
         }
         "run_xtb_ir" => {
-            let Some(smi) = get_s("smiles") else {
-                return Ok(tool_text_result("Missing required argument: smiles", true));
-            };
-            let cfg = crate::config_dock::UserConfig::load();
-            let bins = crate::quantum_runner::detect_qc_binaries(&cfg.xtb_path, &cfg.orca_path, &cfg.gaussian_path);
-            let Some(xtb_bin) = bins.xtb_path else {
-                return Ok(tool_text_result("xtb binary not found on PATH. Install via `conda install -c conda-forge xtb` or export an input deck with `export_quantum_input`.", true));
-            };
-            let backend = match get_s("method").unwrap_or("gfn2").to_ascii_lowercase().as_str() {
+            let smi = tool_try!(req_str("smiles"));
+            let method_str = tool_try!(opt_str("method")).unwrap_or("gfn2").to_ascii_lowercase();
+            let backend = match method_str.as_str() {
                 "gfnff" | "gfn-ff" => crate::quantum_runner::QcRunBackend::XtbGfnFf,
                 "gfn2" | "gfn2-xtb" => crate::quantum_runner::QcRunBackend::XtbGfn2,
                 other => {
@@ -657,9 +698,14 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
                 }
             };
             let mut spec = chiralcraft_formats::QuantumJobSpec::default();
-            if let Some(s) = get_s("solvent") {
+            if let Some(s) = tool_try!(opt_str("solvent")) {
                 spec.solvent = s.to_string();
             }
+            let cfg = crate::config_dock::UserConfig::load();
+            let bins = crate::quantum_runner::detect_qc_binaries(&cfg.xtb_path, &cfg.orca_path, &cfg.gaussian_path);
+            let Some(xtb_bin) = bins.xtb_path else {
+                return Ok(tool_text_result("xtb binary not found on PATH. Install via `conda install -c conda-forge xtb` or export an input deck with `export_quantum_input`.", true));
+            };
             match smiles_to_molecule(smi) {
                 Ok(mut mol) => {
                     clean_up_structure_preserving_stereo(&mut mol, &[], 14.40);
@@ -704,6 +750,13 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<String, String>
     })
 }
 
+fn handle_mcp_request_bytes(buf: &[u8]) -> Option<String> {
+    match std::str::from_utf8(buf) {
+        Ok(line) => handle_mcp_request(line),
+        Err(e) => Some(rpc_err(None, -32700, &format!("Parse error: invalid UTF-8 ({e})"))),
+    }
+}
+
 /// Runs the line-delimited JSON-RPC 2.0 MCP server on stdin/stdout (`chiralcraft --mcp`).
 pub fn run_mcp_stdio_server() {
     let stdin = io::stdin();
@@ -717,8 +770,7 @@ pub fn run_mcp_stdio_server() {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let line = String::from_utf8_lossy(&buf);
-        if let Some(reply) = handle_mcp_request(&line) {
+        if let Some(reply) = handle_mcp_request_bytes(&buf) {
             let _ = writeln!(stdout, "{reply}");
             let _ = stdout.flush();
         }
@@ -763,8 +815,60 @@ mod tests {
             json_escape(&tmp_jdx.to_string_lossy())
         );
         let jdx_resp = handle_mcp_request(&jdx_req).unwrap();
-        let _ = fs::remove_file(&tmp_jdx);
         assert!(!jdx_resp.contains('\n') && JsonValue::parse(&jdx_resp).is_ok());
         assert!(jdx_resp.contains("Test Ketone IR") && jdx_resp.contains("HQI ="));
+
+        let bad_cmp_req = format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"parse_jcamp_ir","arguments":{{"path":"{}","compare_smiles":"[invalid_smiles"}}}}}}"#,
+            json_escape(&tmp_jdx.to_string_lossy())
+        );
+        let bad_cmp_resp = handle_mcp_request(&bad_cmp_req).unwrap();
+        let _ = fs::remove_file(&tmp_jdx);
+        assert!(bad_cmp_resp.contains("\"isError\":true"), "invalid compare_smiles must error: {bad_cmp_resp}");
+    }
+
+    #[test]
+    fn test_mcp_jsonrpc_validation_and_search_mode() {
+        // Missing / wrong jsonrpc -> -32600
+        let r1 = handle_mcp_request(r#"{"id":1,"method":"ping"}"#).unwrap();
+        assert!(r1.contains("-32600"), "missing jsonrpc must fail: {r1}");
+        let r2 = handle_mcp_request(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#).unwrap();
+        assert!(r2.contains("-32600"), "wrong jsonrpc must fail: {r2}");
+
+        // Invalid id types (bool/object/array) -> -32600
+        for bad in [
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[],"method":"ping"}"#,
+        ] {
+            let resp = handle_mcp_request(bad).unwrap();
+            assert!(resp.contains("-32600"), "invalid id {bad} must fail: {resp}");
+        }
+
+        // Invalid UTF-8 bytes -> -32700 Parse error
+        let utf8_err = handle_mcp_request_bytes(&[0xff, 0xfe, b'\n']).unwrap();
+        assert!(utf8_err.contains("-32700"), "invalid UTF-8 must emit -32700: {utf8_err}");
+
+        // Wrong-type optional args -> isError: true
+        let bad_bool = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"render_editable_svg","arguments":{"smiles":"CCO","transparent":"yes"}}}"#,
+        ).unwrap();
+        assert!(bad_bool.contains("\"isError\":true"), "non-bool transparent must error: {bad_bool}");
+
+        let bad_nuc = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"predict_nmr","arguments":{"smiles":"CCO","nucleus":13}}}"#,
+        ).unwrap();
+        assert!(bad_nuc.contains("\"isError\":true"), "non-string nucleus must error: {bad_nuc}");
+
+        // search_chem_db exposes `mode` in schema and rejects invalid/non-string mode with isError: true
+        assert!(tools_list_json().contains(r#""mode":{"type":"string","enum":["name_or_id","smiles","similarity","substructure"]}"#));
+        let bad_mode = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"search_chem_db","arguments":{"query":"CCO","mode":"bogus"}}}"#,
+        ).unwrap();
+        assert!(bad_mode.contains("\"isError\":true"), "invalid mode string must error: {bad_mode}");
+        let bad_mode_type = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"search_chem_db","arguments":{"query":"CCO","mode":42}}}"#,
+        ).unwrap();
+        assert!(bad_mode_type.contains("\"isError\":true"), "non-string mode must error: {bad_mode_type}");
     }
 }

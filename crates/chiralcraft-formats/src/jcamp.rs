@@ -58,8 +58,10 @@ impl JcampSpectrum {
             return true;
         }
         // Heuristic fallback when headers omit DATA TYPE/XUNITS: x spans IR wavenumber range
-        if let (Some(first), Some(last)) = (self.raw_points.first(), self.raw_points.last()) {
-            return last.0 > 400.0 && last.0 <= 6000.0 && first.0 >= 100.0 && (last.0 - first.0) > 250.0;
+        if self.data_type == JcampDataType::Unknown && self.x_units == JcampXUnit::Unknown {
+            if let (Some(first), Some(last)) = (self.raw_points.first(), self.raw_points.last()) {
+                return last.0 > 400.0 && last.0 <= 6000.0 && first.0 >= 100.0 && (last.0 - first.0) > 250.0;
+            }
         }
         false
     }
@@ -374,7 +376,7 @@ pub fn parse_jcamp_dx(text: &str) -> Result<JcampSpectrum, String> {
             in_xydata = false;
             in_peak_table = false;
             let (label, val) = match trim[2..].split_once('=') {
-                Some((l, v)) => (l, v.trim()),
+                Some((l, v)) => (l, v.split("$$").next().unwrap_or(v).trim()),
                 None => (&trim[2..], ""),
             };
             // JCAMP-DX labels ignore case, spaces, dashes, slashes and underscores
@@ -399,12 +401,18 @@ pub fn parse_jcamp_dx(text: &str) -> Result<JcampSpectrum, String> {
                 } else if val_up.contains("UV") {
                     data_type = JcampDataType::UvVis;
                 }
-            } else if upper.starts_with("##.OBSERVENUCLEUS=") || upper.starts_with("##NUCLEUS=") {
+            } else if upper.starts_with("##.OBSERVENUCLEUS=")
+                || upper.starts_with("##OBSERVENUCLEUS=")
+                || upper.starts_with("##NUCLEUS=")
+            {
                 let clean = val.trim_start_matches('^').trim();
                 if !clean.is_empty() {
                     nucleus = clean.to_string();
                 }
-            } else if upper.starts_with("##.OBSERVEFREQUENCY=") || upper.starts_with("##SF=") {
+            } else if upper.starts_with("##.OBSERVEFREQUENCY=")
+                || upper.starts_with("##OBSERVEFREQUENCY=")
+                || upper.starts_with("##SF=")
+            {
                 obs_freq = val.split_whitespace().next().and_then(|s| s.parse().ok());
             } else if upper.starts_with("##XUNITS=") {
                 if val_up.contains("1/CM") || val_up.contains("CM-1") || val_up.contains("WAVENUMBER") {
@@ -476,13 +484,15 @@ pub fn parse_jcamp_dx(text: &str) -> Result<JcampSpectrum, String> {
         } else if in_peak_table {
             let body = trim.split("$$").next().unwrap_or(trim);
             for chunk in body.split(';') {
-                let parts: Vec<f64> = chunk
+                let toks: Vec<&str> = chunk
                     .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter_map(|t| t.trim().parse::<f64>().ok())
+                    .filter(|t| !t.is_empty())
                     .collect();
-                for pair in parts.chunks(peak_group) {
-                    if pair.len() >= 2 {
-                        raw_xy.push((pair[0] * x_factor, pair[1] * y_factor));
+                for group in toks.chunks(peak_group) {
+                    if group.len() >= 2 {
+                        if let (Ok(x), Ok(y)) = (group[0].parse::<f64>(), group[1].parse::<f64>()) {
+                            raw_xy.push((x * x_factor, y * y_factor));
+                        }
                     }
                 }
             }
@@ -490,6 +500,7 @@ pub fn parse_jcamp_dx(text: &str) -> Result<JcampSpectrum, String> {
     }
 
     if !row_ys.is_empty() {
+        raw_xy.clear();
         let fx = first_x.unwrap_or_else(|| row_ys.first().map(|r| r.0).unwrap_or(10.0));
         let lx = last_x.unwrap_or_else(|| row_ys.last().map(|r| r.0).unwrap_or(0.0));
         // In JCAMP-DX DIF mode, the last point of line `k` is a checkpoint repeated as the first point of line `k+1`.
@@ -520,7 +531,14 @@ pub fn parse_jcamp_dx(text: &str) -> Result<JcampSpectrum, String> {
             _ => computed_dx,
         };
         for (row_idx, (row_x, ys, used_dif)) in row_ys.iter().enumerate() {
-            let drop_checkpoint = *used_dif && row_idx + 1 < row_ys.len() && ys.len() > 1;
+            let drop_checkpoint = any_dif
+                && row_idx + 1 < row_ys.len()
+                && ys.len() > 1
+                && (*used_dif || {
+                    let final_x = row_x + ((ys.len() - 1) as f64) * dx;
+                    let next_x = row_ys[row_idx + 1].0;
+                    dx.abs() > 1e-12 && (final_x - next_x).abs() <= 0.5 * dx.abs()
+                });
             let take_n = ys.len() - usize::from(drop_checkpoint);
             for (k, &y) in ys.iter().take(take_n).enumerate() {
                 raw_xy.push((row_x + (k as f64) * dx, y));
@@ -806,5 +824,79 @@ mod tests {
         assert!((sp.raw_points[0].0 - 3980.0).abs() < 1e-3);
         assert!((sp.raw_points[1].0 - 3990.0).abs() < 1e-3 && (sp.raw_points[1].1 - 0.45).abs() < 1e-4);
         assert!((sp.raw_points[2].0 - 4000.0).abs() < 1e-3 && (sp.raw_points[2].1 - 0.015).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_jcamp_wave2_fixes() {
+        // #59: Inline $$ comments on headers, ##OBSERVEFREQUENCY/##OBSERVENUCLEUS without dot, XYM peak table
+        let xym = "\
+##TITLE=NMR Peaks $$ inline comment
+##DATA TYPE=NMR PEAK TABLE $$ comment
+##OBSERVE NUCLEUS=^13C $$ carbon
+##OBSERVE FREQUENCY=100.6 $$ MHz
+##XUNITS=PPM $$ units
+##PEAK TABLE=(XYM..XYM)
+12.5, 3.0, T  45.2, 2.0, Q  172.1, 1.0, S
+##END=
+";
+        let sp = parse_jcamp_dx(xym).expect("parse XYM");
+        assert_eq!(sp.title, "NMR Peaks");
+        assert_eq!(sp.nucleus, "13C");
+        assert_eq!(sp.observe_freq_mhz, Some(100.6));
+        assert_eq!(sp.raw_points.len(), 3);
+        assert!((sp.raw_points[0].0 - 12.5).abs() < 1e-6 && (sp.raw_points[0].1 - 3.0).abs() < 1e-6);
+        assert!((sp.raw_points[1].0 - 45.2).abs() < 1e-6 && (sp.raw_points[1].1 - 2.0).abs() < 1e-6);
+        assert!((sp.raw_points[2].0 - 172.1).abs() < 1e-6 && (sp.raw_points[2].1 - 1.0).abs() < 1e-6);
+
+        // #59: DIF file where a row has no DIF chars (pure SQZ+DUP) still drops overlapping checkpoint
+        // Line 1: 1700 I0(+90) U(repeat 3x -> 90, 90, 90 at 1700, 1704, 1708; used_dif=false)
+        // Line 2: 1708 I0(+90 checkpoint) k0(-20 -> 70 at 1712; used_dif=true)
+        let dif_dup = "\
+##TITLE=DIF with SQZ+DUP row
+##DATA TYPE=INFRARED SPECTRUM
+##XUNITS=1/CM
+##FIRSTX=1700.0
+##LASTX=1712.0
+##DELTAX=4.0
+##NPOINTS=4
+##XYDATA=(X++(Y..Y))
+1700I0U
+1708I0k0
+##END=
+";
+        let drep = parse_jcamp_dx(dif_dup).expect("parse sqz+dup+dif");
+        assert_eq!(drep.raw_points.len(), 4);
+        assert!((drep.raw_points[2].0 - 1708.0).abs() < 1e-6);
+        assert!((drep.raw_points[3].0 - 1712.0).abs() < 1e-6 && (drep.raw_points[3].1 - 70.0).abs() < 1e-6);
+
+        // #88: Preceding ##PEAK TABLE does not leak into ##XYDATA
+        let leak = "\
+##TITLE=Peak then XY
+##XUNITS=1/CM
+##FIRSTX=1000.0
+##LASTX=1010.0
+##DELTAX=5.0
+##NPOINTS=3
+##PEAK TABLE=(XY..XY)
+500.0, 99.0
+##XYDATA=(X++(Y..Y))
+1000.0 1.0 2.0 3.0
+##END=
+";
+        let lrep = parse_jcamp_dx(leak).expect("parse peak then xy");
+        assert_eq!(lrep.raw_points.len(), 3);
+        assert!((lrep.raw_points[0].0 - 1000.0).abs() < 1e-6);
+
+        // #88: UV-Vis (200-800 nm) is NOT misclassified as infrared
+        let uv = "\
+##TITLE=UV
+##DATA TYPE=UV/VIS SPECTRUM
+##XUNITS=NANOMETERS
+##XYPOINTS=(XY..XY)
+200.0,0.1; 500.0,0.9; 800.0,0.2
+##END=
+";
+        let uvrep = parse_jcamp_dx(uv).expect("parse uv");
+        assert!(!uvrep.is_infrared());
     }
 }

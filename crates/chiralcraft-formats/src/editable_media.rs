@@ -227,8 +227,15 @@ fn escape_pdf_str(s: &str) -> String {
             '(' => out.push_str("\\("),
             ')' => out.push_str("\\)"),
             c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
-            'β' => out.push_str("beta"),
+            '°' => out.push_str("\\260"),       // WinAnsi 0xB0
+            '±' => out.push_str("\\261"),       // WinAnsi 0xB1
+            'µ' | 'μ' => out.push_str("\\265"), // WinAnsi 0xB5
+            '·' | '•' => out.push_str("\\267"), // WinAnsi 0xB7
+            '×' => out.push_str("\\327"),       // WinAnsi 0xD7
             'α' => out.push_str("alpha"),
+            'β' => out.push_str("beta"),
+            'γ' => out.push_str("gamma"),
+            'Δ' => out.push_str("Delta"),
             'δ' => out.push_str("d"),
             '–' | '—' => out.push('-'),
             '₀' => out.push('0'),
@@ -285,6 +292,17 @@ pub fn scene_to_editable_pdf(
     }
     for c in captions {
         expand(c.x, c.y);
+        let lines: Vec<&str> = c.text.split('\n').collect();
+        let max_chars = lines
+            .iter()
+            .map(|l| l.trim_end_matches('\r').chars().count())
+            .max()
+            .unwrap_or(0);
+        let est_w = (max_chars as f64) * 5.4;
+        let line_step = 11.5;
+        let est_h = ((lines.len().saturating_sub(1)) as f64) * line_step + 10.0;
+        expand(c.x, c.y - 7.0);
+        expand(c.x + est_w, c.y + est_h);
     }
     if !min_x.is_finite() {
         min_x = 0.0;
@@ -336,6 +354,18 @@ pub fn scene_to_editable_pdf(
                         ex + nx * hw, ey + ny * hw, ex - nx * hw, ey - ny * hw
                     ));
                 }
+                BondDisplay::HollowWedgeBegin | BondDisplay::HollowWedgeEnd => {
+                    let (sx, sy, ex, ey) = if b.display == BondDisplay::HollowWedgeBegin {
+                        (x1, y1, x2, y2)
+                    } else {
+                        (x2, y2, x1, y1)
+                    };
+                    let hw = 2.0;
+                    content.push_str(&format!(
+                        "{sx:.2} {sy:.2} m {:.2} {:.2} l {:.2} {:.2} l h S\n",
+                        ex + nx * hw, ey + ny * hw, ex - nx * hw, ey - ny * hw
+                    ));
+                }
                 BondDisplay::WedgedHashBegin | BondDisplay::WedgedHashEnd => {
                     let (sx, sy, ex, ey) = if b.display == BondDisplay::WedgedHashBegin {
                         (x1, y1, x2, y2)
@@ -372,8 +402,34 @@ pub fn scene_to_editable_pdf(
                 BondDisplay::Bold => {
                     content.push_str(&format!("2.1 w {x1:.2} {y1:.2} m {x2:.2} {y2:.2} l S 0.85 w\n"));
                 }
+                BondDisplay::Dative => {
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    let ah = 4.5_f64.min(len * 0.35);
+                    let aw = 1.8;
+                    content.push_str(&format!("{x1:.2} {y1:.2} m {x2:.2} {y2:.2} l S\n"));
+                    content.push_str(&format!(
+                        "{x2:.2} {y2:.2} m {:.2} {:.2} l {:.2} {:.2} l h f\n",
+                        x2 - ux * ah + nx * aw, y2 - uy * ah + ny * aw,
+                        x2 - ux * ah - nx * aw, y2 - uy * ah - ny * aw,
+                    ));
+                }
                 _ => {
-                    if b.order == 2 {
+                    if b.order == 6 {
+                        let off = 1.4;
+                        content.push_str(&format!(
+                            "{:.2} {:.2} m {:.2} {:.2} l S\n[2.2 1.8] 0 d {:.2} {:.2} m {:.2} {:.2} l S [] 0 d\n",
+                            x1 - nx * off, y1 - ny * off, x2 - nx * off, y2 - ny * off,
+                            x1 + nx * off, y1 + ny * off, x2 + nx * off, y2 + ny * off,
+                        ));
+                    } else if b.order == 4 {
+                        for off in [-2.7, -0.9, 0.9, 2.7] {
+                            content.push_str(&format!(
+                                "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                                x1 + nx * off, y1 + ny * off, x2 + nx * off, y2 + ny * off,
+                            ));
+                        }
+                    } else if b.order == 2 {
                         let off = 1.4;
                         content.push_str(&format!(
                             "{:.2} {:.2} m {:.2} {:.2} l S\n{:.2} {:.2} m {:.2} {:.2} l S\n",
@@ -397,12 +453,26 @@ pub fn scene_to_editable_pdf(
             if !a.visible {
                 continue;
             }
-            let lbl = if let Some(l) = &a.label {
-                Some(l.clone())
-            } else if a.z != 6 || a.charge != 0 {
-                let sym = get_element(a.z).map(|e| e.symbol).unwrap_or("?");
+            let deg = mol
+                .bonds
+                .iter()
+                .filter(|b| b.visible && (b.begin_atom == ai || b.end_atom == ai))
+                .count();
+            let lbl = if let Some(l) = a.label.as_deref().filter(|s| !s.is_empty()) {
+                Some(l.to_string())
+            } else if a.z != 6 || a.charge != 0 || a.isotope != 0 || a.radical != 0 || deg == 0 {
+                let sym = match a.z {
+                    0 => "*",
+                    225 => "D",
+                    226 => "T",
+                    _ => get_element(a.z).map(|e| e.symbol).unwrap_or("?"),
+                };
                 let h = val.implicit_h_counts.get(ai).copied().unwrap_or(0);
-                let mut s = sym.to_string();
+                let mut s = String::new();
+                if a.isotope > 0 {
+                    s.push_str(&a.isotope.to_string());
+                }
+                s.push_str(sym);
                 if h == 1 { s.push('H'); } else if h > 1 { s.push_str(&format!("H{h}")); }
                 if a.charge > 1 {
                     s.push_str(&format!("{}+", a.charge));
@@ -413,6 +483,11 @@ pub fn scene_to_editable_pdf(
                 } else if a.charge < -1 {
                     s.push_str(&format!("{}-", a.charge.unsigned_abs()));
                 }
+                match a.radical {
+                    1 => s.push('•'),
+                    2 | 3 => s.push(':'),
+                    _ => {}
+                }
                 Some(s)
             } else {
                 None
@@ -420,7 +495,7 @@ pub fn scene_to_editable_pdf(
             if let Some(txt) = lbl {
                 let px = tx(a.x);
                 let py = ty(a.y);
-                let bw = (txt.len() as f64 * 5.2).max(8.0);
+                let bw = (txt.chars().count() as f64 * 5.2).max(8.0);
                 // Knock out underlying bond junction with background fill
                 if dark_ink {
                     content.push_str(&format!("0.118 0.133 0.165 rg {:.2} {:.2} {:.2} 9.5 re f 0.949 0.961 0.976 rg\n", px - bw * 0.5, py - 4.5, bw));
@@ -457,12 +532,18 @@ pub fn scene_to_editable_pdf(
     for cap in captions {
         let px = tx(cap.x);
         let py = ty(cap.y);
-        content.push_str(&format!(
-            "BT /F1 9.5 Tf {:.2} {:.2} Td ({}) Tj ET\n",
-            px,
-            py - 3.0,
-            escape_pdf_str(&cap.text)
-        ));
+        let lines: Vec<&str> = cap.text.split('\n').collect();
+        content.push_str(&format!("BT /F1 9.5 Tf {px:.2} {:.2} Td ", py - 3.0));
+        for (li, line) in lines.iter().enumerate() {
+            if li > 0 {
+                content.push_str("0 -11.5 Td ");
+            }
+            content.push_str(&format!(
+                "({}) Tj ",
+                escape_pdf_str(line.trim_end_matches('\r'))
+            ));
+        }
+        content.push_str("ET\n");
     }
 
     let cdxml_b64 = base64_encode(cdxml_xml.as_bytes());
@@ -489,7 +570,7 @@ pub fn scene_to_editable_pdf(
         &mut pdf,
         &mut offsets,
         4,
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
     );
     push_obj(
         &mut pdf,
@@ -568,5 +649,70 @@ mod tests {
             extract_chiralcraft_cdxml_from_pdf(&ed_pdf).as_deref(),
             Some(sample_cdxml)
         );
+    }
+
+    #[test]
+    fn test_pdf_isolated_methane_multiline_caption_and_symbols() {
+        let mut methane = smiles_to_molecule("C").expect("methane");
+        methane.atoms[0].x = 10.0;
+        methane.atoms[0].y = 10.0;
+
+        let mut exotic = ChemMolecule::default();
+        let mut c_iso = chiralcraft_chem::ChemAtom::new(1, 6);
+        c_iso.x = 40.0;
+        c_iso.y = 10.0;
+        c_iso.isotope = 13;
+        c_iso.radical = 1;
+        let mut d_atom = chiralcraft_chem::ChemAtom::new(2, 225);
+        d_atom.x = 60.0;
+        d_atom.y = 10.0;
+        let mut t_atom = chiralcraft_chem::ChemAtom::new(3, 226);
+        t_atom.x = 80.0;
+        t_atom.y = 10.0;
+        let mut c_ar1 = chiralcraft_chem::ChemAtom::new(4, 6);
+        c_ar1.x = 40.0;
+        c_ar1.y = 25.0;
+        let mut c_ar2 = chiralcraft_chem::ChemAtom::new(5, 6);
+        c_ar2.x = 60.0;
+        c_ar2.y = 25.0;
+        exotic.atoms.extend([c_iso, d_atom, t_atom, c_ar1, c_ar2]);
+        exotic.add_bond(1, 0, 1, 1, BondDisplay::HollowWedgeBegin);
+        exotic.add_bond(2, 3, 4, 6, BondDisplay::Solid);
+        exotic.add_bond(3, 4, 2, 1, BondDisplay::Dative);
+
+        let caption = PdfCaptionItem {
+            x: 10.0,
+            y: 45.0,
+            text: "25 °C ± 1 °C (long caption line for MediaBox expansion)\n10 µM × 2 Δγ".to_string(),
+        };
+        let pdf_bytes = scene_to_editable_pdf(
+            &[methane, exotic],
+            &[],
+            &[caption],
+            "<CDXML/>",
+            "Test",
+            false,
+            14.0,
+        );
+        let text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(text.contains("/Encoding /WinAnsiEncoding"));
+        assert!(text.contains("(CH4) Tj"), "isolated methane must render CH4");
+        assert!(text.contains("(13CH2\\267) Tj"), "isotopic/radical carbon missing");
+        assert!(text.contains("(D) Tj"), "deuterium must render as D");
+        assert!(text.contains("(T) Tj"), "tritium must render as T");
+        assert!(text.contains("0 -11.5 Td"), "multi-line caption must step vertically");
+        assert!(text.contains("25 \\260C \\261 1 \\260C"), "WinAnsi degree/plus-minus escapes missing");
+        assert!(text.contains("10 \\265M \\327 2 Deltagamma"), "WinAnsi mu/times/Delta/gamma escapes missing");
+        assert!(text.contains("[2.2 1.8] 0 d"), "aromatic dashed bond missing");
+        assert!(text.contains(" h S\n"), "hollow wedge stroked triangle missing");
+        // Verify MediaBox width expanded for the 55-char caption (~300pt > default 100pt).
+        let mb_start = text.find("/MediaBox [0 0 ").expect("MediaBox missing") + "/MediaBox [0 0 ".len();
+        let mb_w: f64 = text[mb_start..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mb_w > 250.0, "MediaBox width should expand for caption: {mb_w}");
     }
 }

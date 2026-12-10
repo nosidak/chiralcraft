@@ -37,6 +37,7 @@ pub fn outward_sprout_angle(mol: &ChemMolecule, ai: usize) -> f64 {
     let mut sx = 0.0;
     let mut sy = 0.0;
     let mut deg = 0usize;
+    let mut angles = Vec::new();
     for b in &mol.bonds {
         let nb = if b.begin_atom == ai {
             Some(b.end_atom)
@@ -46,8 +47,13 @@ pub fn outward_sprout_angle(mol: &ChemMolecule, ai: usize) -> f64 {
             None
         };
         if let Some(ni) = nb.and_then(|i| mol.atoms.get(i)) {
-            sx += ni.x - a.x;
-            sy += ni.y - a.y;
+            let dx = ni.x - a.x;
+            let dy = ni.y - a.y;
+            sx += dx;
+            sy += dy;
+            if dx.hypot(dy) > 1e-9 {
+                angles.push(dy.atan2(dx));
+            }
             deg += 1;
         }
     }
@@ -55,6 +61,28 @@ pub fn outward_sprout_angle(mol: &ChemMolecule, ai: usize) -> f64 {
         -std::f64::consts::FRAC_PI_6
     } else if deg == 1 {
         sy.atan2(sx) + 2.0 * std::f64::consts::FRAC_PI_3
+    } else if sx.hypot(sy) < 1e-6 {
+        if angles.is_empty() {
+            return -std::f64::consts::FRAC_PI_6;
+        }
+        angles.sort_by(|u, v| u.total_cmp(v));
+        let n = angles.len();
+        let mut best_gap = -1.0_f64;
+        let mut best_mid = -std::f64::consts::FRAC_PI_6;
+        for i in 0..n {
+            let a0 = angles[i];
+            let a1 = if i + 1 < n {
+                angles[i + 1]
+            } else {
+                angles[0] + std::f64::consts::TAU
+            };
+            let gap = a1 - a0;
+            if gap > best_gap {
+                best_gap = gap;
+                best_mid = a0 + 0.5 * gap;
+            }
+        }
+        best_mid.sin().atan2(best_mid.cos())
     } else {
         (-sy).atan2(-sx)
     }
@@ -197,8 +225,11 @@ fn fuse_ring_to_bond(
     let rcy = my + ny * apothem;
     let a_start = (p2.1 - rcy).atan2(p2.0 - rcx);
     let mut step = std::f64::consts::TAU / (n_sides as f64);
-    let test_ang = a_start + step;
-    if (rcx + r * test_ang.cos() - p1.0).hypot(rcy + r * test_ang.sin() - p1.1) < 1.0 {
+    let pos_ang = a_start + step;
+    let neg_ang = a_start - step;
+    let d_pos = (rcx + r * pos_ang.cos() - p1.0).hypot(rcy + r * pos_ang.sin() - p1.1);
+    let d_neg = (rcx + r * neg_ang.cos() - p1.0).hypot(rcy + r * neg_ang.sin() - p1.1);
+    if d_pos < d_neg {
         step = -step;
     }
     let shared_or_adj_double = b.order >= 2
@@ -689,5 +720,68 @@ mod tests {
         assert_eq!(doubles.len(), 2);
         let (a, b) = (doubles[0], doubles[1]);
         assert!(![a.begin_atom, a.end_atom].iter().any(|x| *x == b.begin_atom || *x == b.end_atom));
+    }
+
+    #[test]
+    fn test_fuse_ring_to_short_bond_does_not_create_bowtie() {
+        for (x0, x1) in [(0.0, 6.0), (6.0, 0.0)] {
+            let mut mol = ChemMolecule::default();
+            let mut a0 = ChemAtom::new(1, 6);
+            a0.x = x0;
+            let mut a1 = ChemAtom::new(2, 6);
+            a1.x = x1;
+            mol.atoms.push(a0);
+            mol.atoms.push(a1);
+            mol.add_bond(3, 0, 1, 1, BondDisplay::Solid);
+            let mut nid = 10;
+            fuse_ring_to_bond(&mut mol, 0, 6, false, false, 14.4, &mut nid);
+            assert_eq!(mol.atoms.len(), 6);
+            assert_eq!(mol.bonds.len(), 6);
+            // Ring vertices in cyclic order: end_atom(1), new(2,3,4,5), begin_atom(0)
+            let ring_pts: Vec<(f64, f64)> = [1usize, 2, 3, 4, 5, 0]
+                .iter()
+                .map(|&i| (mol.atoms[i].x, mol.atoms[i].y))
+                .collect();
+            let mut sign = 0.0_f64;
+            for i in 0..ring_pts.len() {
+                let p0 = ring_pts[i];
+                let p1 = ring_pts[(i + 1) % ring_pts.len()];
+                let p2 = ring_pts[(i + 2) % ring_pts.len()];
+                let cross = (p1.0 - p0.0) * (p2.1 - p1.1) - (p1.1 - p0.1) * (p2.0 - p1.0);
+                assert!(cross.abs() > 1e-3, "degenerate turn at vertex {i}");
+                if sign == 0.0 {
+                    sign = cross.signum();
+                } else {
+                    assert_eq!(cross.signum(), sign, "self-intersecting bowtie ring for bond ({x0} -> {x1})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_outward_sprout_angle_collinear_neighbors() {
+        // Horizontal O=C=O: sprout must bisect the 180° gap (±pi/2), not overlap O at -pi
+        let mut mol = ChemMolecule::default();
+        let mut c = ChemAtom::new(1, 6);
+        c.x = 0.0;
+        let mut o1 = ChemAtom::new(2, 8);
+        o1.x = -14.4;
+        let mut o2 = ChemAtom::new(3, 8);
+        o2.x = 14.4;
+        mol.atoms.extend([c, o1, o2]);
+        mol.add_bond(4, 0, 1, 2, BondDisplay::Solid);
+        mol.add_bond(5, 0, 2, 2, BondDisplay::Solid);
+        let ang = outward_sprout_angle(&mol, 0);
+        assert!(ang.cos().abs() < 1e-6, "expected perpendicular sprout, got {ang}");
+        assert!(ang.sin().abs() > 0.99, "expected perpendicular sprout, got {ang}");
+
+        // Diagonal collinear neighbors at (+10, +10) and (-10, -10)
+        mol.atoms[1].x = -10.0;
+        mol.atoms[1].y = -10.0;
+        mol.atoms[2].x = 10.0;
+        mol.atoms[2].y = 10.0;
+        let ang_diag = outward_sprout_angle(&mol, 0);
+        let dot = ang_diag.cos() + ang_diag.sin();
+        assert!(dot.abs() < 1e-6, "expected sprout perpendicular to (1,1), got {ang_diag}");
     }
 }

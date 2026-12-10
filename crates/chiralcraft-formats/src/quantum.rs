@@ -72,9 +72,9 @@ impl Default for QuantumJobSpec {
 fn molecule_angstrom_coords_prepared(
     mol: &ChemMolecule,
     spec: &QuantumJobSpec,
-) -> (Vec<(String, f64, f64, f64)>, i32) {
+) -> (Vec<(String, f64, f64, f64)>, i32, i32) {
     if mol.atoms.is_empty() {
-        return (Vec::new(), spec.charge);
+        return (Vec::new(), spec.charge, 0);
     }
     let prep = prepare_molecule_for_quantum(mol, spec.add_explicit_hydrogens, spec.pre_optimize_uff);
     let m = &prep.molecule;
@@ -82,11 +82,21 @@ fn molecule_angstrom_coords_prepared(
     let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / nf;
     let cy = m.atoms.iter().map(|a| a.y).sum::<f64>() / nf;
     let cz = m.atoms.iter().map(|a| a.z_coord).sum::<f64>() / nf;
+    let mut sum_z = 0i32;
     let coords = m
         .atoms
         .iter()
         .map(|a| {
-            let sym = get_element(a.z).map(|e| e.symbol).unwrap_or("C").to_string();
+            let eff_z = match a.z {
+                225 | 226 => 1,
+                z => z.max(0),
+            };
+            sum_z += eff_z;
+            let sym = match a.z {
+                225 | 226 => "H",
+                z => get_element(z).map(|e| e.symbol).unwrap_or("C"),
+            }
+            .to_string();
             (
                 sym,
                 (a.x - cx) / PT_PER_ANG,
@@ -100,7 +110,83 @@ fn molecule_angstrom_coords_prepared(
     } else {
         spec.charge
     };
-    (coords, charge)
+    let n_elec = sum_z - charge;
+    (coords, charge, n_elec)
+}
+
+/// Maps hyphenated Ahlrichs basis names to Gaussian's unhyphenated keywords.
+fn gaussian_basis_keyword(basis: &str) -> String {
+    let trimmed = basis.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "def2-tzvp" => "Def2TZVP".to_string(),
+        "def2-svp" => "Def2SVP".to_string(),
+        "def2-sv(p)" => "Def2SVPP".to_string(),
+        "def2-tzvpp" => "Def2TZVPP".to_string(),
+        "def2-qzvp" => "Def2QZVP".to_string(),
+        "def2-qzvpp" => "Def2QZVPP".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Returns `true` when D3BJ empirical dispersion should be appended to the method keyword.
+fn should_add_d3bj(method: &str) -> bool {
+    let up = method.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    if up.contains("-D")
+        || up.contains("D3")
+        || up.contains("D4")
+        || up.contains("-3C")
+        || up.contains("WB97XD")
+    {
+        return false;
+    }
+    if up == "HF"
+        || up == "RHF"
+        || up == "UHF"
+        || up.starts_with("MP2")
+        || up.starts_with("RI-MP2")
+        || up.starts_with("CCSD")
+        || up.starts_with("DLPNO-CCSD")
+        || up.starts_with("M06")
+    {
+        return false;
+    }
+    true
+}
+
+/// Ensures spin multiplicity parity matches the electron count so exported decks never abort.
+fn resolve_multiplicity(n_elec: i32, requested: u32) -> u32 {
+    let n = n_elec.max(0);
+    let mult = requested.max(1);
+    let unpaired = mult as i32 - 1;
+    if unpaired <= n && (n - unpaired).rem_euclid(2) == 0 {
+        mult
+    } else if n % 2 == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Case-insensitive element symbol lookup supporting isotopes (`D` => 225, `T` => 226) and atom labels like `C1`.
+fn lookup_element_ci(raw: &str) -> Option<i32> {
+    let letters: String = raw.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    if letters.is_empty() {
+        return None;
+    }
+    if letters.eq_ignore_ascii_case("D") {
+        return Some(225);
+    }
+    if letters.eq_ignore_ascii_case("T") {
+        return Some(226);
+    }
+    let mut chars = letters.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    let rest: String = chars.map(|c| c.to_ascii_lowercase()).collect();
+    let norm = format!("{first}{rest}");
+    get_element_by_symbol(&norm).map(|el| el.z)
 }
 
 /// Maps the UI solvent shorthand to the keyword each program actually recognises
@@ -122,26 +208,28 @@ fn solvent_keyword(solvent: &str, program: &str) -> String {
 
 /// Generates a ready-to-run **ORCA** `.inp` input deck.
 pub fn export_orca_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> String {
-    let (coords, charge) = molecule_angstrom_coords_prepared(mol, spec);
+    let (coords, charge, n_elec) = molecule_angstrom_coords_prepared(mol, spec);
+    let mult = resolve_multiplicity(n_elec, spec.multiplicity);
     let job_kw = match spec.job_type {
         QuantumJobType::OptFreq => "Opt Freq",
         QuantumJobType::SinglePoint => "SP",
         QuantumJobType::TdDft => "SP",
         QuantumJobType::Nmr => "NMR",
     };
+    let disp = if should_add_d3bj(&spec.method) { " D3BJ" } else { "" };
     let solv = if spec.solvent.eq_ignore_ascii_case("none") || spec.solvent.trim().is_empty() {
         String::new()
     } else {
         format!(" CPCM({})", solvent_keyword(&spec.solvent, "orca"))
     };
     let mut out = format!(
-        "# Generated by ChiralCraft Quantum Bridge\n! {} {} D3BJ {}{}\n%pal nprocs {} end\n%maxcore 2000\n",
-        spec.method, spec.basis, job_kw, solv, spec.nprocs.max(1)
+        "# Generated by ChiralCraft Quantum Bridge\n! {} {}{} {}{}\n%pal nprocs {} end\n%maxcore 2000\n",
+        spec.method, spec.basis, disp, job_kw, solv, spec.nprocs.max(1)
     );
     if spec.job_type == QuantumJobType::TdDft {
         out.push_str("%tddft\n  nroots 15\n  tda false\nend\n");
     }
-    out.push_str(&format!("\n* xyz {} {}\n", charge, spec.multiplicity.max(1)));
+    out.push_str(&format!("\n* xyz {} {}\n", charge, mult));
     for (sym, x, y, z) in coords {
         out.push_str(&format!("  {:<3} {:12.6} {:12.6} {:12.6}\n", sym, x, y, z));
     }
@@ -151,12 +239,19 @@ pub fn export_orca_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> String {
 
 /// Generates a ready-to-run **Gaussian 16** `.gjf` input deck.
 pub fn export_gaussian_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> String {
-    let (coords, charge) = molecule_angstrom_coords_prepared(mol, spec);
+    let (coords, charge, n_elec) = molecule_angstrom_coords_prepared(mol, spec);
+    let mult = resolve_multiplicity(n_elec, spec.multiplicity);
+    let basis_kw = gaussian_basis_keyword(&spec.basis);
     let job_kw = match spec.job_type {
         QuantumJobType::OptFreq => "Opt Freq",
         QuantumJobType::SinglePoint => "SP",
         QuantumJobType::TdDft => "TD=(NStates=15)",
         QuantumJobType::Nmr => "NMR=GIAO",
+    };
+    let disp = if should_add_d3bj(&spec.method) {
+        " EmpiricalDispersion=GD3BJ"
+    } else {
+        ""
     };
     let solv = if spec.solvent.eq_ignore_ascii_case("none") || spec.solvent.trim().is_empty() {
         String::new()
@@ -164,14 +259,15 @@ pub fn export_gaussian_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> Strin
         format!(" SCRF=(SMD,Solvent={})", solvent_keyword(&spec.solvent, "gaussian"))
     };
     let mut out = format!(
-        "%nprocshared={}\n%mem=4GB\n#p {}/{} EmpiricalDispersion=GD3BJ {}{}\n\nChiralCraft Generated Job\n\n{} {}\n",
+        "%nprocshared={}\n%mem=4GB\n#p {}/{}{} {}{}\n\nChiralCraft Generated Job\n\n{} {}\n",
         spec.nprocs.max(1),
         spec.method,
-        spec.basis,
+        basis_kw,
+        disp,
         job_kw,
         solv,
         charge,
-        spec.multiplicity.max(1)
+        mult
     );
     for (sym, x, y, z) in coords {
         out.push_str(&format!("  {:<3} {:12.6} {:12.6} {:12.6}\n", sym, x, y, z));
@@ -182,7 +278,8 @@ pub fn export_gaussian_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> Strin
 
 /// Generates a ready-to-run **xTB (GFN2-xTB / GFN-FF)** `.xyz` coordinate block + CLI command header.
 pub fn export_xtb_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> String {
-    let (coords, charge) = molecule_angstrom_coords_prepared(mol, spec);
+    let (coords, charge, n_elec) = molecule_angstrom_coords_prepared(mol, spec);
+    let mult = resolve_multiplicity(n_elec, spec.multiplicity);
     let task = match spec.job_type {
         QuantumJobType::OptFreq => "--ohess",
         QuantumJobType::SinglePoint => "--scc",
@@ -198,7 +295,7 @@ pub fn export_xtb_input(mol: &ChemMolecule, spec: &QuantumJobSpec) -> String {
     } else {
         format!(" --alpb {}", solvent_keyword(&spec.solvent, "xtb"))
     };
-    let uhf = spec.multiplicity.saturating_sub(1);
+    let uhf = mult.saturating_sub(1);
     let mut out = format!(
         "{}\n# Run: xtb structure.xyz {} --chrg {} --uhf {} {}{}\n",
         coords.len(),
@@ -250,7 +347,11 @@ pub struct QuantumOutputReport {
 }
 
 fn atom_mass(z: i32) -> f64 {
-    get_element(z).map(|e| e.atomic_weight()).unwrap_or(12.011)
+    match z {
+        225 => 2.014,
+        226 => 3.016,
+        _ => get_element(z).map(|e| e.atomic_weight()).unwrap_or(12.011),
+    }
 }
 
 fn describe_normal_mode(
@@ -289,8 +390,8 @@ fn describe_normal_mode(
                     let mapped = parent_heavy_map
                         .and_then(|pm| pm.get(ai).copied().flatten())
                         .unwrap_or_else(|| {
-                            // If atom is H, map to its bonded heavy neighbor
-                            if mol.atoms[ai].z == 1 {
+                            // If atom is H/D/T, map to its bonded heavy neighbor
+                            if matches!(mol.atoms[ai].z, 1 | 225 | 226) {
                                 mol.bonds
                                     .iter()
                                     .find_map(|b| {
@@ -317,7 +418,11 @@ fn describe_normal_mode(
 
                 // Human-readable dominant group summary from top 2 atoms
                 let sym_of = |idx: usize| -> &'static str {
-                    get_element(mol.atoms[idx].z).map(|e| e.symbol).unwrap_or("X")
+                    match mol.atoms[idx].z {
+                        225 => "D",
+                        226 => "T",
+                        z => get_element(z).map(|e| e.symbol).unwrap_or("X"),
+                    }
                 };
                 if raw_ke.len() >= 2 {
                     let (a0, w0) = raw_ke[0];
@@ -505,7 +610,11 @@ fn coords_to_3d_mol(raw: &[(i32, f64, f64, f64)]) -> Option<ChemMolecule> {
     }
     let mut xyz = format!("{}\nQuantum Optimized Geometry\n", raw.len());
     for &(z, x, y, zc) in raw {
-        let sym = get_element(z).map(|e| e.symbol).unwrap_or("C");
+        let sym = match z {
+            225 => "D",
+            226 => "T",
+            _ => get_element(z).map(|e| e.symbol).unwrap_or("C"),
+        };
         xyz.push_str(&format!("{sym} {x:.6} {y:.6} {zc:.6}\n"));
     }
     crate::xyz_to_molecule(&xyz).ok()
@@ -635,22 +744,22 @@ pub fn parse_molden_vibrations(text: &str) -> Result<QuantumOutputReport, String
             Sec::FrCoord => {
                 let toks: Vec<&str> = t.split_whitespace().collect();
                 if toks.len() >= 4 {
-                    if let (Some(el), Ok(x), Ok(y), Ok(z)) = (
-                        get_element_by_symbol(toks[0]),
+                    if let (Some(z), Ok(x), Ok(y), Ok(zc)) = (
+                        lookup_element_ci(toks[0]),
                         toks[1].parse::<f64>(),
                         toks[2].parse::<f64>(),
                         toks[3].parse::<f64>(),
                     ) {
                         // Molden [FR-COORD] is in Bohr (a.u.)
-                        fr_coords.push((el.z, x * BOHR_TO_ANG, y * BOHR_TO_ANG, z * BOHR_TO_ANG));
+                        fr_coords.push((z, x * BOHR_TO_ANG, y * BOHR_TO_ANG, zc * BOHR_TO_ANG));
                     }
                 }
             }
             Sec::AtomsAngs | Sec::AtomsAu => {
                 let toks: Vec<&str> = t.split_whitespace().collect();
                 if toks.len() >= 6 {
-                    if let (Ok(z), Ok(x), Ok(y), Ok(zc)) = (
-                        toks[2].parse::<i32>(),
+                    if let (Some(z), Ok(x), Ok(y), Ok(zc)) = (
+                        toks[2].parse::<i32>().ok().or_else(|| lookup_element_ci(toks[0])),
                         toks[3].parse::<f64>(),
                         toks[4].parse::<f64>(),
                         toks[5].parse::<f64>(),
@@ -805,6 +914,7 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
     let mut orca_vib_freqs: std::collections::BTreeMap<usize, (f64, bool)> = std::collections::BTreeMap::new();
     let mut orca_ir_ints: std::collections::BTreeMap<usize, (f64, f64)> = std::collections::BTreeMap::new();
     let mut orca_norm_cols: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
+    let mut saw_orca_vib_banner = false;
     // Gaussian / xTB g98.out structured vibrational modes
     let mut gauss_modes: Vec<QuantumIrMode> = Vec::new();
     let mut in_gauss_occ = false;
@@ -849,10 +959,7 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
                         .collect();
                     // "C x y z" or "C 0 x y z" (freeze flag); labels like "C1"/"C(Fragment=1)" allowed.
                     if toks.len() == 4 || toks.len() == 5 {
-                        let z = toks[0].parse::<i32>().ok().or_else(|| {
-                            let sym: String = toks[0].chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-                            get_element_by_symbol(&sym).map(|el| el.z)
-                        });
+                        let z = toks[0].parse::<i32>().ok().or_else(|| lookup_element_ci(toks[0]));
                         let n = toks.len();
                         if let (Some(z), Ok(x), Ok(y), Ok(zc)) = (
                             z,
@@ -981,6 +1088,8 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
 
         // 5a. ORCA VIBRATIONAL FREQUENCIES block
         if line == "VIBRATIONAL FREQUENCIES" {
+            orca_vib_freqs.clear();
+            saw_orca_vib_banner = true;
             let mut j = i + 1;
             let mut seen_any = false;
             while j < lines.len() {
@@ -1008,6 +1117,7 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
 
         // 5b. ORCA IR SPECTRUM block (supports ORCA 4/5/6 column layouts)
         if line == "IR SPECTRUM" {
+            orca_ir_ints.clear();
             let mut j = i + 1;
             let mut int_col_after_colon: Option<usize> = None;
             let mut seen_rows = false;
@@ -1053,6 +1163,7 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
 
         // 5c. ORCA NORMAL MODES matrix (3N x 3N column blocks)
         if line == "NORMAL MODES" {
+            orca_norm_cols.clear();
             let mut j = i + 1;
             // Skip descriptive header lines until first column-index row (all integers)
             while j < lines.len() && j < i + 12 {
@@ -1124,6 +1235,11 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
         }
 
         // 5d. Gaussian / xTB g98.out Frequencies + IR Inten + Atom AN X Y Z normal modes
+        // Reset on each new Harmonic frequencies header (multi-Hessian logs).
+        if line.starts_with("Harmonic frequencies (cm**-1)") {
+            gauss_modes.clear();
+            ir_freqs.clear();
+        }
         // Exclude "Frequencies ---" (3 dashes from Gaussian Freq=HPModes) to prevent double-counting.
         if line.starts_with("Frequencies --") && !line.starts_with("Frequencies ---") {
             let mut block_syms: Vec<Option<String>> = Vec::new();
@@ -1215,7 +1331,7 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
                     displacements: std::mem::take(&mut block_disps[m_i]),
                 });
             }
-        } else if line.contains("cm**-1") && line.contains(':') && orca_vib_freqs.is_empty() {
+        } else if line.contains("cm**-1") && line.contains(':') && !saw_orca_vib_banner {
             // Standalone ORCA snippet (like unit tests without VIBRATIONAL FREQUENCIES banner)
             if let Some((left, after)) = line.split_once(':') {
                 if let (Ok(idx), Some(f)) = (
@@ -1244,13 +1360,13 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
                 }
                 let toks: Vec<&str> = l.split_whitespace().collect();
                 if toks.len() >= 4 {
-                    if let (Some(el), Ok(x), Ok(y), Ok(zc)) = (
-                        get_element_by_symbol(toks[0]),
+                    if let (Some(z), Ok(x), Ok(y), Ok(zc)) = (
+                        lookup_element_ci(toks[0]),
                         toks[1].parse::<f64>(),
                         toks[2].parse::<f64>(),
                         toks[3].parse::<f64>(),
                     ) {
-                        block.push((el.z, x, y, zc));
+                        block.push((z, x, y, zc));
                     }
                 }
                 j += 1;
@@ -1268,13 +1384,13 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
                 }
                 let toks: Vec<&str> = l.split_whitespace().collect();
                 if toks.len() >= 4 {
-                    if let (Some(el), Ok(x), Ok(y), Ok(zc)) = (
-                        get_element_by_symbol(toks[0]),
+                    if let (Some(z), Ok(x), Ok(y), Ok(zc)) = (
+                        lookup_element_ci(toks[0]),
                         toks[1].parse::<f64>(),
                         toks[2].parse::<f64>(),
                         toks[3].parse::<f64>(),
                     ) {
-                        block.push((el.z, x, y, zc));
+                        block.push((z, x, y, zc));
                     }
                 }
                 j += 1;
@@ -1291,12 +1407,13 @@ pub fn parse_quantum_output(text: &str) -> Result<QuantumOutputReport, String> {
                     break;
                 }
                 let toks: Vec<&str> = l.split_whitespace().collect();
-                if toks.len() >= 6 {
+                if toks.len() >= 5 {
+                    let n = toks.len().min(6);
                     if let (Ok(z), Ok(x), Ok(y), Ok(zc)) = (
                         toks[1].parse::<i32>(),
-                        toks[3].parse::<f64>(),
-                        toks[4].parse::<f64>(),
-                        toks[5].parse::<f64>(),
+                        toks[n - 3].parse::<f64>(),
+                        toks[n - 2].parse::<f64>(),
+                        toks[n - 1].parse::<f64>(),
                     ) {
                         block.push((z, x, y, zc));
                     }
@@ -1511,7 +1628,7 @@ mod tests {
         assert_eq!(h_lines, 6, "ORCA deck must include all 6 explicit H atoms:\n{inp}");
 
         let gjf = export_gaussian_input(&m, &spec);
-        assert!(gjf.contains("#p B3LYP/def2-TZVP"));
+        assert!(gjf.contains("#p B3LYP/Def2TZVP"));
         assert_eq!(gjf.lines().filter(|l| l.trim_start().starts_with("H ")).count(), 6);
 
         let xtb = export_xtb_input(&m, &spec);
@@ -1718,5 +1835,111 @@ IR SPECTRUM
         assert_eq!(grep.program, "Gaussian");
         assert_eq!(grep.ir_modes.len(), 1, "HPModes triple-dash header must not duplicate standard modes");
         assert!((grep.ir_modes[0].intensity_km_mol - 65.40).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_quantum_audit_basis_parity_isotopes_5col_and_multi_hessian() {
+        // #51: Gaussian Ahlrichs basis mapping
+        assert_eq!(gaussian_basis_keyword("def2-TZVP"), "Def2TZVP");
+        assert_eq!(gaussian_basis_keyword("def2-svp"), "Def2SVP");
+        assert_eq!(gaussian_basis_keyword("def2-SV(P)"), "Def2SVPP");
+        assert_eq!(gaussian_basis_keyword("def2-TZVPP"), "Def2TZVPP");
+        assert_eq!(gaussian_basis_keyword("def2-QZVP"), "Def2QZVP");
+        assert_eq!(gaussian_basis_keyword("def2-QZVPP"), "Def2QZVPP");
+        assert_eq!(gaussian_basis_keyword("6-311+G(d,p)"), "6-311+G(d,p)");
+
+        // #50 & #52: Deuterium/Tritium export as H with eff_z=1, masses 2.014/3.016, and parity fix
+        assert!((atom_mass(225) - 2.014).abs() < 1e-6);
+        assert!((atom_mass(226) - 3.016).abs() < 1e-6);
+        let mut d2o = ChemMolecule::new();
+        d2o.add_atom(ChemAtom::new(1, 8));
+        d2o.add_atom(ChemAtom::new(2, 225));
+        d2o.add_atom(ChemAtom::new(3, 226));
+        let mut spec = QuantumJobSpec::default();
+        spec.add_explicit_hydrogens = false;
+        spec.pre_optimize_uff = false;
+        spec.multiplicity = 2; // invalid for 10 electrons -> must adjust to 1
+        let orca_d2o = export_orca_input(&d2o, &spec);
+        assert!(orca_d2o.contains("* xyz 0 1"));
+        assert_eq!(orca_d2o.lines().filter(|l| l.trim_start().starts_with("H ")).count(), 2);
+        let gauss_d2o = export_gaussian_input(&d2o, &spec);
+        assert!(gauss_d2o.contains("\n0 1\n"));
+        let xtb_d2o = export_xtb_input(&d2o, &spec);
+        assert!(xtb_d2o.contains("--uhf 0"));
+
+        // Radical (odd electron count: CH3 -> 9 electrons) with requested mult=1 -> must adjust to 2
+        let mut ch3 = ChemMolecule::new();
+        ch3.add_atom(ChemAtom::new(1, 6));
+        ch3.add_atom(ChemAtom::new(2, 1));
+        ch3.add_atom(ChemAtom::new(3, 1));
+        ch3.add_atom(ChemAtom::new(4, 1));
+        spec.multiplicity = 1;
+        assert!(export_orca_input(&ch3, &spec).contains("* xyz 0 2"));
+        assert!(export_gaussian_input(&ch3, &spec).contains("\n0 2\n"));
+        assert!(export_xtb_input(&ch3, &spec).contains("--uhf 1"));
+
+        // #88: Dispersion omitted for already-dispersed / non-BJ methods
+        spec.method = "wB97X-D3".to_string();
+        assert!(!export_orca_input(&d2o, &spec).contains("D3BJ"));
+        assert!(!export_gaussian_input(&d2o, &spec).contains("EmpiricalDispersion=GD3BJ"));
+        spec.method = "HF".to_string();
+        assert!(!export_orca_input(&d2o, &spec).contains("D3BJ"));
+        assert!(!export_gaussian_input(&d2o, &spec).contains("EmpiricalDispersion=GD3BJ"));
+        spec.method = "M06-2X".to_string();
+        assert!(!export_orca_input(&d2o, &spec).contains("D3BJ"));
+
+        // #53: 5-column G98/xTB Standard orientation + case-insensitive elements + D/T preservation
+        let g98_5col = "\
+ Gaussian 98: xtb output
+ Standard orientation:
+ --------------------------------------------------
+ Center   Atomic         Coordinates (Angstroms)
+ Number   Number         X           Y           Z
+ --------------------------------------------------
+    1        8      0.000000    0.000000    0.117300
+    2        1      0.000000    0.757200   -0.469200
+    3        1      0.000000   -0.757200   -0.469200
+ --------------------------------------------------
+";
+        let m5 = quantum_file_to_molecule(g98_5col).expect("5-col g98 geometry");
+        assert_eq!(m5.atoms.len(), 3);
+        assert_eq!(m5.atoms[0].z, 8);
+
+        let orca_ci = "* xyz 0 1\nCL 0.0 0.0 0.0\nd 1.27 0.0 0.0\n*\n";
+        let mci = quantum_file_to_molecule(orca_ci).expect("ci orca xyz");
+        assert_eq!((mci.atoms[0].z, mci.atoms[1].z), (17, 225));
+
+        // #88: Standalone ORCA snippet without banner parses ALL modes
+        let snippet = "6: 1635.42 cm**-1\n7: 3657.05 cm**-1\n8: 3755.90 cm**-1\n";
+        let srep = parse_quantum_output(snippet).expect("standalone snippet");
+        assert_eq!(srep.ir_modes.len(), 3);
+
+        // #88: Multi-Hessian ORCA and Gaussian logs keep only the final Hessian
+        let multi_orca = "\
+* O   R   C   A *
+VIBRATIONAL FREQUENCIES
+-----------------------
+   6:      1500.00 cm**-1
+   7:      3500.00 cm**-1
+
+VIBRATIONAL FREQUENCIES
+-----------------------
+   6:      1635.42 cm**-1
+";
+        let morep = parse_quantum_output(multi_orca).expect("multi-hessian orca");
+        assert_eq!(morep.ir_modes.len(), 1);
+        assert!((morep.ir_modes[0].wavenumber_cm1 - 1635.42).abs() < 1e-2);
+
+        let multi_gauss = "\
+ Gaussian, Inc.
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole)
+ Frequencies --   1500.00   3500.00
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole)
+ Frequencies --   1635.42
+ Normal termination of Gaussian 16.
+";
+        let mgrep = parse_quantum_output(multi_gauss).expect("multi-hessian gauss");
+        assert_eq!(mgrep.ir_modes.len(), 1);
+        assert!((mgrep.ir_modes[0].wavenumber_cm1 - 1635.42).abs() < 1e-2);
     }
 }

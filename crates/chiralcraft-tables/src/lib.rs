@@ -3217,4 +3217,162 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_shipped_nicknames_connectivity_and_audit_fixes() {
+        assert!(!SHIPPED_NICKNAMES.is_empty());
+
+        // 1. Every shipped nickname is non-empty, has valid attach_idx and bond indices, and is connected.
+        for nick in SHIPPED_NICKNAMES {
+            let n = nick.atoms.len();
+            assert!(n > 0, "nickname '{}' has no atoms", nick.name);
+            assert!(
+                (nick.attach_idx as usize) < n,
+                "nickname '{}' attach_idx {} out of bounds (n={n})",
+                nick.name,
+                nick.attach_idx
+            );
+            let mut adj = vec![Vec::new(); n];
+            for b in nick.bonds {
+                let u = b.b as usize;
+                let v = b.e as usize;
+                assert!(u < n && v < n && u != v, "nickname '{}' invalid bond ({u}, {v})", nick.name);
+                adj[u].push(v);
+                adj[v].push(u);
+            }
+            let mut seen = vec![false; n];
+            let mut stack = vec![0usize];
+            seen[0] = true;
+            while let Some(u) = stack.pop() {
+                for &v in &adj[u] {
+                    if !seen[v] {
+                        seen[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            assert!(
+                seen.iter().all(|&s| s),
+                "nickname '{}' is disconnected",
+                nick.name
+            );
+        }
+
+        // 2. Scraped document titles must be absent.
+        for bad_title in [
+            "Hotkeys Cheat Sheet",
+            "Solid-phase Peptide Synthesis",
+            "Grignard C-C",
+        ] {
+            assert!(
+                !SHIPPED_NICKNAMES.iter().any(|n| n.name == bad_title),
+                "scraped document title '{bad_title}' must not appear in SHIPPED_NICKNAMES"
+            );
+        }
+
+        // 3. Moz = 4-methoxybenzyloxycarbonyl (4-MeO-C6H4-CH2-O-C(=O)-): 9 C, 3 O, carbamate -O- on attach C.
+        let moz = SHIPPED_NICKNAMES.iter().find(|n| n.name == "Moz").expect("Moz nickname");
+        assert_eq!(moz.atoms.iter().filter(|a| a.z == 6).count(), 9, "Moz carbon count");
+        assert_eq!(moz.atoms.iter().filter(|a| a.z == 8).count(), 3, "Moz oxygen count");
+        let moz_att = moz.attach_idx as usize;
+        assert_eq!(moz.atoms[moz_att].z, 6, "Moz attaches at carbonyl C");
+        let moz_att_o_bonds: Vec<(usize, i32)> = moz
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                let nbr = if b.b as usize == moz_att {
+                    Some(b.e as usize)
+                } else if b.e as usize == moz_att {
+                    Some(b.b as usize)
+                } else {
+                    None
+                }?;
+                (moz.atoms[nbr].z == 8).then_some((nbr, b.order))
+            })
+            .collect();
+        assert!(
+            moz_att_o_bonds.iter().any(|&(_, ord)| ord == 2),
+            "Moz carbonyl C must have a =O bond"
+        );
+        let carbamate_o = moz_att_o_bonds
+            .iter()
+            .find_map(|&(nbr, ord)| (ord == 1).then_some(nbr))
+            .expect("Moz carbonyl C must have a single-bonded carbamate -O-");
+        let carbamate_o_nbrs: Vec<usize> = moz
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                if b.b as usize == carbamate_o {
+                    Some(b.e as usize)
+                } else if b.e as usize == carbamate_o {
+                    Some(b.b as usize)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(carbamate_o_nbrs.len(), 2, "Moz carbamate O must bridge carbonyl C and benzylic CH2");
+        assert!(
+            carbamate_o_nbrs.iter().any(|&nbr| nbr != moz_att && moz.atoms[nbr].z == 6),
+            "Moz carbamate O must bond to benzylic C"
+        );
+
+        // 4. DNP = 2,4-dinitrophenyl: nitro groups at ring distances 1 (pos 2) and 3 (pos 4) from attach_idx.
+        let dnp = SHIPPED_NICKNAMES.iter().find(|n| n.name == "DNP").expect("DNP nickname");
+        assert_eq!(dnp.atoms.iter().filter(|a| a.z == 6).count(), 6, "DNP carbon count");
+        assert_eq!(dnp.atoms.iter().filter(|a| a.z == 7).count(), 2, "DNP nitrogen count");
+        assert_eq!(dnp.atoms.iter().filter(|a| a.z == 8).count(), 4, "DNP oxygen count");
+        let dnp_n = dnp.atoms.len();
+        let mut dnp_adj = vec![Vec::new(); dnp_n];
+        for b in dnp.bonds {
+            dnp_adj[b.b as usize].push(b.e as usize);
+            dnp_adj[b.e as usize].push(b.b as usize);
+        }
+        let mut dist = vec![usize::MAX; dnp_n];
+        let mut q = std::collections::VecDeque::new();
+        let dnp_att = dnp.attach_idx as usize;
+        dist[dnp_att] = 0;
+        q.push_back(dnp_att);
+        while let Some(u) = q.pop_front() {
+            for &v in &dnp_adj[u] {
+                if dist[v] == usize::MAX {
+                    dist[v] = dist[u] + 1;
+                    q.push_back(v);
+                }
+            }
+        }
+        let mut nitro_ring_dists: Vec<usize> = dnp
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.z == 7)
+            .map(|(ni, _)| {
+                let ring_c = dnp_adj[ni]
+                    .iter()
+                    .copied()
+                    .find(|&v| dnp.atoms[v].z == 6)
+                    .expect("nitro N attached to phenyl C");
+                dist[ring_c]
+            })
+            .collect();
+        nitro_ring_dists.sort_unstable();
+        assert_eq!(
+            nitro_ring_dists,
+            vec![1, 3],
+            "DNP must be 2,4-dinitrophenyl (distances 1 and 3 from attach_idx)"
+        );
+
+        // 5. Dmt matches DMTr (4,4'-dimethoxytrityl, C21O2).
+        let dmt = SHIPPED_NICKNAMES.iter().find(|n| n.name == "Dmt").expect("Dmt nickname");
+        let dmtr = SHIPPED_NICKNAMES.iter().find(|n| n.name == "DMTr").expect("DMTr nickname");
+        assert_eq!(dmt.atoms.iter().filter(|a| a.z == 6).count(), 21, "Dmt carbon count");
+        assert_eq!(dmt.atoms.iter().filter(|a| a.z == 8).count(), 2, "Dmt oxygen count");
+        assert_eq!(dmt.attach_idx, dmtr.attach_idx);
+        assert_eq!(dmt.atoms.len(), dmtr.atoms.len());
+        assert_eq!(
+            dmt.bonds.iter().map(|b| (b.b, b.e, b.order)).collect::<Vec<_>>(),
+            dmtr.bonds.iter().map(|b| (b.b, b.e, b.order)).collect::<Vec<_>>(),
+            "'Dmt' must match 'DMTr'"
+        );
+    }
 }

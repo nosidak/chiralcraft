@@ -173,36 +173,84 @@ fn is_nitro_n(mol: &ChemMolecule, n_idx: usize) -> bool {
     o_cnt >= 2
 }
 
-/// Computes shortest graph distance (in bonds) between two atoms up to `max_d`.
-fn graph_distance(mol: &ChemMolecule, start: usize, goal: usize, max_d: usize) -> Option<usize> {
-    if start == goal {
-        return Some(0);
+/// Finds all simple 6-membered cycles composed exclusively of aromatic bonds.
+/// Each ring is stored in cyclic vertex order so intra-ring ortho/meta/para distance is exact.
+fn aromatic_six_rings(mol: &ChemMolecule, arom: &CcAromaticityInfo) -> Vec<[usize; 6]> {
+    let n = mol.atoms.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if arom.is_bond_aromatic(bi) && b.begin_atom < n && b.end_atom < n && b.begin_atom != b.end_atom {
+            adj[b.begin_atom].push(b.end_atom);
+            adj[b.end_atom].push(b.begin_atom);
+        }
     }
-    let mut visited = vec![false; mol.atoms.len()];
-    let mut q = std::collections::VecDeque::new();
-    visited[start] = true;
-    q.push_back((start, 0usize));
-    while let Some((u, d)) = q.pop_front() {
-        if d >= max_d {
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    let mut rings = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for start in 0..n {
+        if adj[start].len() < 2 {
             continue;
         }
-        for &(v, _) in &mol.neighbors(u) {
-            if v == goal {
-                return Some(d + 1);
+        for &v1 in &adj[start] {
+            if v1 <= start {
+                continue;
             }
-            if !visited[v] {
-                visited[v] = true;
-                q.push_back((v, d + 1));
+            for &v2 in &adj[v1] {
+                if v2 <= start || v2 == v1 {
+                    continue;
+                }
+                for &v3 in &adj[v2] {
+                    if v3 <= start || v3 == v1 || v3 == v2 {
+                        continue;
+                    }
+                    for &v4 in &adj[v3] {
+                        if v4 <= start || v4 == v1 || v4 == v2 || v4 == v3 {
+                            continue;
+                        }
+                        for &v5 in &adj[v4] {
+                            if v5 <= start || v5 == v1 || v5 == v2 || v5 == v3 || v5 == v4 {
+                                continue;
+                            }
+                            if adj[v5].binary_search(&start).is_ok() {
+                                let mut key = [start, v1, v2, v3, v4, v5];
+                                key.sort_unstable();
+                                if seen.insert(key) {
+                                    rings.push([start, v1, v2, v3, v4, v5]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    None
+    rings
+}
+
+/// Shortest bond distance (`0..=3`) between `u` and `v` within a shared 6-membered aromatic ring.
+fn same_arom_ring_distance(rings: &[[usize; 6]], u: usize, v: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for ring in rings {
+        if let (Some(pu), Some(pv)) = (
+            ring.iter().position(|&x| x == u),
+            ring.iter().position(|&x| x == v),
+        ) {
+            let diff = pu.abs_diff(pv);
+            let d = diff.min(6 - diff);
+            best = Some(best.map_or(d, |b| b.min(d)));
+        }
+    }
+    best
 }
 
 /// Predicts ¹H-NMR chemical shifts (400 MHz) and splitting patterns for every H-bearing atom.
 pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
     let val = CcVal::compute(mol);
     let arom = CcAromaticityInfo::perceive(mol);
+    let arom_rings = aromatic_six_rings(mol, &arom);
     let mut peaks = Vec::new();
 
     // Precompute aromatic substituent increments (ortho, meta, para) relative to benzene (7.27 ppm)
@@ -280,15 +328,12 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
                 (4.79, "Hydroxyl -OH".to_string(), true)
             }
         } else if a.z == 7 {
-            let attached_c = nbrs.iter().find(|&&(nb, _)| mol.atoms[nb].z == 6).map(|&(nb, _)| nb);
-            if let Some(ci) = attached_c {
-                if has_carbonyl_o(mol, ci) {
-                    (8.05, "Amide -NH-".to_string(), true)
-                } else if arom.is_atom_aromatic(ci) {
-                    (4.00, "Aniline -NH2".to_string(), true)
-                } else {
-                    (1.85, "Aliphatic amine -NH".to_string(), true)
-                }
+            if nbrs.iter().any(|&(nb, _)| mol.atoms[nb].z == 6 && has_carbonyl_o(mol, nb)) {
+                (8.05, "Amide -NH-".to_string(), true)
+            } else if nbrs.iter().any(|&(nb, _)| mol.atoms[nb].z == 6 && arom.is_atom_aromatic(nb)) {
+                (4.00, "Aniline -NH2".to_string(), true)
+            } else if nbrs.iter().any(|&(nb, _)| mol.atoms[nb].z == 6) {
+                (1.85, "Aliphatic amine -NH".to_string(), true)
             } else {
                 (2.20, "Amine -NH".to_string(), true)
             }
@@ -305,14 +350,14 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
                 (s, "Aldehyde -CHO".to_string(), false)
             } else if arom.is_atom_aromatic(i) {
                 let mut s = 7.27;
-                // Heteroaromatic ring boost (pyridine-like imine N only, excluding pyrrole/indole -NH-)
+                // Heteroaromatic ring boost (pyridine-like imine N only, restricted to the same 6-ring)
                 for (j, aj) in mol.atoms.iter().enumerate() {
                     if arom.is_atom_aromatic(j) && aj.z == 7 {
                         let j_nbrs = mol.neighbors(j);
                         let j_heavy_deg = j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
                         let j_h = val.implicit_h(j) as usize + j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
                         if j_heavy_deg == 2 && j_h == 0 {
-                            match graph_distance(mol, i, j, 3) {
+                            match same_arom_ring_distance(&arom_rings, i, j) {
                                 Some(1) => s += 1.32,
                                 Some(2) => s += 0.02,
                                 Some(3) => s += 0.42,
@@ -322,7 +367,7 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
                     }
                 }
                 for &(sub_c, (do_, dm, dp)) in &arom_substituents {
-                    if let Some(d) = graph_distance(mol, i, sub_c, 3) {
+                    if let Some(d) = same_arom_ring_distance(&arom_rings, i, sub_c) {
                         match d {
                             1 => s += do_,
                             2 => s += dm,
@@ -354,64 +399,104 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
                 (s.clamp(4.4, 8.2), "Alkene =CH".to_string(), false)
             } else {
                 // sp3 CH4 / CH3 / CH2 / CH (Shoolery's additive increments!)
-                let mut s: f64 = match total_h {
-                    4 => 0.23,
-                    3 => 0.88,
-                    2 => 1.25,
-                    _ => 1.55,
-                };
+                let mut ewg_shoolery: Vec<f64> = Vec::new();
+                let mut alkyl_shoolery: f64 = 0.0;
+                let mut single_inc: f64 = 0.0;
                 for &(nb, _) in &nbrs {
                     let z = mol.atoms[nb].z;
                     if z == 1 {
                         continue;
                     }
-                    s += match z {
+                    match z {
                         8 => {
-                            // Ester/acyloxy O vs ether/alcohol O
-                            if mol.neighbors(nb).iter().any(|&(nn, _)| nn != i && has_carbonyl_o(mol, nn)) {
+                            let d = if mol.neighbors(nb).iter().any(|&(nn, _)| nn != i && has_carbonyl_o(mol, nn)) {
                                 2.95 // R-COO-CH2- (~4.15)
                             } else if mol.neighbors(nb).iter().any(|&(nn, _)| nn != i && arom.is_atom_aromatic(nn)) {
                                 2.88 // Ar-O-CH3 (~3.76)
                             } else {
                                 2.38 // HO-CH2- / R-O-CH2- (~3.63)
-                            }
+                            };
+                            single_inc += d;
+                            ewg_shoolery.push(d);
                         }
                         7 => {
-                            if is_nitro_n(mol, nb) {
+                            let d = if is_nitro_n(mol, nb) {
                                 3.40
                             } else if mol.neighbors(nb).iter().any(|&(nn, _)| nn != i && has_carbonyl_o(mol, nn)) {
                                 2.05
                             } else {
                                 1.50
-                            }
+                            };
+                            single_inc += d;
+                            ewg_shoolery.push(d);
                         }
-                        9 => 3.45,
-                        17 => 2.53,
-                        35 => 2.33,
-                        53 => 2.15,
-                        16 => 1.45,
+                        9 => {
+                            single_inc += 3.45;
+                            ewg_shoolery.push(3.45);
+                        }
+                        17 => {
+                            single_inc += 2.53;
+                            ewg_shoolery.push(2.53);
+                        }
+                        35 => {
+                            single_inc += 2.33;
+                            ewg_shoolery.push(2.33);
+                        }
+                        53 => {
+                            single_inc += 2.15;
+                            ewg_shoolery.push(2.15);
+                        }
+                        16 => {
+                            single_inc += 1.45;
+                            ewg_shoolery.push(1.45);
+                        }
                         6 => {
                             if is_carboxyl_carbon(mol, nb) {
-                                1.22 // CH3-COOH (~2.10)
+                                single_inc += 1.22; // CH3-COOH (~2.10)
+                                ewg_shoolery.push(1.55);
                             } else if has_carbonyl_o(mol, nb) {
-                                1.24 // CH3-C=O (~2.12)
+                                single_inc += 1.24; // CH3-C=O (~2.12)
+                                ewg_shoolery.push(1.70);
                             } else if arom.is_atom_aromatic(nb) {
-                                1.44 // Ph-CH3 (~2.32)
+                                single_inc += 1.44; // Ph-CH3 (~2.32)
+                                ewg_shoolery.push(1.85);
                             } else if mol.neighbors(nb).iter().any(|&(nn, bi)| mol.atoms[nn].z == 7 && mol.bonds[bi].order == 3) {
-                                1.12 // CH3-CN (~2.00)
+                                single_inc += 1.12; // CH3-CN (~2.00)
+                                ewg_shoolery.push(1.70);
                             } else if mol.neighbors(nb).iter().any(|&(_, bi)| mol.bonds[bi].order == 2) {
-                                0.82 // Allylic (~1.70)
+                                single_inc += 0.82; // Allylic (~1.70)
+                                ewg_shoolery.push(1.32);
                             } else if mol.neighbors(nb).iter().any(|&(_, bi)| mol.bonds[bi].order == 3) {
-                                0.95 // Propargylic
+                                single_inc += 0.95; // Propargylic
+                                ewg_shoolery.push(1.44);
                             } else {
                                 // Beta-inductive effect from heteroatoms on neighbor carbon
                                 let beta_het = mol.neighbors(nb).iter().any(|&(nn, _)| nn != i && matches!(mol.atoms[nn].z, 7 | 8 | 9 | 17 | 35));
-                                if beta_het { 0.30 } else { 0.05 }
+                                single_inc += if beta_het { 0.30 } else { 0.05 };
+                                alkyl_shoolery += if beta_het { 0.72 } else { 0.47 };
                             }
                         }
-                        _ => 0.0,
-                    };
+                        _ => {}
+                    }
                 }
+                let s: f64 = if total_h <= 2 && ewg_shoolery.len() >= 2 {
+                    // True Shoolery equation (0.23 base + alkyl + EWG sigmas, with mild 3rd-geminal attenuation)
+                    ewg_shoolery.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    let ewg_sum: f64 = ewg_shoolery
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &d)| if idx < 2 { d } else { d * 0.78 })
+                        .sum();
+                    0.23 + alkyl_shoolery + ewg_sum
+                } else {
+                    let base: f64 = match total_h {
+                        4 => 0.23,
+                        3 => 0.88,
+                        2 => 1.25,
+                        _ => 1.55,
+                    };
+                    base + single_inc
+                };
                 let kind = match total_h {
                     4 => "Methane CH4",
                     3 => "Aliphatic -CH3",
@@ -455,25 +540,82 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
         });
     }
 
-    // Detect chemically equivalent vicinal pairs (identical predicted shift & environment, e.g. benzene, ethane, ethylene) -> singlet
-    let shift_by_atom: std::collections::HashMap<usize, (f64, String)> = peaks
+    // Detect chemically equivalent vicinal pairs via WL topological + shift color refinement
+    // so truly symmetric pairs (ethane, benzene, ClCH2-CH2Cl, HOOC-CH2-CH2-COOH) collapse to
+    // singlets while non-equivalent interior CH2s (pentane/heptane/octane) still split properly.
+    let n_atoms = mol.atoms.len();
+    let shift_by_atom: BTreeMap<usize, (i32, String)> = peaks
         .iter()
-        .map(|p| (p.atom_idx, (p.shift_ppm, p.environment.clone())))
+        .map(|p| (p.atom_idx, ((p.shift_ppm * 100.0).round() as i32, p.environment.clone())))
         .collect();
+    let heavy_nbrs: Vec<Vec<(usize, i32)>> = (0..n_atoms)
+        .map(|u| {
+            mol.neighbors(u)
+                .into_iter()
+                .filter(|&(nb, _)| mol.atoms[nb].z > 1)
+                .map(|(nb, bi)| (nb, mol.bonds[bi].order))
+                .collect()
+        })
+        .collect();
+    let total_h_all: Vec<i32> = (0..n_atoms)
+        .map(|u| {
+            val.implicit_h_counts.get(u).copied().unwrap_or(0) as i32
+                + mol
+                    .neighbors(u)
+                    .iter()
+                    .filter(|&&(nb, _)| mol.atoms[nb].z == 1)
+                    .count() as i32
+        })
+        .collect();
+    let mut colors: Vec<usize> = {
+        let mut init_map: BTreeMap<(i32, i32, usize, i32, Option<(i32, String)>), usize> = BTreeMap::new();
+        let mut c = Vec::with_capacity(n_atoms);
+        for u in 0..n_atoms {
+            let key = (
+                mol.atoms[u].z,
+                mol.atoms[u].charge,
+                heavy_nbrs[u].len(),
+                total_h_all[u],
+                shift_by_atom.get(&u).cloned(),
+            );
+            let next_id = init_map.len();
+            let id = *init_map.entry(key).or_insert(next_id);
+            c.push(id);
+        }
+        c
+    };
+    let rounds = n_atoms.clamp(2, 8);
+    for _ in 0..rounds {
+        let mut next_map: BTreeMap<(usize, Vec<(i32, usize)>), usize> = BTreeMap::new();
+        let mut next_colors = Vec::with_capacity(n_atoms);
+        for u in 0..n_atoms {
+            let mut nsig: Vec<(i32, usize)> = heavy_nbrs[u]
+                .iter()
+                .map(|&(v, ord)| (ord, colors[v]))
+                .collect();
+            nsig.sort_unstable();
+            let next_id = next_map.len();
+            let id = *next_map.entry((colors[u], nsig)).or_insert(next_id);
+            next_colors.push(id);
+        }
+        if next_colors == colors {
+            break;
+        }
+        colors = next_colors;
+    }
+
     for p in &mut peaks {
         if p.multiplicity == "s" {
             continue;
         }
-        let my_key = shift_by_atom.get(&p.atom_idx);
+        let my_color = colors[p.atom_idx];
         let mut non_equiv_vic: Vec<i32> = Vec::new();
         for &(nb, _) in &mol.neighbors(p.atom_idx) {
             if mol.atoms[nb].z == 6 {
-                let nb_key = shift_by_atom.get(&nb);
-                if nb_key == my_key {
+                if colors[nb] == my_color {
                     continue;
                 }
-                let nb_h = val.implicit_h_counts.get(nb).copied().unwrap_or(0) as i32
-                    + mol.neighbors(nb).iter().filter(|&&(nn, _)| mol.atoms[nn].z == 1).count() as i32;
+                let nb_h = total_h_all[nb];
                 if nb_h > 0 {
                     non_equiv_vic.push(nb_h);
                 }
@@ -525,6 +667,7 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
 pub fn predict_13c_nmr(mol: &ChemMolecule) -> NmrPrediction {
     let val = CcVal::compute(mol);
     let arom = CcAromaticityInfo::perceive(mol);
+    let arom_rings = aromatic_six_rings(mol, &arom);
     let mut peaks = Vec::new();
 
     // Aromatic carbon substituent increments (ipso, ortho, meta, para) from benzene (128.5 ppm)
@@ -613,7 +756,7 @@ pub fn predict_13c_nmr(mol: &ChemMolecule) -> NmrPrediction {
                     let j_heavy_deg = j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
                     let j_h = val.implicit_h(j) as usize + j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
                     if j_heavy_deg == 2 && j_h == 0 {
-                        match graph_distance(mol, i, j, 3) {
+                        match same_arom_ring_distance(&arom_rings, i, j) {
                             Some(1) => s += 21.4,
                             Some(2) => s -= 4.7,
                             Some(3) => s += 7.4,
@@ -623,7 +766,7 @@ pub fn predict_13c_nmr(mol: &ChemMolecule) -> NmrPrediction {
                 }
             }
             for &(sub_c, (di, do_, dm, dp)) in &arom_subs {
-                match graph_distance(mol, i, sub_c, 3) {
+                match same_arom_ring_distance(&arom_rings, i, sub_c) {
                     Some(0) => s += di,
                     Some(1) => s += do_,
                     Some(2) => s += dm,
@@ -802,5 +945,116 @@ mod tests {
         assert_eq!(h.peaks.iter().find(|p| p.atom_idx == 0).unwrap().multiplicity, "t");
         let spec = h.simulate_spectrum(0.0, 3.0, 2000);
         assert!(spec.iter().all(|p| p.1.is_finite() && p.1 <= 1.0 + 1e-12));
+    }
+
+    #[test]
+    fn test_nmr_amide_nh_independent_of_bond_order() {
+        // N-methylacetamide: CH3(0) - NH(1) - C(=O)(2) - CH3(3), O(4)
+        // Methyl bond is added BEFORE carbonyl bond so naive first-neighbor lookup failed.
+        let mut m = ChemMolecule::new();
+        m.add_atom(ChemAtom::new(1, 6)); // 0: N-Me
+        m.add_atom(ChemAtom::new(2, 7)); // 1: NH
+        m.add_atom(ChemAtom::new(3, 6)); // 2: C=O
+        m.add_atom(ChemAtom::new(4, 6)); // 3: acyl Me
+        m.add_atom(ChemAtom::new(5, 8)); // 4: =O
+        m.add_bond(10, 1, 0, 1, BondDisplay::Solid); // alkyl C first
+        m.add_bond(11, 1, 2, 1, BondDisplay::Solid); // carbonyl C second
+        m.add_bond(12, 2, 3, 1, BondDisplay::Solid);
+        m.add_bond(13, 2, 4, 2, BondDisplay::Solid);
+
+        let h = predict_1h_nmr(&m);
+        let nh = h.peaks.iter().find(|p| p.atom_idx == 1).unwrap();
+        assert!((nh.shift_ppm - 8.05).abs() < 0.05, "expected amide NH ~8.05, got {}", nh.shift_ppm);
+        assert!(nh.environment.contains("Amide"));
+    }
+
+    #[test]
+    fn test_nmr_same_ring_isolation_for_2_phenylpyridine() {
+        // Ring A: pyridine (0=N, 1..=5=C); Ring B: phenyl (6..=11=C), linked 1-6.
+        let mut m = ChemMolecule::new();
+        m.add_atom(ChemAtom::new(1, 7)); // 0: pyridine N
+        for i in 1..6 {
+            m.add_atom(ChemAtom::new((i + 1) as u32, 6));
+        }
+        for i in 0..6 {
+            m.add_bond((10 + i) as u32, i, (i + 1) % 6, if i % 2 == 0 { 2 } else { 1 }, BondDisplay::Solid);
+        }
+        for i in 0..6 {
+            m.add_atom(ChemAtom::new((7 + i) as u32, 6));
+        }
+        for i in 0..6 {
+            m.add_bond((20 + i) as u32, 6 + i, 6 + (i + 1) % 6, if i % 2 == 0 { 2 } else { 1 }, BondDisplay::Solid);
+        }
+        m.add_bond(30, 1, 6, 1, BondDisplay::Solid);
+
+        let h = predict_1h_nmr(&m);
+        // Ortho CH on phenyl ring (atom 7) must NOT receive pyridine-N shift boost!
+        let ph_ortho = h.peaks.iter().find(|p| p.atom_idx == 7).unwrap();
+        assert!(
+            (ph_ortho.shift_ppm - 7.27).abs() < 0.05,
+            "phenyl CH must stay near 7.27, got {}",
+            ph_ortho.shift_ppm
+        );
+        // Pyridine alpha-CH (atom 5, adjacent to N) MUST still get the +1.32 boost (~8.59).
+        let py_alpha = h.peaks.iter().find(|p| p.atom_idx == 5).unwrap();
+        assert!(py_alpha.shift_ppm > 8.4, "pyridine alpha CH expected >8.4, got {}", py_alpha.shift_ppm);
+
+        let c = predict_13c_nmr(&m);
+        let ph_c = c.peaks.iter().find(|p| p.atom_idx == 7).unwrap();
+        assert!((ph_c.shift_ppm - 128.5).abs() < 0.2, "phenyl C must stay near 128.5, got {}", ph_c.shift_ppm);
+    }
+
+    #[test]
+    fn test_nmr_shoolery_ch2cl2_chcl3_and_pentane_splitting() {
+        // CH2Cl2 -> ~5.29 ppm (exp 5.30)
+        let mut dcm = ChemMolecule::new();
+        dcm.add_atom(ChemAtom::new(1, 6));
+        dcm.add_atom(ChemAtom::new(2, 17));
+        dcm.add_atom(ChemAtom::new(3, 17));
+        dcm.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        dcm.add_bond(11, 0, 2, 1, BondDisplay::Solid);
+        let h_dcm = predict_1h_nmr(&dcm);
+        assert!(
+            (h_dcm.peaks[0].shift_ppm - 5.30).abs() < 0.15,
+            "CH2Cl2 expected ~5.30, got {}",
+            h_dcm.peaks[0].shift_ppm
+        );
+
+        // CHCl3 -> ~7.26 ppm (exp 7.26)
+        let mut chcl3 = dcm.clone();
+        chcl3.add_atom(ChemAtom::new(4, 17));
+        chcl3.add_bond(12, 0, 3, 1, BondDisplay::Solid);
+        let h_chcl3 = predict_1h_nmr(&chcl3);
+        assert!(
+            (h_chcl3.peaks[0].shift_ppm - 7.26).abs() < 0.15,
+            "CHCl3 expected ~7.26, got {}",
+            h_chcl3.peaks[0].shift_ppm
+        );
+
+        // Pentane: C1 (CH2) splits with C0+C2 -> sextet; C2 (CH2) splits with C1+C3 -> quintet
+        let mut pent = ChemMolecule::new();
+        for i in 0..5 {
+            pent.add_atom(ChemAtom::new((i + 1) as u32, 6));
+        }
+        for i in 0..4 {
+            pent.add_bond((10 + i) as u32, i, i + 1, 1, BondDisplay::Solid);
+        }
+        let h_pent = predict_1h_nmr(&pent);
+        let c1 = h_pent.peaks.iter().find(|p| p.atom_idx == 1).unwrap();
+        let c2 = h_pent.peaks.iter().find(|p| p.atom_idx == 2).unwrap();
+        assert_eq!(c1.multiplicity, "sext");
+        assert_eq!(c2.multiplicity, "quint");
+
+        // 1,2-Dichloroethane: symmetric Cl-CH2-CH2-Cl must remain a singlet
+        let mut dce = ChemMolecule::new();
+        dce.add_atom(ChemAtom::new(1, 17));
+        dce.add_atom(ChemAtom::new(2, 6));
+        dce.add_atom(ChemAtom::new(3, 6));
+        dce.add_atom(ChemAtom::new(4, 17));
+        dce.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        dce.add_bond(11, 1, 2, 1, BondDisplay::Solid);
+        dce.add_bond(12, 2, 3, 1, BondDisplay::Solid);
+        let h_dce = predict_1h_nmr(&dce);
+        assert!(h_dce.peaks.iter().all(|p| p.multiplicity == "s"));
     }
 }

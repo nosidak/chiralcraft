@@ -41,10 +41,16 @@ pub const CDX_OBJ_BOND: u16 = 0x8005;
 pub const CDX_OBJ_TEXT: u16 = 0x8006;
 pub const CDX_OBJ_GRAPHIC: u16 = 0x8007;
 pub const CDX_OBJ_BRACKETED_GROUP: u16 = 0x8008;
+pub const CDX_OBJ_ARROW: u16 = 0x8027;
 
 // CDX Property Tags
 pub const CDX_PROP_2D_POSITION: u16 = 0x0200;
 pub const CDX_PROP_BOUNDING_BOX: u16 = 0x0204;
+pub const CDX_PROP_3D_HEAD: u16 = 0x0207;
+pub const CDX_PROP_3D_TAIL: u16 = 0x0208;
+pub const CDX_PROP_3D_CENTER: u16 = 0x020d;
+pub const CDX_PROP_3D_MAJOR_AXIS_END: u16 = 0x020e;
+pub const CDX_PROP_3D_MINOR_AXIS_END: u16 = 0x020f;
 pub const CDX_PROP_NODE_TYPE: u16 = 0x0400;
 pub const CDX_PROP_NODE_ELEMENT: u16 = 0x0402;
 pub const CDX_PROP_ATOM_ISOTOPE: u16 = 0x0420;
@@ -65,6 +71,18 @@ pub const CDX_PROP_MARGIN_WIDTH: u16 = 0x0808;
 pub const CDX_PROP_HASH_SPACING: u16 = 0x0809;
 pub const CDX_PROP_LABEL_STYLE: u16 = 0x080a;
 pub const CDX_PROP_CAPTION_STYLE: u16 = 0x080b;
+pub const CDX_PROP_GRAPHIC_TYPE: u16 = 0x0a00;
+pub const CDX_PROP_ARROW_TYPE: u16 = 0x0a02;
+pub const CDX_PROP_RECTANGLE_TYPE: u16 = 0x0a03;
+pub const CDX_PROP_OVAL_TYPE: u16 = 0x0a04;
+pub const CDX_PROP_ORBITAL_TYPE: u16 = 0x0a05;
+pub const CDX_PROP_BRACKET_TYPE: u16 = 0x0a06;
+pub const CDX_PROP_SYMBOL_TYPE: u16 = 0x0a07;
+pub const CDX_PROP_ARROWHEAD_TYPE: u16 = 0x0a2f;
+pub const CDX_PROP_ARROWHEAD_HEAD: u16 = 0x0a31;
+pub const CDX_PROP_ARROWHEAD_TAIL: u16 = 0x0a32;
+pub const CDX_PROP_ARROW_DIPOLE: u16 = 0x0a3a;
+pub const CDX_PROP_ARROW_NO_GO: u16 = 0x0a3b;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdxParseError {
@@ -125,6 +143,33 @@ impl CdxProperty {
             let y_raw = i32::from_le_bytes(self.payload[0..4].try_into().ok()?);
             let x_raw = i32::from_le_bytes(self.payload[4..8].try_into().ok()?);
             Some(((x_raw as f64) / 65536.0, (y_raw as f64) / 65536.0))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes `0x0204` (`kCDXProp_BoundingBox`): CDX binary stores `(top, left, bottom, right)`
+    /// as INT32 1/65536 pt; returns `(left, top, right, bottom)` matching CDXML `BoundingBox`.
+    pub fn as_bounding_box_ltrb(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.tag == CDX_PROP_BOUNDING_BOX && self.payload.len() == 16 {
+            let top = i32::from_le_bytes(self.payload[0..4].try_into().ok()?) as f64 / 65536.0;
+            let left = i32::from_le_bytes(self.payload[4..8].try_into().ok()?) as f64 / 65536.0;
+            let bottom = i32::from_le_bytes(self.payload[8..12].try_into().ok()?) as f64 / 65536.0;
+            let right = i32::from_le_bytes(self.payload[12..16].try_into().ok()?) as f64 / 65536.0;
+            Some((left, top, right, bottom))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes a `CDXPoint3D` property (`Head3D`/`Tail3D`/`Center3D`/`MajorAxisEnd3D`/`MinorAxisEnd3D`):
+    /// three INT32 values `(x, y, z)` in 1/65536 pt.
+    pub fn as_3d_point_xyz_pt(&self) -> Option<(f64, f64, f64)> {
+        if self.payload.len() == 12 {
+            let x = i32::from_le_bytes(self.payload[0..4].try_into().ok()?) as f64 / 65536.0;
+            let y = i32::from_le_bytes(self.payload[4..8].try_into().ok()?) as f64 / 65536.0;
+            let z = i32::from_le_bytes(self.payload[8..12].try_into().ok()?) as f64 / 65536.0;
+            Some((x, y, z))
         } else {
             None
         }
@@ -410,18 +455,20 @@ impl CdxDocument {
             for ch in &obj.children {
                 if let CdxChild::Object(node) = ch {
                     if node.tag == CDX_OBJ_NODE {
-                        let mut node_type: i16 = 1; // Unspecified/Element
+                        let mut node_type: i16 = 1; // Default Element
                         let mut z: i32 = 6; // Default Carbon
                         let mut has_element = false;
                         let mut charge = 0i32;
                         let mut isotope = 0i32;
                         let mut radical = 0i32;
+                        let mut explicit_num_hydrogens: Option<i32> = None;
+                        let mut child_text = String::new();
                         let mut x = 0.0f64;
                         let mut y = 0.0f64;
 
                         for nch in &node.children {
-                            if let CdxChild::Property(p) = nch {
-                                match p.tag {
+                            match nch {
+                                CdxChild::Property(p) => match p.tag {
                                     CDX_PROP_NODE_TYPE => {
                                         node_type = p.as_i16().unwrap_or(1);
                                     }
@@ -438,6 +485,15 @@ impl CdxDocument {
                                     CDX_PROP_ATOM_RADICAL => {
                                         radical = mdl_rad_to_chem(p.as_i8().unwrap_or(0) as i32);
                                     }
+                                    CDX_PROP_ATOM_NUM_HYDROGENS => {
+                                        if let Some(nh) = p
+                                            .as_u16()
+                                            .map(i32::from)
+                                            .or_else(|| p.as_i8().map(i32::from))
+                                        {
+                                            explicit_num_hydrogens = Some(nh);
+                                        }
+                                    }
                                     CDX_PROP_2D_POSITION => {
                                         if let Some((px, py)) = p.as_2d_position_xy_pt() {
                                             x = px;
@@ -445,7 +501,17 @@ impl CdxDocument {
                                         }
                                     }
                                     _ => {}
+                                },
+                                CdxChild::Object(sub) if sub.tag == CDX_OBJ_TEXT => {
+                                    for tch in &sub.children {
+                                        if let CdxChild::Property(tp) = tch {
+                                            if let Some(txt) = tp.as_cdx_text() {
+                                                child_text.push_str(&txt);
+                                            }
+                                        }
+                                    }
                                 }
+                                _ => {}
                             }
                         }
 
@@ -456,7 +522,18 @@ impl CdxDocument {
                         atom.charge = charge;
                         atom.isotope = isotope;
                         atom.radical = radical;
-                        atom.is_query = matches!(node_type, 2 | 3 | 6 | 7 | 8 | 9 | 11);
+                        atom.explicit_num_hydrogens = explicit_num_hydrogens;
+                        atom.is_query = matches!(node_type, 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12);
+                        if node_type == 0 {
+                            atom.is_unspecified_label = true;
+                        }
+                        let trimmed_label = child_text.trim();
+                        if !trimmed_label.is_empty()
+                            && (node_type != 1
+                                || !is_simple_element_or_hydride(trimmed_label, z, isotope))
+                        {
+                            atom.label = Some(trimmed_label.to_string());
+                        }
                         atom.x = x;
                         atom.y = y;
                         let idx = mol.add_atom(atom);
@@ -651,6 +728,7 @@ impl CdxDocument {
             CDX_OBJ_TEXT => "t",
             CDX_OBJ_GRAPHIC => "graphic",
             CDX_OBJ_BRACKETED_GROUP => "bracketedgroup",
+            CDX_OBJ_ARROW => "arrow",
             _ => return,
         };
 
@@ -663,6 +741,52 @@ impl CdxDocument {
                     CDX_PROP_2D_POSITION => {
                         if let Some((x, y)) = p.as_2d_position_xy_pt() {
                             attrs.push(("p".to_string(), format!("{:.2} {:.2}", x, y)));
+                        }
+                    }
+                    CDX_PROP_BOUNDING_BOX => {
+                        if let Some((l, t, r, b)) = p.as_bounding_box_ltrb() {
+                            attrs.push((
+                                "BoundingBox".to_string(),
+                                format!("{:.2} {:.2} {:.2} {:.2}", l, t, r, b),
+                            ));
+                        }
+                    }
+                    CDX_PROP_3D_HEAD => {
+                        if let Some((x, y, z)) = p.as_3d_point_xyz_pt() {
+                            attrs.push(("Head3D".to_string(), format!("{:.2} {:.2} {:.2}", x, y, z)));
+                        }
+                    }
+                    CDX_PROP_3D_TAIL => {
+                        if let Some((x, y, z)) = p.as_3d_point_xyz_pt() {
+                            attrs.push(("Tail3D".to_string(), format!("{:.2} {:.2} {:.2}", x, y, z)));
+                        }
+                    }
+                    CDX_PROP_3D_CENTER => {
+                        if let Some((x, y, z)) = p.as_3d_point_xyz_pt() {
+                            attrs.push(("Center3D".to_string(), format!("{:.2} {:.2} {:.2}", x, y, z)));
+                        }
+                    }
+                    CDX_PROP_3D_MAJOR_AXIS_END => {
+                        if let Some((x, y, z)) = p.as_3d_point_xyz_pt() {
+                            attrs.push((
+                                "MajorAxisEnd3D".to_string(),
+                                format!("{:.2} {:.2} {:.2}", x, y, z),
+                            ));
+                        }
+                    }
+                    CDX_PROP_3D_MINOR_AXIS_END => {
+                        if let Some((x, y, z)) = p.as_3d_point_xyz_pt() {
+                            attrs.push((
+                                "MinorAxisEnd3D".to_string(),
+                                format!("{:.2} {:.2} {:.2}", x, y, z),
+                            ));
+                        }
+                    }
+                    CDX_PROP_NODE_TYPE => {
+                        if let Some(nt) = p.as_i16() {
+                            if let Some(nt_name) = cdx_node_type_to_str(nt) {
+                                attrs.push(("NodeType".to_string(), nt_name.to_string()));
+                            }
                         }
                     }
                     CDX_PROP_NODE_ELEMENT => {
@@ -678,6 +802,28 @@ impl CdxDocument {
                     CDX_PROP_ATOM_ISOTOPE => {
                         if let Some(iso) = p.as_i16() {
                             attrs.push(("Isotope".to_string(), iso.to_string()));
+                        }
+                    }
+                    CDX_PROP_ATOM_RADICAL => {
+                        if let Some(r) = p.as_i8() {
+                            let rad_name = match r {
+                                1 => Some("Singlet"),
+                                2 => Some("Doublet"),
+                                3 => Some("Triplet"),
+                                _ => None,
+                            };
+                            if let Some(s) = rad_name {
+                                attrs.push(("Radical".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ATOM_NUM_HYDROGENS => {
+                        if let Some(nh) = p
+                            .as_u16()
+                            .map(i32::from)
+                            .or_else(|| p.as_i8().map(i32::from))
+                        {
+                            attrs.push(("NumHydrogens".to_string(), nh.to_string()));
                         }
                     }
                     CDX_PROP_BOND_BEGIN => {
@@ -731,6 +877,94 @@ impl CdxDocument {
                     CDX_PROP_TEXT => {
                         text_body = p.as_cdx_text();
                     }
+                    CDX_PROP_GRAPHIC_TYPE => {
+                        if let Some(gt) = p.as_i16() {
+                            if let Some(s) = cdx_graphic_type_to_str(gt) {
+                                attrs.push(("GraphicType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ARROW_TYPE => {
+                        if let Some(at) = p.as_i16() {
+                            if let Some(s) = cdx_arrow_type_to_str(at) {
+                                attrs.push(("ArrowType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_RECTANGLE_TYPE => {
+                        if let Some(rt) = p.as_i16() {
+                            if let Some(s) = cdx_rectangle_type_to_str(rt) {
+                                attrs.push(("RectangleType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_OVAL_TYPE => {
+                        if let Some(ot) = p.as_i16() {
+                            if let Some(s) = cdx_oval_type_to_str(ot) {
+                                attrs.push(("OvalType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ORBITAL_TYPE => {
+                        if let Some(ot) = p.as_i16() {
+                            if let Some(s) = cdx_orbital_type_to_str(ot) {
+                                attrs.push(("OrbitalType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_BRACKET_TYPE => {
+                        if let Some(bt) = p.as_i16() {
+                            if let Some(s) = cdx_bracket_type_to_str(bt) {
+                                attrs.push(("BracketType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_SYMBOL_TYPE => {
+                        if let Some(st) = p.as_i16() {
+                            if let Some(s) = cdx_symbol_type_to_str(st) {
+                                attrs.push(("SymbolType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ARROWHEAD_TYPE => {
+                        if let Some(ht) = p.as_i16() {
+                            if let Some(s) = cdx_arrowhead_type_to_str(ht) {
+                                attrs.push(("ArrowheadType".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ARROWHEAD_HEAD => {
+                        if let Some(hh) = p.as_i16() {
+                            if let Some(s) = cdx_arrowhead_end_to_str(hh) {
+                                attrs.push(("ArrowheadHead".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ARROWHEAD_TAIL => {
+                        if let Some(ht) = p.as_i16() {
+                            if let Some(s) = cdx_arrowhead_end_to_str(ht) {
+                                attrs.push(("ArrowheadTail".to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    CDX_PROP_ARROW_DIPOLE => {
+                        if p.as_i8().is_some_and(|v| v != 0) {
+                            attrs.push(("Dipole".to_string(), "yes".to_string()));
+                        }
+                    }
+                    CDX_PROP_ARROW_NO_GO => {
+                        if let Some(ng) = p.as_i16().or_else(|| p.as_i8().map(i16::from)) {
+                            let s = match ng {
+                                1 => Some("None"),
+                                2 => Some("Cross"),
+                                3 => Some("Hash"),
+                                _ => None,
+                            };
+                            if let Some(ng_name) = s {
+                                attrs.push(("NoGo".to_string(), ng_name.to_string()));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -773,6 +1007,362 @@ impl CdxDocument {
             elements[occ_id].self_closing = true;
         }
     }
+}
+
+fn cdx_node_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("Unspecified"),
+        1 => Some("Element"),
+        2 => Some("ElementList"),
+        3 => Some("ElementListNickname"),
+        4 => Some("Nickname"),
+        5 => Some("Fragment"),
+        6 => Some("Formula"),
+        7 => Some("GenericNickname"),
+        8 => Some("AnonymousAlternativeGroup"),
+        9 => Some("NamedAlternativeGroup"),
+        10 => Some("MultiAttachment"),
+        11 => Some("VariableAttachment"),
+        12 => Some("ExternalConnectionPoint"),
+        13 => Some("LinkNode"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_node_type(s: &str) -> Option<i16> {
+    match s {
+        "Unspecified" => Some(0),
+        "Element" => Some(1),
+        "ElementList" => Some(2),
+        "ElementListNickname" => Some(3),
+        "Nickname" => Some(4),
+        "Fragment" => Some(5),
+        "Formula" => Some(6),
+        "GenericNickname" => Some(7),
+        "AnonymousAlternativeGroup" => Some(8),
+        "NamedAlternativeGroup" => Some(9),
+        "MultiAttachment" => Some(10),
+        "VariableAttachment" => Some(11),
+        "ExternalConnectionPoint" => Some(12),
+        "LinkNode" => Some(13),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_graphic_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("Undefined"),
+        1 => Some("Line"),
+        2 => Some("Arc"),
+        3 => Some("Rectangle"),
+        4 => Some("Oval"),
+        5 => Some("Orbital"),
+        6 => Some("Bracket"),
+        7 => Some("Symbol"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_graphic_type(s: &str) -> Option<i16> {
+    match s {
+        "Undefined" => Some(0),
+        "Line" => Some(1),
+        "Arc" => Some(2),
+        "Rectangle" => Some(3),
+        "Oval" => Some(4),
+        "Orbital" => Some(5),
+        "Bracket" => Some(6),
+        "Symbol" => Some(7),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_arrow_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("NoHead"),
+        1 => Some("HalfHead"),
+        2 => Some("FullHead"),
+        4 => Some("Resonance"),
+        8 => Some("Equilibrium"),
+        16 => Some("Hollow"),
+        32 => Some("RetroSynthetic"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_arrow_type(s: &str) -> Option<i16> {
+    match s {
+        "NoHead" => Some(0),
+        "HalfHead" => Some(1),
+        "FullHead" => Some(2),
+        "Resonance" => Some(4),
+        "Equilibrium" => Some(8),
+        "Hollow" => Some(16),
+        "RetroSynthetic" | "Retrosynthetic" => Some(32),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_rectangle_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("Plain"),
+        1 => Some("RoundEdge"),
+        2 => Some("Shadow"),
+        4 => Some("Shaded"),
+        8 => Some("Filled"),
+        16 => Some("Dashed"),
+        32 => Some("Bold"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_rectangle_type(s: &str) -> Option<i16> {
+    match s {
+        "Plain" => Some(0),
+        "RoundEdge" => Some(1),
+        "Shadow" => Some(2),
+        "Shaded" => Some(4),
+        "Filled" => Some(8),
+        "Dashed" => Some(16),
+        "Bold" => Some(32),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_oval_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        1 => Some("Circle"),
+        2 => Some("Shaded"),
+        4 => Some("Filled"),
+        8 => Some("Dashed"),
+        16 => Some("Bold"),
+        32 => Some("Shadowed"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_oval_type(s: &str) -> Option<i16> {
+    match s {
+        "Circle" => Some(1),
+        "Shaded" => Some(2),
+        "Filled" => Some(4),
+        "Dashed" => Some(8),
+        "Bold" => Some(16),
+        "Shadowed" => Some(32),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_orbital_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("s"),
+        1 => Some("oval"),
+        2 => Some("lobe"),
+        3 => Some("p"),
+        4 => Some("hybridPlus"),
+        5 => Some("hybridMinus"),
+        6 => Some("dz2Plus"),
+        7 => Some("dz2Minus"),
+        8 => Some("dxy"),
+        256 => Some("sShaded"),
+        257 => Some("ovalShaded"),
+        258 => Some("lobeShaded"),
+        259 => Some("pShaded"),
+        512 => Some("sFilled"),
+        513 => Some("ovalFilled"),
+        514 => Some("lobeFilled"),
+        515 => Some("pFilled"),
+        768 => Some("hybridPlusFilled"),
+        769 => Some("hybridMinusFilled"),
+        770 => Some("dz2PlusFilled"),
+        771 => Some("dz2MinusFilled"),
+        772 => Some("dxyFilled"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_orbital_type(s: &str) -> Option<i16> {
+    match s {
+        "s" => Some(0),
+        "oval" => Some(1),
+        "lobe" => Some(2),
+        "p" => Some(3),
+        "hybridPlus" => Some(4),
+        "hybridMinus" => Some(5),
+        "dz2Plus" => Some(6),
+        "dz2Minus" => Some(7),
+        "dxy" => Some(8),
+        "sShaded" => Some(256),
+        "ovalShaded" => Some(257),
+        "lobeShaded" => Some(258),
+        "pShaded" => Some(259),
+        "sFilled" => Some(512),
+        "ovalFilled" => Some(513),
+        "lobeFilled" => Some(514),
+        "pFilled" => Some(515),
+        "hybridPlusFilled" => Some(768),
+        "hybridMinusFilled" => Some(769),
+        "dz2PlusFilled" => Some(770),
+        "dz2MinusFilled" => Some(771),
+        "dxyFilled" => Some(772),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_bracket_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("RoundPair"),
+        1 => Some("SquarePair"),
+        2 => Some("CurlyPair"),
+        3 => Some("Square"),
+        4 => Some("Curly"),
+        5 => Some("Round"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_bracket_type(s: &str) -> Option<i16> {
+    match s {
+        "RoundPair" => Some(0),
+        "SquarePair" => Some(1),
+        "CurlyPair" => Some(2),
+        "Square" => Some(3),
+        "Curly" => Some(4),
+        "Round" => Some(5),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_symbol_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("LonePair"),
+        1 => Some("Electron"),
+        2 => Some("RadicalCation"),
+        3 => Some("RadicalAnion"),
+        4 => Some("CirclePlus"),
+        5 => Some("CircleMinus"),
+        6 => Some("Dagger"),
+        7 => Some("DoubleDagger"),
+        8 => Some("Plus"),
+        9 => Some("Minus"),
+        10 => Some("Racemic"),
+        11 => Some("Absolute"),
+        12 => Some("Relative"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_symbol_type(s: &str) -> Option<i16> {
+    match s {
+        "LonePair" => Some(0),
+        "Electron" => Some(1),
+        "RadicalCation" => Some(2),
+        "RadicalAnion" => Some(3),
+        "CirclePlus" => Some(4),
+        "CircleMinus" => Some(5),
+        "Dagger" => Some(6),
+        "DoubleDagger" => Some(7),
+        "Plus" => Some(8),
+        "Minus" => Some(9),
+        "Racemic" => Some(10),
+        "Absolute" => Some(11),
+        "Relative" => Some(12),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_arrowhead_type_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("Unspecified"),
+        1 => Some("Solid"),
+        2 => Some("Hollow"),
+        3 => Some("Angle"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_arrowhead_type(s: &str) -> Option<i16> {
+    match s {
+        "Unspecified" => Some(0),
+        "Solid" => Some(1),
+        "Hollow" => Some(2),
+        "Angle" => Some(3),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn cdx_arrowhead_end_to_str(code: i16) -> Option<&'static str> {
+    match code {
+        0 => Some("Unspecified"),
+        1 => Some("None"),
+        2 => Some("Full"),
+        3 => Some("HalfLeft"),
+        4 => Some("HalfRight"),
+        10 => Some("Curved"),
+        11 => Some("Retrosynthetic"),
+        _ => None,
+    }
+}
+
+fn str_to_cdx_arrowhead_end(s: &str) -> Option<i16> {
+    match s {
+        "Unspecified" => Some(0),
+        "None" => Some(1),
+        "Full" => Some(2),
+        "HalfLeft" => Some(3),
+        "HalfRight" => Some(4),
+        "Curved" => Some(10),
+        "Retrosynthetic" | "RetroSynthetic" => Some(11),
+        _ => s.parse::<i16>().ok(),
+    }
+}
+
+fn is_simple_element_or_hydride(text: &str, z: i32, isotope: i32) -> bool {
+    let sym = match z {
+        225 => "D",
+        226 => "T",
+        _ => match get_element(z) {
+            Some(el) => el.symbol,
+            None => return false,
+        },
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let had_charge = trimmed.ends_with(['+', '-']);
+    let mut core = trimmed.trim_end_matches(['+', '-', '•', '·', '∙', ' ']);
+    if isotope > 0 {
+        let iso_str = isotope.to_string();
+        if let Some(rest) = core.strip_prefix(&iso_str) {
+            core = rest;
+        }
+    }
+    if core == sym {
+        return true;
+    }
+    if had_charge {
+        if let Some(rest) = core.strip_prefix(sym) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = core.strip_prefix(sym) {
+        if let Some(h_rest) = rest.strip_prefix('H') {
+            if h_rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = core.strip_prefix('H') {
+        if let Some(mid) = rest.strip_suffix(sym) {
+            if mid.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ============================================================================
@@ -884,6 +1474,14 @@ impl CdxmlDocument {
                             return Err("Unterminated XML comment".to_string());
                         }
                     }
+                    if bytes[pos..].starts_with(b"<?") {
+                        if let Some(end) = xml[pos + 2..].find("?>") {
+                            pos += 2 + end + 2;
+                            continue;
+                        } else {
+                            return Err("Unterminated XML processing instruction".to_string());
+                        }
+                    }
                     if let Some(end) = xml[pos..].find('>') {
                         pos += end + 1;
                         continue;
@@ -911,6 +1509,30 @@ impl CdxmlDocument {
                         continue;
                     } else {
                         return Err("Unterminated XML comment".to_string());
+                    }
+                }
+                if pos + 9 <= len && &bytes[pos..pos + 9] == b"<![CDATA[" {
+                    if let Some(end) = xml[pos + 9..].find("]]>") {
+                        let cdata_txt = &xml[pos + 9..pos + 9 + end];
+                        if let Some(&curr) = stack.last() {
+                            if !cdata_txt.is_empty() {
+                                elements[curr]
+                                    .children
+                                    .push(CdxmlNodeChild::Text(cdata_txt.to_string()));
+                            }
+                        }
+                        pos += 9 + end + 3;
+                        continue;
+                    } else {
+                        return Err("Unterminated CDATA section".to_string());
+                    }
+                }
+                if pos + 2 <= len && bytes[pos + 1] == b'?' {
+                    if let Some(end) = xml[pos + 2..].find("?>") {
+                        pos += 2 + end + 2;
+                        continue;
+                    } else {
+                        return Err("Unterminated XML processing instruction".to_string());
                     }
                 }
                 if pos + 2 <= len && bytes[pos + 1] == b'/' {
@@ -1312,6 +1934,36 @@ impl CdxmlDocument {
                                     atom.label = Some(clbl.to_string());
                                 }
                             }
+                            if atom.label.is_none() {
+                                let mut t_text = String::new();
+                                for nch in &node.children {
+                                    if let CdxmlNodeChild::Element(t_occ) = *nch {
+                                        if self.elements[t_occ].tag == "t" {
+                                            self.collect_text_rec(t_occ, &mut t_text);
+                                        }
+                                    }
+                                }
+                                let trimmed = t_text.trim();
+                                if !trimmed.is_empty() {
+                                    let is_labeled_node_type = matches!(
+                                        node_type,
+                                        Some("Nickname")
+                                            | Some("GenericNickname")
+                                            | Some("Fragment")
+                                            | Some("Formula")
+                                            | Some("Unspecified")
+                                            | Some("ElementList")
+                                            | Some("ElementListNickname")
+                                            | Some("AnonymousAlternativeGroup")
+                                            | Some("NamedAlternativeGroup")
+                                    );
+                                    if is_labeled_node_type
+                                        || !is_simple_element_or_hydride(trimmed, z, atom.isotope)
+                                    {
+                                        atom.label = Some(trimmed.to_string());
+                                    }
+                                }
+                            }
                             let idx = mol.add_atom(atom);
                             occ_to_atom_idx.insert(child_occ, idx);
                         }
@@ -1437,6 +2089,7 @@ impl CdxmlDocument {
                 "t" => CDX_OBJ_TEXT,
                 "graphic" => CDX_OBJ_GRAPHIC,
                 "bracketedgroup" => CDX_OBJ_BRACKETED_GROUP,
+                "arrow" => CDX_OBJ_ARROW,
                 _ => return None,
             };
             let id = el
@@ -1446,17 +2099,59 @@ impl CdxmlDocument {
             let mut children = Vec::new();
 
             if tag == CDX_OBJ_DOCUMENT {
+                if let Some(ca) = el.attr("ChainAngle").and_then(|s| s.parse::<f64>().ok()) {
+                    let v = (ca * 65536.0).round() as i32;
+                    children.push(prop(CDX_PROP_CHAIN_ANGLE, v.to_le_bytes().to_vec(), props));
+                }
+                if let Some(bs) = el.attr("BondSpacing").and_then(|s| s.parse::<f64>().ok()) {
+                    let v = (bs * 10.0).round().clamp(0.0, u16::MAX as f64) as u16;
+                    children.push(prop(CDX_PROP_BOND_SPACING, v.to_le_bytes().to_vec(), props));
+                }
                 if let Some(bl) = el.attr("BondLength").and_then(|s| s.parse::<f64>().ok()) {
                     let v = (bl * 65536.0).round() as i32;
                     children.push(prop(CDX_PROP_BOND_LENGTH, v.to_le_bytes().to_vec(), props));
+                }
+                if let Some(bw) = el.attr("BoldWidth").and_then(|s| s.parse::<f64>().ok()) {
+                    let v = (bw * 65536.0).round() as i32;
+                    children.push(prop(CDX_PROP_BOLD_WIDTH, v.to_le_bytes().to_vec(), props));
                 }
                 if let Some(lw) = el.attr("LineWidth").and_then(|s| s.parse::<f64>().ok()) {
                     let v = (lw * 65536.0).round() as i32;
                     children.push(prop(CDX_PROP_LINE_WIDTH, v.to_le_bytes().to_vec(), props));
                 }
-                if let Some(ca) = el.attr("ChainAngle").and_then(|s| s.parse::<f64>().ok()) {
-                    let v = (ca * 65536.0).round() as i32;
-                    children.push(prop(CDX_PROP_CHAIN_ANGLE, v.to_le_bytes().to_vec(), props));
+                if let Some(mw) = el.attr("MarginWidth").and_then(|s| s.parse::<f64>().ok()) {
+                    let v = (mw * 65536.0).round() as i32;
+                    children.push(prop(CDX_PROP_MARGIN_WIDTH, v.to_le_bytes().to_vec(), props));
+                }
+                if let Some(hs) = el.attr("HashSpacing").and_then(|s| s.parse::<f64>().ok()) {
+                    let v = (hs * 65536.0).round() as i32;
+                    children.push(prop(CDX_PROP_HASH_SPACING, v.to_le_bytes().to_vec(), props));
+                }
+                if let Some(ls) = el.attr("LabelSize").and_then(|s| s.parse::<f64>().ok()) {
+                    let font_idx = el
+                        .attr("LabelFont")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(3);
+                    let sz20 = (ls * 20.0).round().clamp(0.0, u16::MAX as f64) as u16;
+                    let mut pl = Vec::with_capacity(8);
+                    pl.extend_from_slice(&font_idx.to_le_bytes());
+                    pl.extend_from_slice(&0u16.to_le_bytes());
+                    pl.extend_from_slice(&sz20.to_le_bytes());
+                    pl.extend_from_slice(&0u16.to_le_bytes());
+                    children.push(prop(CDX_PROP_LABEL_STYLE, pl, props));
+                }
+                if let Some(cs) = el.attr("CaptionSize").and_then(|s| s.parse::<f64>().ok()) {
+                    let font_idx = el
+                        .attr("CaptionFont")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(3);
+                    let sz20 = (cs * 20.0).round().clamp(0.0, u16::MAX as f64) as u16;
+                    let mut pl = Vec::with_capacity(8);
+                    pl.extend_from_slice(&font_idx.to_le_bytes());
+                    pl.extend_from_slice(&0u16.to_le_bytes());
+                    pl.extend_from_slice(&sz20.to_le_bytes());
+                    pl.extend_from_slice(&0u16.to_le_bytes());
+                    children.push(prop(CDX_PROP_CAPTION_STYLE, pl, props));
                 }
             }
 
@@ -1475,6 +2170,52 @@ impl CdxmlDocument {
                     children.push(prop(CDX_PROP_2D_POSITION, pl, props));
                 }
             }
+            if let Some(bb_str) = el.attr("BoundingBox") {
+                let nums: Vec<f64> = bb_str
+                    .split_whitespace()
+                    .filter_map(|t| t.parse().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    // CDXML BoundingBox is (left, top, right, bottom); CDX binary is (top, left, bottom, right).
+                    let top = (nums[1] * 65536.0).round() as i32;
+                    let left = (nums[0] * 65536.0).round() as i32;
+                    let bottom = (nums[3] * 65536.0).round() as i32;
+                    let right = (nums[2] * 65536.0).round() as i32;
+                    let mut pl = Vec::with_capacity(16);
+                    pl.extend_from_slice(&top.to_le_bytes());
+                    pl.extend_from_slice(&left.to_le_bytes());
+                    pl.extend_from_slice(&bottom.to_le_bytes());
+                    pl.extend_from_slice(&right.to_le_bytes());
+                    children.push(prop(CDX_PROP_BOUNDING_BOX, pl, props));
+                }
+            }
+            for &(attr_name, prop_tag) in &[
+                ("Head3D", CDX_PROP_3D_HEAD),
+                ("Tail3D", CDX_PROP_3D_TAIL),
+                ("Center3D", CDX_PROP_3D_CENTER),
+                ("MajorAxisEnd3D", CDX_PROP_3D_MAJOR_AXIS_END),
+                ("MinorAxisEnd3D", CDX_PROP_3D_MINOR_AXIS_END),
+            ] {
+                if let Some(pt_str) = el.attr(attr_name) {
+                    let nums: Vec<f64> = pt_str
+                        .split_whitespace()
+                        .filter_map(|t| t.parse().ok())
+                        .collect();
+                    if nums.len() >= 2 {
+                        let x = (nums[0] * 65536.0).round() as i32;
+                        let y = (nums[1] * 65536.0).round() as i32;
+                        let z = (nums.get(2).copied().unwrap_or(0.0) * 65536.0).round() as i32;
+                        let mut pl = Vec::with_capacity(12);
+                        pl.extend_from_slice(&x.to_le_bytes());
+                        pl.extend_from_slice(&y.to_le_bytes());
+                        pl.extend_from_slice(&z.to_le_bytes());
+                        children.push(prop(prop_tag, pl, props));
+                    }
+                }
+            }
+            if let Some(nt) = el.attr("NodeType").and_then(str_to_cdx_node_type) {
+                children.push(prop(CDX_PROP_NODE_TYPE, nt.to_le_bytes().to_vec(), props));
+            }
             if let Some(z) = el.attr("Element").and_then(|s| s.parse::<i16>().ok()) {
                 children.push(prop(CDX_PROP_NODE_ELEMENT, z.to_le_bytes().to_vec(), props));
             }
@@ -1483,6 +2224,20 @@ impl CdxmlDocument {
             }
             if let Some(iso) = el.attr("Isotope").and_then(|s| s.parse::<i16>().ok()) {
                 children.push(prop(CDX_PROP_ATOM_ISOTOPE, iso.to_le_bytes().to_vec(), props));
+            }
+            if let Some(rad_str) = el.attr("Radical") {
+                let code: u8 = match rad_str {
+                    "Singlet" | "2" => 1,
+                    "Doublet" | "1" => 2,
+                    "Triplet" | "3" => 3,
+                    _ => 0,
+                };
+                if code != 0 {
+                    children.push(prop(CDX_PROP_ATOM_RADICAL, vec![code], props));
+                }
+            }
+            if let Some(nh) = el.attr("NumHydrogens").and_then(|s| s.parse::<u16>().ok()) {
+                children.push(prop(CDX_PROP_ATOM_NUM_HYDROGENS, nh.to_le_bytes().to_vec(), props));
             }
             if let Some(b) = el.attr("B").and_then(|s| s.parse::<u32>().ok()) {
                 children.push(prop(CDX_PROP_BOND_BEGIN, b.to_le_bytes().to_vec(), props));
@@ -1501,7 +2256,7 @@ impl CdxmlDocument {
                     "dative" => 0x1000,
                     "ionic" => 0x2000,
                     "hydrogen" => 0x4000,
-                    "1.5" => 0x0080,
+                    "1.5" | "aromatic" => 0x0080,
                     "2.5" => 0x0100,
                     _ => 0x0001,
                 };
@@ -1523,6 +2278,50 @@ impl CdxmlDocument {
                     _ => 0,
                 };
                 children.push(prop(CDX_PROP_BOND_DISPLAY, code.to_le_bytes().to_vec(), props));
+            }
+            if let Some(gt) = el.attr("GraphicType").and_then(str_to_cdx_graphic_type) {
+                children.push(prop(CDX_PROP_GRAPHIC_TYPE, gt.to_le_bytes().to_vec(), props));
+            }
+            if let Some(at) = el.attr("ArrowType").and_then(str_to_cdx_arrow_type) {
+                children.push(prop(CDX_PROP_ARROW_TYPE, at.to_le_bytes().to_vec(), props));
+            }
+            if let Some(rt) = el.attr("RectangleType").and_then(str_to_cdx_rectangle_type) {
+                children.push(prop(CDX_PROP_RECTANGLE_TYPE, rt.to_le_bytes().to_vec(), props));
+            }
+            if let Some(ot) = el.attr("OvalType").and_then(str_to_cdx_oval_type) {
+                children.push(prop(CDX_PROP_OVAL_TYPE, ot.to_le_bytes().to_vec(), props));
+            }
+            if let Some(ot) = el.attr("OrbitalType").and_then(str_to_cdx_orbital_type) {
+                children.push(prop(CDX_PROP_ORBITAL_TYPE, ot.to_le_bytes().to_vec(), props));
+            }
+            if let Some(bt) = el.attr("BracketType").and_then(str_to_cdx_bracket_type) {
+                children.push(prop(CDX_PROP_BRACKET_TYPE, bt.to_le_bytes().to_vec(), props));
+            }
+            if let Some(st) = el.attr("SymbolType").and_then(str_to_cdx_symbol_type) {
+                children.push(prop(CDX_PROP_SYMBOL_TYPE, st.to_le_bytes().to_vec(), props));
+            }
+            if let Some(ht) = el.attr("ArrowheadType").and_then(str_to_cdx_arrowhead_type) {
+                children.push(prop(CDX_PROP_ARROWHEAD_TYPE, ht.to_le_bytes().to_vec(), props));
+            }
+            if let Some(hh) = el.attr("ArrowheadHead").and_then(str_to_cdx_arrowhead_end) {
+                children.push(prop(CDX_PROP_ARROWHEAD_HEAD, hh.to_le_bytes().to_vec(), props));
+            }
+            if let Some(ht) = el.attr("ArrowheadTail").and_then(str_to_cdx_arrowhead_end) {
+                children.push(prop(CDX_PROP_ARROWHEAD_TAIL, ht.to_le_bytes().to_vec(), props));
+            }
+            if el.attr("Dipole") == Some("yes") {
+                children.push(prop(CDX_PROP_ARROW_DIPOLE, vec![1u8], props));
+            }
+            if let Some(ng) = el.attr("NoGo") {
+                let code: Option<u8> = match ng {
+                    "None" => Some(1),
+                    "Cross" => Some(2),
+                    "Hash" => Some(3),
+                    _ => ng.parse::<u8>().ok(),
+                };
+                if let Some(c) = code {
+                    children.push(prop(CDX_PROP_ARROW_NO_GO, vec![c], props));
+                }
             }
             if tag == CDX_OBJ_TEXT {
                 let mut txt = String::new();
@@ -2503,6 +3302,9 @@ fn parse_v3000_ctab_lines(lines: &[String]) -> Result<(ChemMolecule, Vec<u32>, V
             // Molfile Y-up -> ChiralCraft Y-down (same convention as V2000; otherwise stereo is mirrored)
             atom.y = -parts[3].parse::<f64>().unwrap_or(0.0);
             atom.z_coord = parts[4].parse().unwrap_or(0.0);
+            if atom.z_coord.abs() > 1e-6 {
+                mol.has_3d_coords = true;
+            }
             if sym == "D" {
                 atom.isotope = 2;
             } else if sym == "T" {
@@ -2524,7 +3326,9 @@ fn parse_v3000_ctab_lines(lines: &[String]) -> Result<(ChemMolecule, Vec<u32>, V
                         "MASS" => atom.isotope = v.parse().unwrap_or(0),
                         "VAL" => {
                             let val = v.parse::<i32>().unwrap_or(0);
-                            if val > 0 {
+                            if val == -1 {
+                                atom.valence_override = Some(0);
+                            } else if val > 0 {
                                 atom.valence_override = Some(val);
                             }
                         }
@@ -2577,6 +3381,9 @@ fn parse_v3000_ctab_lines(lines: &[String]) -> Result<(ChemMolecule, Vec<u32>, V
             bond_rxctrs.push(rxctr);
         }
     }
+    if in_atom || in_bond {
+        return Err("Molfile V3000 truncated ATOM/BOND block".to_string());
+    }
     Ok((mol, atom_maps, bond_rxctrs))
 }
 
@@ -2622,7 +3429,10 @@ fn write_v3000_ctab_body(
             out.push_str(&format!(" MASS={}", atom.isotope));
         }
         if let Some(vo) = atom.valence_override {
-            out.push_str(&format!(" VAL={vo}"));
+            let v30_val = if vo == 0 { -1 } else { vo };
+            if v30_val != 0 {
+                out.push_str(&format!(" VAL={v30_val}"));
+            }
         }
         out.push('\n');
     }
@@ -2669,7 +3479,15 @@ fn write_v3000_ctab_body(
 /// Parses an MDL Molfile V3000 (`M  V30 ...`) into a `ChemMolecule`.
 pub fn molfile_v3000_to_molecule(molfile: &str) -> Result<ChemMolecule, String> {
     let lines = collect_v3000_lines(molfile);
-    let (mol, _, _) = parse_v3000_ctab_lines(&lines)?;
+    let begin_idx = lines
+        .iter()
+        .position(|l| l.trim() == "BEGIN CTAB")
+        .ok_or_else(|| "Molfile V3000 missing BEGIN CTAB".to_string())?;
+    let end_rel = lines[begin_idx + 1..]
+        .iter()
+        .position(|l| l.trim() == "END CTAB")
+        .ok_or_else(|| "Molfile V3000 missing END CTAB".to_string())?;
+    let (mol, _, _) = parse_v3000_ctab_lines(&lines[begin_idx + 1..begin_idx + 1 + end_rel])?;
     Ok(mol)
 }
 
@@ -2728,11 +3546,20 @@ pub fn sdf_to_molecules(sdf: &str) -> Result<Vec<SdfRecord>, String> {
             continue;
         }
         let title = block.lines().next().unwrap_or("").trim().to_string();
-        let (ctab_part, data_part) = if let Some(idx) = block.find("M  END") {
-            let end_idx = idx + "M  END".len();
-            (&block[..end_idx], &block[end_idx..])
-        } else {
-            (block, "")
+        // Match `M  END` only at line start after the 4-line header/counts block (never inside title/comment).
+        let mut ctab_end: Option<usize> = None;
+        let mut byte_off = 0usize;
+        for (line_idx, raw_line) in block.split_inclusive('\n').enumerate() {
+            let line_body = raw_line.trim_end_matches(['\r', '\n']);
+            if line_idx > 3 && line_body.starts_with("M  END") {
+                ctab_end = Some(byte_off + raw_line.len());
+                break;
+            }
+            byte_off += raw_line.len();
+        }
+        let (ctab_part, data_part) = match ctab_end {
+            Some(end_idx) => (&block[..end_idx], &block[end_idx..]),
+            None => (block, ""),
         };
         let molecule = molfile_to_molecule(ctab_part)?;
         let mut properties = BTreeMap::new();
@@ -2777,13 +3604,39 @@ pub fn sdf_to_molecules(sdf: &str) -> Result<Vec<SdfRecord>, String> {
     Ok(records)
 }
 
+fn sanitize_sdf_value(v: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw in v.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if raw.trim() == "$$$$" {
+            out_lines.push("$$ $$".to_string());
+        } else if raw.starts_with('>') && raw.contains('<') && raw.contains('>') {
+            out_lines.push(format!(" {raw}"));
+        } else {
+            out_lines.push(raw.to_string());
+        }
+    }
+    out_lines.join("\n")
+}
+
 /// Serializes multiple `SdfRecord` entries into an MDL SDfile (`$$$$` delimited).
 pub fn molecules_to_sdf(records: &[SdfRecord]) -> String {
     let mut out = String::new();
     for rec in records {
-        out.push_str(&molecule_to_molfile_v2000(&rec.molecule, &rec.title));
+        if rec.molecule.atoms.len() > 999 || rec.molecule.bonds.len() > 999 {
+            out.push_str(&molecule_to_molfile_v3000(&rec.molecule, &rec.title));
+        } else {
+            out.push_str(&molecule_to_molfile_v2000(&rec.molecule, &rec.title));
+        }
         for (k, v) in &rec.properties {
-            out.push_str(&format!("> <{k}>\n{v}\n\n"));
+            let clean_k: String = k
+                .chars()
+                .map(|c| if matches!(c, '\n' | '\r' | '<' | '>') { ' ' } else { c })
+                .collect();
+            let clean_v = sanitize_sdf_value(v);
+            out.push_str(&format!("> <{clean_k}>\n{clean_v}\n\n"));
         }
         out.push_str("$$$$\n");
     }
@@ -2809,14 +3662,21 @@ pub fn rxn_v2000_to_reaction(rxn: &str) -> Result<MdlRxnFile, String> {
     let n_react: usize = counts.get(0..3).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
     let n_prod: usize = counts.get(3..6).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
 
-    let rest = lines[5..].join("\n");
+    // Split `$MOL` records strictly on line boundaries (never on substrings inside titles/comments).
     let mut mol_blocks: Vec<ChemMolecule> = Vec::new();
-    for part in rest.split("$MOL").skip(1) {
-        let block = part
-            .strip_prefix("\r\n")
-            .or_else(|| part.strip_prefix('\n'))
-            .unwrap_or(part);
-        mol_blocks.push(molfile_to_molecule(block)?);
+    let mut cur_block: Option<Vec<&str>> = None;
+    for &line in &lines[5..] {
+        if line.trim_end() == "$MOL" {
+            if let Some(blk) = cur_block.take() {
+                mol_blocks.push(molfile_to_molecule(&blk.join("\n"))?);
+            }
+            cur_block = Some(Vec::new());
+        } else if let Some(ref mut blk) = cur_block {
+            blk.push(line);
+        }
+    }
+    if let Some(blk) = cur_block {
+        mol_blocks.push(molfile_to_molecule(&blk.join("\n"))?);
     }
     if mol_blocks.len() < n_react + n_prod {
         return Err(format!(
@@ -2839,7 +3699,12 @@ pub fn rxn_v2000_to_reaction(rxn: &str) -> Result<MdlRxnFile, String> {
 pub fn reaction_to_rxn_v2000(rxn: &MdlRxnFile) -> String {
     let mut out = String::new();
     out.push_str("$RXN\n");
-    out.push_str(&format!("{}\n", rxn.title));
+    let clean_title: String = rxn
+        .title
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    out.push_str(&format!("{clean_title}\n"));
     out.push_str("  ChiralCraft\n\n");
     out.push_str(&format!("{:3}{:3}\n", rxn.reactants.len(), rxn.products.len()));
     for r in &rxn.reactants {
@@ -2937,7 +3802,13 @@ pub fn rxn_v3000_to_reaction(rxn: &str) -> Result<MdlRxnV3000File, String> {
 pub fn reaction_to_rxn_v3000(rxn: &MdlRxnV3000File) -> String {
     let mut out = String::new();
     out.push_str("$RXN V3000\n");
-    out.push_str(&format!("{}\n", rxn.base.title));
+    let clean_title: String = rxn
+        .base
+        .title
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    out.push_str(&format!("{clean_title}\n"));
     out.push_str("  ChiralCraft 2D\n\n");
     out.push_str(&format!(
         "M  V30 COUNTS {} {}\n",
@@ -3340,7 +4211,7 @@ pub fn molecule_to_smiles(mol: &ChemMolecule) -> String {
         };
         let h = val.implicit_h_counts[i];
         let needs_h_in_arom = is_arom && a.z != 6 && h > 0;
-        let nonstandard_h = !is_arom && h != default_val.implicit_h_counts[i];
+        let nonstandard_h = h != default_val.implicit_h_counts[i];
         if is_organic && a.charge == 0 && isotope == 0 && a.radical == 0 && !needs_h_in_arom && !nonstandard_h {
             disp_sym
         } else {
@@ -3989,5 +4860,193 @@ mod tests {
         assert_eq!(recs[1].title, "");
         assert_eq!(recs[1].molecule.atoms.len(), 2);
         assert_eq!(recs[1].properties.get("NOTE").map(String::as_str), Some(">5 mg"));
+    }
+
+    #[test]
+    fn test_cdx_cdxml_roundtrip_fidelity_and_labels() {
+        let src_xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<CDXML ChainAngle="120" BondSpacing="18.0" BondLength="14.40" BoldWidth="2.00" LineWidth="0.60" MarginWidth="1.60" HashSpacing="2.50" LabelFont="3" LabelSize="10.0" CaptionFont="3" CaptionSize="12.0">
+<page id="1" BoundingBox="0.00 0.00 540.00 720.00">
+<fragment id="10">
+  <n id="11" p="10.00 20.00" Element="6" Radical="Doublet" NumHydrogens="2"/>
+  <n id="12" p="24.40 20.00" Element="6" Radical="Singlet" NumHydrogens="0"/>
+  <n id="13" p="38.80 20.00" NodeType="Unspecified"><t id="14"><s>Ph</s></t></n>
+  <n id="15" p="53.20 20.00" NodeType="MultiAttachment"/>
+  <n id="16" p="67.60 20.00" NodeType="ExternalConnectionPoint"/>
+  <n id="17" p="82.00 20.00" Element="8"><t id="18"><s>OH</s></t></n>
+  <n id="19" p="96.40 20.00" Element="6"><t id="20"><s>Boc</s></t></n>
+  <b id="21" B="11" E="12" Order="aromatic"/>
+  <graphic id="30" GraphicType="Oval" OvalType="Circle" Center3D="20.00 30.00 0.00" MajorAxisEnd3D="28.00 30.00 0.00" MinorAxisEnd3D="20.00 38.00 0.00"/>
+</fragment>
+<graphic id="31" GraphicType="Line" ArrowType="FullHead" BoundingBox="10.00 40.00 80.00 50.00"/>
+<arrow id="32" Tail3D="100.00 50.00 0.00" Head3D="150.00 50.00 0.00" ArrowheadType="Solid" ArrowheadHead="Full" ArrowheadTail="HalfLeft" NoGo="Cross" Dipole="yes"/>
+</page>
+</CDXML>"#;
+
+        let doc = CdxmlDocument::parse(src_xml).unwrap();
+        let cdx = doc.to_cdx();
+        let bytes = cdx.to_bytes();
+        let cdx_rt = CdxDocument::parse(&bytes).unwrap();
+
+        // Direct CDX molecule extraction checks
+        let cdx_mols = cdx_rt.extract_molecules();
+        assert_eq!(cdx_mols.len(), 1);
+        let m_cdx = &cdx_mols[0].1;
+        assert_eq!(m_cdx.atoms.len(), 7);
+        assert_eq!(m_cdx.atoms[0].radical, 1); // Doublet
+        assert_eq!(m_cdx.atoms[0].explicit_num_hydrogens, Some(2));
+        assert_eq!(m_cdx.atoms[1].radical, 2); // Singlet
+        assert_eq!(m_cdx.atoms[1].explicit_num_hydrogens, Some(0));
+        assert!(m_cdx.atoms[2].is_unspecified_label);
+        assert_eq!(m_cdx.atoms[2].label.as_deref(), Some("Ph"));
+        assert!(m_cdx.atoms[3].is_query); // MultiAttachment (10)
+        assert!(m_cdx.atoms[4].is_query); // ExternalConnectionPoint (12)
+        assert_eq!(m_cdx.atoms[5].label, None); // Simple hydride "OH" on O not forced into custom label
+        assert_eq!(m_cdx.atoms[6].label.as_deref(), Some("Boc")); // Non-hydride text on C preserved
+        assert_eq!(m_cdx.bonds.len(), 1);
+        assert_eq!(m_cdx.bonds[0].order, 6); // Order="aromatic" -> 0x0080 -> 6
+
+        // CDX -> CDXML round-trip checks (styles, graphic, arrow, molecules)
+        let cdxml_rt = CdxmlDocument::parse(&cdx_rt.to_cdxml().to_xml_string()).unwrap();
+        let root_el = &cdxml_rt.elements[cdxml_rt.root];
+        assert_eq!(root_el.attr("BoldWidth"), Some("2.00"));
+        assert_eq!(root_el.attr("MarginWidth"), Some("1.60"));
+        assert_eq!(root_el.attr("HashSpacing"), Some("2.50"));
+        assert_eq!(root_el.attr("BondSpacing"), Some("18.0"));
+        assert_eq!(root_el.attr("LabelSize"), Some("10.0"));
+        assert_eq!(root_el.attr("CaptionSize"), Some("12.0"));
+
+        let page_el = cdxml_rt.elements.iter().find(|e| e.tag == "page").unwrap();
+        assert_eq!(page_el.attr("BoundingBox"), Some("0.00 0.00 540.00 720.00"));
+
+        let circles = cdxml_rt.extract_aromatic_circles();
+        assert_eq!(circles.len(), 1);
+        assert!((circles[0].center_x - 20.0).abs() < 1e-2);
+        assert!((circles[0].radius - 8.0).abs() < 1e-2);
+
+        let line_g = cdxml_rt
+            .elements
+            .iter()
+            .find(|e| e.tag == "graphic" && e.attr("id") == Some("31"))
+            .unwrap();
+        assert_eq!(line_g.attr("GraphicType"), Some("Line"));
+        assert_eq!(line_g.attr("ArrowType"), Some("FullHead"));
+        assert_eq!(line_g.attr("BoundingBox"), Some("10.00 40.00 80.00 50.00"));
+
+        let arrow_el = cdxml_rt.elements.iter().find(|e| e.tag == "arrow").unwrap();
+        assert_eq!(arrow_el.attr("Tail3D"), Some("100.00 50.00 0.00"));
+        assert_eq!(arrow_el.attr("Head3D"), Some("150.00 50.00 0.00"));
+        assert_eq!(arrow_el.attr("ArrowheadType"), Some("Solid"));
+        assert_eq!(arrow_el.attr("ArrowheadHead"), Some("Full"));
+        assert_eq!(arrow_el.attr("ArrowheadTail"), Some("HalfLeft"));
+        assert_eq!(arrow_el.attr("NoGo"), Some("Cross"));
+        assert_eq!(arrow_el.attr("Dipole"), Some("yes"));
+
+        let rt_mols = cdxml_rt.extract_molecules();
+        assert_eq!(rt_mols.len(), 1);
+        let m_rt = &rt_mols[0].1;
+        assert_eq!(m_rt.atoms[0].radical, 1);
+        assert_eq!(m_rt.atoms[0].explicit_num_hydrogens, Some(2));
+        assert_eq!(m_rt.atoms[1].radical, 2);
+        assert_eq!(m_rt.atoms[1].explicit_num_hydrogens, Some(0));
+        assert!(m_rt.atoms[2].is_unspecified_label);
+        assert_eq!(m_rt.atoms[2].label.as_deref(), Some("Ph"));
+        assert!(m_rt.atoms[3].is_query);
+        assert!(m_rt.atoms[4].is_query);
+        assert_eq!(m_rt.atoms[5].label, None);
+        assert_eq!(m_rt.atoms[6].label.as_deref(), Some("Boc"));
+        assert_eq!(m_rt.bonds[0].order, 6);
+    }
+
+    #[test]
+    fn test_smiles_v3000_sdf_rxn_cdxml_edge_cases() {
+        // 1. SMILES aromatic carbon with explicit 0 H keeps brackets
+        let phenyl_rad = smiles_to_molecule("[c]1ccccc1").unwrap();
+        assert_eq!(phenyl_rad.atoms[0].explicit_num_hydrogens, Some(0));
+        let out_smi = molecule_to_smiles(&phenyl_rad);
+        assert!(out_smi.contains("[c]"), "Expected bracketed [c] in {out_smi}");
+        let rt_rad = smiles_to_molecule(&out_smi).unwrap();
+        assert_eq!(rt_rad.compute_formula_properties().get_formula(), "C6H5");
+
+        // 2. V3000 has_3d_coords, VAL=-1 <-> Some(0), and garbage/truncation rejection
+        let mut m3d = ChemMolecule::new();
+        let mut a0 = ChemAtom::new(1, 6);
+        a0.x = 1.0;
+        a0.y = 2.0;
+        a0.z_coord = 0.75;
+        a0.valence_override = Some(0);
+        m3d.add_atom(a0);
+        m3d.has_3d_coords = true;
+        let v3_txt = molecule_to_molfile_v3000(&m3d, "ZeroVal3D");
+        assert!(v3_txt.contains("VAL=-1"), "{v3_txt}");
+        let m3d_rt = molfile_v3000_to_molecule(&v3_txt).unwrap();
+        assert!(m3d_rt.has_3d_coords);
+        assert_eq!(m3d_rt.atoms[0].valence_override, Some(0));
+        assert!(molfile_to_molecule("M  V30 GARBAGE\n").is_err());
+        assert!(molfile_v3000_to_molecule("M  V30 BEGIN CTAB\nM  V30 COUNTS 1 0 0 0 0\n").is_err());
+
+        // 3. SDF: >999 atoms switches to V3000; title containing "M  END"; sanitized blank/$$$$ properties
+        let mut big = ChemMolecule::new();
+        for i in 0..1002u32 {
+            big.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        let big_sdf = molecules_to_sdf(&[SdfRecord {
+            title: "M  END header title".to_string(),
+            molecule: big,
+            properties: BTreeMap::from([(
+                "DESC".to_string(),
+                "line1\n\n$$$$\nline2".to_string(),
+            )]),
+        }]);
+        assert!(big_sdf.contains("V3000"));
+        let big_recs = sdf_to_molecules(&big_sdf).unwrap();
+        assert_eq!(big_recs.len(), 1);
+        assert_eq!(big_recs[0].title, "M  END header title");
+        assert_eq!(big_recs[0].molecule.atoms.len(), 1002);
+        let desc = big_recs[0].properties.get("DESC").unwrap();
+        assert!(desc.contains("line1") && desc.contains("line2"), "{desc}");
+
+        // 4. RXN: sanitize title newlines and split $MOL only on line boundaries
+        let r_mol = smiles_to_molecule("CC").unwrap();
+        let p_mol = smiles_to_molecule("CO").unwrap();
+        let rxn2 = MdlRxnFile {
+            title: "Line1\nLine2\rLine3".to_string(),
+            reactants: vec![r_mol.clone()],
+            products: vec![p_mol.clone()],
+        };
+        let rxn2_txt = reaction_to_rxn_v2000(&rxn2);
+        assert_eq!(rxn2_txt.lines().nth(1), Some("Line1 Line2 Line3"));
+        // Inject a molecule title containing "$MOL" mid-line; must not split record
+        let rxn2_mid = rxn2_txt.replacen("$MOL\n\n", "$MOL\nReactant $MOL mid-title\n", 1);
+        let rxn2_rt = rxn_v2000_to_reaction(&rxn2_mid).unwrap();
+        assert_eq!(rxn2_rt.title, "Line1 Line2 Line3");
+        assert_eq!(rxn2_rt.reactants.len(), 1);
+        assert_eq!(rxn2_rt.products.len(), 1);
+
+        let rxn3 = MdlRxnV3000File {
+            base: rxn2,
+            reactant_atom_maps: vec![vec![1, 2]],
+            product_atom_maps: vec![vec![1, 2]],
+            reactant_bond_rxctrs: vec![vec![0]],
+            product_bond_rxctrs: vec![vec![0]],
+        };
+        let rxn3_txt = reaction_to_rxn_v3000(&rxn3);
+        assert_eq!(rxn3_txt.lines().nth(1), Some("Line1 Line2 Line3"));
+        let rxn3_rt = rxn_v3000_to_reaction(&rxn3_txt).unwrap();
+        assert_eq!(rxn3_rt.base.title, "Line1 Line2 Line3");
+        assert_eq!(rxn3_rt.base.reactants.len(), 1);
+        assert_eq!(rxn3_rt.base.products.len(), 1);
+
+        // 5. CDXML body CDATA and processing instructions
+        let cdxml_pi_cdata =
+            r#"<CDXML><page><?app-pi mode="strict"?><t id="1"><s><![CDATA[A < B & C]]></s></t></page></CDXML>"#;
+        let parsed = CdxmlDocument::parse(cdxml_pi_cdata).unwrap();
+        let s_el = parsed.elements.iter().find(|e| e.tag == "s").unwrap();
+        assert_eq!(
+            s_el.children,
+            vec![CdxmlNodeChild::Text("A < B & C".to_string())]
+        );
+        assert!(CdxmlDocument::parse("<CDXML><page><![CDATA[unterminated</page></CDXML>").is_err());
+        assert!(CdxmlDocument::parse("<CDXML><page><?unterminated</page></CDXML>").is_err());
     }
 }

@@ -3,7 +3,7 @@
 //! - UV–Vis Chromophore & λmax Estimator (Woodward–Fieser + conjugated π / aromatic / push-pull rules + perceived color)
 //! - 2D NMR Correlation Maps (`COSY ¹H–¹H`, `HSQC ¹H–¹³C`, `HMBC 2–3 bond ¹H–¹³C`)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     predict_13c_nmr, predict_1h_nmr, CcAromaticityInfo, CcVal, ChemMolecule,
@@ -261,7 +261,7 @@ impl IrPrediction {
             IrYAxis::Absorbance => abs_curve,
             IrYAxis::TransmittancePct => abs_curve
                 .into_iter()
-                .map(|(wn, a)| (wn, absorbance_to_transmittance_pct(a * 0.92)))
+                .map(|(wn, a)| (wn, absorbance_to_transmittance_pct(a)))
                 .collect(),
         }
     }
@@ -483,8 +483,9 @@ pub fn compare_ir_spectra(
             overlap_points: 0,
         };
     }
-    let lo = wn_min.max(a.first().unwrap().0).max(b.first().unwrap().0);
-    let hi = wn_max.min(a.last().unwrap().0).min(b.last().unwrap().0);
+    let (wn_lo, wn_hi) = (wn_min.min(wn_max), wn_min.max(wn_max));
+    let lo = wn_lo.max(a.first().unwrap().0).max(b.first().unwrap().0);
+    let hi = wn_hi.min(a.last().unwrap().0).min(b.last().unwrap().0);
     if hi <= lo + 4.0 {
         return IrComparisonMetrics {
             hqi_pct: 0.0,
@@ -777,12 +778,7 @@ pub fn predict_ir_spectrum(mol: &ChemMolecule) -> IrPrediction {
                     k != o_idx && (arom.is_atom_aromatic(k) || adj[k].iter().any(|&(_, o2)| o2 == 2))
                 });
                 let ring_sz = smallest_ring_size(&adj, i, 7);
-                let ring_shift = match ring_sz {
-                    Some(3) => 100.0,
-                    Some(4) => 65.0,
-                    Some(5) => 30.0,
-                    _ => 0.0,
-                };
+                let ring_shift = if matches!(ring_sz, Some(3)) { 100.0 } else { 0.0 };
                 let conj_shift = if conj { -22.0 } else { 0.0 };
 
                 let (wn, desc) = if has_hal {
@@ -822,9 +818,20 @@ pub fn predict_ir_spectrum(mol: &ChemMolecule) -> IrPrediction {
                     bands.push(IrBand::rule(2825.0, 0.44, 22.0, "m", "Aldehyde C–H Fermi doublet (high)", vec![i]));
                     bands.push(IrBand::rule(2720.0, 0.42, 22.0, "m", "Aldehyde C–H Fermi doublet (low)", vec![i]));
                 }
-                let has_amide_nh = adj[i].iter().any(|&(k, o)| mol.atoms[k].z == 7 && o == 1 && tot_h_of(k) >= 1);
-                if has_amide_nh && !matches!(ring_sz, Some(4)) {
-                    bands.push(IrBand::rule(1545.0, 0.58, 24.0, "m", "Amide II N–H bend / C–N stretch", vec![i, o_idx]));
+                if let Some(&(n_idx, _)) = adj[i]
+                    .iter()
+                    .find(|&&(k, o)| mol.atoms[k].z == 7 && o == 1 && tot_h_of(k) >= 1)
+                {
+                    if !matches!(ring_sz, Some(4)) {
+                        bands.push(IrBand::rule(
+                            1545.0,
+                            0.58,
+                            24.0,
+                            "m",
+                            "Amide II N–H bend / C–N stretch",
+                            vec![i, n_idx],
+                        ));
+                    }
                 }
             }
         // 5. Nitro & Azide nitrogen centers
@@ -1073,9 +1080,8 @@ pub fn predict_uv_vis(mol: &ChemMolecule) -> UvVisPrediction {
     let mut has_azo = false;
     let mut has_nitro = false;
     let mut has_donor = false;
-    let mut has_carbonyl = has_any_carbonyl;
+    let mut has_carbonyl = false;
     if !in_best.is_empty() {
-        has_carbonyl = false;
         for b in &mol.bonds {
             if b.begin_atom < n && b.end_atom < n && in_best.contains(&b.begin_atom) && in_best.contains(&b.end_atom) {
                 let (zu, zv) = (mol.atoms[b.begin_atom].z, mol.atoms[b.end_atom].z);
@@ -1108,12 +1114,13 @@ pub fn predict_uv_vis(mol: &ChemMolecule) -> UvVisPrediction {
                 }
             }
         }
-        if !has_carbonyl {
-            has_carbonyl = has_any_carbonyl;
-        }
     }
 
-    let (mut lmax, mut eps, trans, chromo): (f64, f64, &'static str, String) = if max_pi_comp >= 20 && mol.atoms.iter().filter(|a| a.z == 7).count() >= 4 {
+    let best_arom_n = best_comp
+        .iter()
+        .filter(|&&u| mol.atoms[u].z == 7 && arom.is_atom_aromatic(u))
+        .count();
+    let (mut lmax, mut eps, trans, chromo): (f64, f64, &'static str, String) = if max_pi_comp >= 20 && best_arom_n >= 4 {
         (418.0, 220_000.0, "π → π* (Soret band)", "Porphyrin / Macrocyclic tetrapyrrole".to_string())
     } else if has_azo && max_arom_comp >= 6 {
         (415.0 + if has_donor { 45.0 } else { 0.0 }, 24_000.0, "π → π* / n → π*", "Azobenzene / Azo chromophore".to_string())
@@ -1129,7 +1136,7 @@ pub fn predict_uv_vis(mol: &ChemMolecule) -> UvVisPrediction {
         // Conjugated diene / polyene / enone Woodward–Fieser approximation
         let extra_db = max_pi_comp.saturating_sub(4) / 2;
         (217.0 + (extra_db as f64) * 30.0 + if has_carbonyl { 12.0 } else { 0.0 }, 18_500.0, "π → π*", format!("Conjugated π-system ({max_pi_comp} sp² atoms)"))
-    } else if has_carbonyl {
+    } else if has_any_carbonyl {
         (278.0, 25.0, "n → π* (weak)", "Isolated carbonyl".to_string())
     } else {
         (190.0, 100.0, "σ → σ* (far UV)", "Saturated / No UV–Vis chromophore".to_string())
@@ -1201,18 +1208,19 @@ pub fn predict_2d_nmr(mol: &ChemMolecule, kind: Nmr2dKind) -> Nmr2dPrediction {
     let h1 = predict_1h_nmr(mol);
     let c13 = predict_13c_nmr(mol);
 
-    let h_by_atom: std::collections::HashMap<usize, f64> = h1
+    let h_by_atom: BTreeMap<usize, f64> = h1
         .peaks
         .iter()
         .map(|p| (p.atom_idx, p.shift_ppm))
         .collect();
-    let c_by_atom: std::collections::HashMap<usize, f64> = c13
+    let c_by_atom: BTreeMap<usize, f64> = c13
         .peaks
         .iter()
         .map(|p| (p.atom_idx, p.shift_ppm))
         .collect();
 
     let max_h_ppm = h1.peaks.iter().map(|p| p.shift_ppm).fold(10.5_f64, f64::max).ceil().max(10.5);
+    let min_c_ppm = c13.peaks.iter().map(|p| p.shift_ppm).fold(0.0_f64, f64::min).floor();
     let max_c_ppm = c13.peaks.iter().map(|p| p.shift_ppm).fold(210.0_f64, f64::max).ceil().max(210.0);
 
     let mut peaks = Vec::new();
@@ -1269,7 +1277,7 @@ pub fn predict_2d_nmr(mol: &ChemMolecule, kind: Nmr2dKind) -> Nmr2dPrediction {
                     });
                 }
             }
-            Nmr2dPrediction { kind, x_range: (0.0, max_h_ppm), y_range: (0.0, max_c_ppm), peaks }
+            Nmr2dPrediction { kind, x_range: (0.0, max_h_ppm), y_range: (min_c_ppm, max_c_ppm), peaks }
         }
         Nmr2dKind::Hmbc => {
             // 2-bond (all distance 1 first) then 3-bond (distance 2) ¹H–¹³C correlations on C-H protons
@@ -1311,7 +1319,7 @@ pub fn predict_2d_nmr(mol: &ChemMolecule, kind: Nmr2dKind) -> Nmr2dPrediction {
                     }
                 }
             }
-            Nmr2dPrediction { kind, x_range: (0.0, max_h_ppm), y_range: (0.0, max_c_ppm), peaks }
+            Nmr2dPrediction { kind, x_range: (0.0, max_h_ppm), y_range: (min_c_ppm, max_c_ppm), peaks }
         }
     }
 }
@@ -1414,5 +1422,57 @@ mod tests {
         assert!(!nitro.chromophore.contains("Push"), "nitrobenzene is not push–pull: {}", nitro.chromophore);
         assert!(pna.chromophore.contains("Push"), "p-nitroaniline is push–pull: {}", pna.chromophore);
         assert!(nitro.lambda_max_nm < pna.lambda_max_nm);
+    }
+
+    #[test]
+    fn test_spectroscopy_audit_fixes_ir_uv_and_2d_nmr() {
+        // 1. Amide II highlights [C, N] rather than [C, O], and Beer-Lambert %T <-> A is consistent
+        let mut acetamide = ChemMolecule::new();
+        acetamide.add_atom(ChemAtom::new(1, 6)); // 0: CH3
+        acetamide.add_atom(ChemAtom::new(2, 6)); // 1: C=O
+        acetamide.add_atom(ChemAtom::new(3, 8)); // 2: =O
+        acetamide.add_atom(ChemAtom::new(4, 7)); // 3: NH2
+        acetamide.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        acetamide.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        acetamide.add_bond(12, 1, 3, 1, BondDisplay::Solid);
+        let ir = predict_ir_spectrum(&acetamide);
+        let am2 = ir.bands.iter().find(|b| b.assignment.contains("Amide II")).expect("Amide II");
+        assert_eq!(am2.atom_indices, vec![1, 3]);
+
+        let p_abs = IrRenderParams { y_axis: IrYAxis::Absorbance, ..IrRenderParams::default() };
+        let p_tr = IrRenderParams { y_axis: IrYAxis::TransmittancePct, ..IrRenderParams::default() };
+        let c_abs = ir.simulate_curve(&p_abs, 200);
+        let c_tr = ir.simulate_curve(&p_tr, 200);
+        for (&(_, a), &(_, t)) in c_abs.iter().zip(&c_tr) {
+            if t > 0.51 {
+                assert!((transmittance_pct_to_absorbance(t) - a).abs() < 1e-6);
+            }
+        }
+        // Descending wavenumber range in compare_ir_spectra
+        let cmp_desc = compare_ir_spectra(&c_abs, &c_abs, 4000.0, 400.0);
+        assert!(cmp_desc.hqi_pct > 99.9);
+
+        // 2. Unconjugated carbonyl does NOT red-shift an aniline/phenol aromatic chromophore
+        let mut aniline_plus_ketone = benzene_with(&[(0, 0)]); // aniline (atoms 0..6, NH2=6)
+        let ch2 = aniline_plus_ketone.add_atom(ChemAtom::new(200, 6));
+        let co = aniline_plus_ketone.add_atom(ChemAtom::new(201, 6));
+        let ox = aniline_plus_ketone.add_atom(ChemAtom::new(202, 8));
+        aniline_plus_ketone.add_bond(600, 3, ch2, 1, BondDisplay::Solid);
+        aniline_plus_ketone.add_bond(601, ch2, co, 1, BondDisplay::Solid);
+        aniline_plus_ketone.add_bond(602, co, ox, 2, BondDisplay::Solid);
+        let uv_aniline = predict_uv_vis(&benzene_with(&[(0, 0)]));
+        let uv_unconj = predict_uv_vis(&aniline_plus_ketone);
+        assert!(
+            (uv_aniline.lambda_max_nm - uv_unconj.lambda_max_nm).abs() < 1e-6,
+            "isolated C=O must not red-shift aromatic chromophore: {} vs {}",
+            uv_aniline.lambda_max_nm,
+            uv_unconj.lambda_max_nm
+        );
+
+        // 3. 2D HSQC y_range includes negative 13C shifts (e.g. methane at -2.3 ppm)
+        let mut ch4 = ChemMolecule::new();
+        ch4.add_atom(ChemAtom::new(1, 6));
+        let hsqc = predict_2d_nmr(&ch4, Nmr2dKind::Hsqc);
+        assert!(hsqc.y_range.0 <= hsqc.peaks[0].y_ppm, "y_range {:?} must cover {}", hsqc.y_range, hsqc.peaks[0].y_ppm);
     }
 }

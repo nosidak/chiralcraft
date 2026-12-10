@@ -26,6 +26,7 @@ pub struct SceneCurve {
     pub id: u32,
     pub points: Vec<(f64, f64)>,
     pub closed: bool,
+    pub is_bezier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +90,8 @@ pub struct PageHeaderFooter {
     pub height_pages: u32,
 }
 
+pub type HeaderFooter = PageHeaderFooter;
+
 impl Default for PageHeaderFooter {
     fn default() -> Self {
         Self {
@@ -141,26 +144,35 @@ impl Default for UserPreferences {
 
 impl UserPreferences {
     pub fn warning_index_for_message(msg: &str) -> Option<usize> {
-        if msg.contains("invalid valence") || msg.contains("too many bonds") {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("radical") || lower.contains("non-standard valence") || lower.contains("unusual valence") {
+            Some(12)
+        } else if lower.contains("invalid valence") || lower.contains("too many bonds") {
             Some(0)
-        } else if msg.contains("Parentheses") {
+        } else if lower.contains("parenthes") {
             Some(1)
-        } else if msg.contains("isolated bond") {
+        } else if lower.contains("isotope") {
+            Some(2)
+        } else if lower.contains("isolated bond") {
             Some(3)
-        } else if msg.contains("very close to another atom or bond") {
+        } else if lower.contains("very close to another atom or bond")
+            || lower.contains("overlapping or too close")
+        {
             Some(4)
-        } else if msg.contains("no stereobonds specified") {
+        } else if lower.contains("no stereobonds specified") {
             Some(5)
-        } else if msg.contains("conflicting or ambiguous stereobonds") {
+        } else if lower.contains("conflicting or ambiguous stereobonds") {
             Some(6)
-        } else if msg.contains("stereobond connects two stereocenters") {
+        } else if lower.contains("stereobond connects two stereocenters") {
             Some(7)
-        } else if msg.contains("colinear") || msg.contains("linear") {
+        } else if lower.contains("colinear") || lower.contains("linear") {
             Some(8)
-        } else if msg.contains("relative stereochemistry") {
+        } else if lower.contains("relative stereochemistry") {
             Some(9)
-        } else if msg.contains("can't interpret this label") {
+        } else if lower.contains("can't interpret this label") {
             Some(10)
+        } else if lower.contains("crossing bond") || lower.contains("bonds cross") || lower.contains("bond crosses") {
+            Some(11)
         } else {
             None
         }
@@ -209,49 +221,116 @@ pub fn scale_molecules_around_center(mols: &mut [ChemMolecule], factor: f64) {
 /// and enumerates the Cartesian product of concrete molecules.
 pub fn expand_generic_structure_from_cdxml(cdxml: &CdxmlDocument) -> Vec<ChemMolecule> {
     let extracted = cdxml.extract_molecules();
-    let Some((_occ, base_mol)) = extracted.into_iter().next() else {
+    if extracted.is_empty() {
         return Vec::new();
-    };
+    }
 
-    // Collect ElementList attributes keyed by node id
-    let mut site_lists: Vec<(usize, Vec<i32>)> = Vec::new();
-    for el in cdxml.elements.iter().filter(|e| e.tag == "n") {
-        let Some(nid) = el.attr("id").and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
+    let is_caption_fragment = |frag_occ: usize| -> bool {
+        let Some(frag) = cdxml.elements.get(frag_occ) else {
+            return false;
         };
-        let Some(atom_idx) = base_mol.atoms.iter().position(|a| a.id == nid) else {
-            continue;
-        };
-        if let Some(el_list) = el.attr("ElementList") {
-            let tokens: Vec<&str> = el_list
-                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-                .filter(|t| !t.is_empty())
-                .collect();
-            let is_not = tokens.first().map(|t| t.eq_ignore_ascii_case("NOT")).unwrap_or(false);
-            let parsed: Vec<i32> = tokens
-                .into_iter()
-                .skip(usize::from(is_not))
-                .filter_map(|tok| {
-                    tok.parse::<i32>()
-                        .ok()
-                        .or_else(|| get_element_by_symbol(tok).map(|r| r.z))
-                })
-                .collect();
-            let zs: Vec<i32> = if is_not {
-                // Standard organic/medicinal complement set excluding negated elements
-                [6, 7, 8, 9, 15, 16, 17, 35, 53]
-                    .into_iter()
-                    .filter(|z| !parsed.contains(z))
-                    .collect()
-            } else {
-                parsed
-            };
-            if !zs.is_empty() {
-                site_lists.push((atom_idx, zs));
+        let mut node_occ: Option<usize> = None;
+        let mut node_count = 0usize;
+        let mut bond_count = 0usize;
+        for ch in &frag.children {
+            if let CdxmlNodeChild::Element(cid) = *ch {
+                if let Some(ce) = cdxml.elements.get(cid) {
+                    if ce.tag == "n" {
+                        node_occ = Some(cid);
+                        node_count += 1;
+                    } else if ce.tag == "b" {
+                        bond_count += 1;
+                    }
+                }
             }
         }
+        if node_count != 1 || bond_count != 0 {
+            return false;
+        }
+        let Some(n_el) = node_occ.and_then(|o| cdxml.elements.get(o)) else {
+            return false;
+        };
+        if n_el.attr("CustomLabel").is_some() || n_el.attr("ElementList").is_some() {
+            return false;
+        }
+        n_el.children.iter().any(|c| {
+            matches!(c, CdxmlNodeChild::Element(tid) if cdxml.elements.get(*tid).map(|e| e.tag == "t").unwrap_or(false))
+        })
+    };
+
+    let collect_site_lists = |frag_occ: usize, base_mol: &ChemMolecule| -> Vec<(usize, Vec<i32>)> {
+        let mut site_lists: Vec<(usize, Vec<i32>)> = Vec::new();
+        let Some(frag) = cdxml.elements.get(frag_occ) else {
+            return site_lists;
+        };
+        let mut atom_idx = 0usize;
+        for ch in &frag.children {
+            let CdxmlNodeChild::Element(child_occ) = *ch else {
+                continue;
+            };
+            let Some(el) = cdxml.elements.get(child_occ) else {
+                continue;
+            };
+            if el.tag != "n" {
+                continue;
+            }
+            let cur_idx = atom_idx;
+            atom_idx += 1;
+            if cur_idx >= base_mol.atoms.len() {
+                continue;
+            }
+            if let Some(el_list) = el.attr("ElementList") {
+                let tokens: Vec<&str> = el_list
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let is_not = tokens.first().map(|t| t.eq_ignore_ascii_case("NOT")).unwrap_or(false);
+                let parsed: Vec<i32> = tokens
+                    .into_iter()
+                    .skip(usize::from(is_not))
+                    .filter_map(|tok| {
+                        tok.parse::<i32>()
+                            .ok()
+                            .or_else(|| get_element_by_symbol(tok).map(|r| r.z))
+                    })
+                    .collect();
+                let zs: Vec<i32> = if is_not {
+                    // Standard organic/medicinal complement set excluding negated elements
+                    [6, 7, 8, 9, 15, 16, 17, 35, 53]
+                        .into_iter()
+                        .filter(|z| !parsed.contains(z))
+                        .collect()
+                } else {
+                    parsed
+                };
+                if !zs.is_empty() {
+                    site_lists.push((cur_idx, zs));
+                }
+            }
+        }
+        site_lists
+    };
+
+    // Prefer the first non-caption fragment that actually contains ElementList nodes.
+    let mut fallback: Option<(ChemMolecule, Vec<(usize, Vec<i32>)>)> = None;
+    for (occ, mol) in extracted {
+        if is_caption_fragment(occ) {
+            continue;
+        }
+        let site_lists = collect_site_lists(occ, &mol);
+        if !site_lists.is_empty() {
+            return expand_generic_structure(&mol, &site_lists);
+        }
+        if fallback.is_none() {
+            fallback = Some((mol, site_lists));
+        }
     }
-    expand_generic_structure(&base_mol, &site_lists)
+
+    if let Some((base_mol, site_lists)) = fallback {
+        expand_generic_structure(&base_mol, &site_lists)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Combinatorial `Structure > Expand Generic Structure` (`P22`, `P25`, `P27`), bounded to 512 products for safety.
@@ -272,6 +351,10 @@ pub fn expand_generic_structure(
                 if let Some(a) = m.atoms.get_mut(*atom_idx) {
                     a.z = z;
                     a.is_query = false;
+                    a.label = None;
+                    a.is_unspecified_label = false;
+                    a.explicit_num_hydrogens = None;
+                    a.valence_override = None;
                 }
                 next.push(m);
                 if next.len() >= MAX_EXPANDED {
@@ -398,6 +481,7 @@ impl TemplateLibrary {
                         id: *next_cid,
                         points: pts,
                         closed,
+                        is_bezier: false,
                     });
                     *next_cid += 1;
                 }
@@ -440,6 +524,7 @@ impl TemplateLibrary {
                             id: *next_cid,
                             points: pts,
                             closed,
+                            is_bezier: false,
                         });
                         *next_cid += 1;
                     }
@@ -633,7 +718,7 @@ impl TemplateLibrary {
                     (cx + rx * a.cos(), cy + ry * a.sin())
                 })
                 .collect();
-            SceneCurve { id, points: pts, closed: true }
+            SceneCurve { id, points: pts, closed: true, is_bezier: false }
         };
         let mut dna_a = Vec::new();
         let mut dna_b = Vec::new();
@@ -654,24 +739,25 @@ impl TemplateLibrary {
                     id: 2,
                     points: vec![(-20.0, 0.0), (-14.0, -7.0), (-8.0, 7.0), (-2.0, -7.0), (4.0, 7.0), (10.0, -7.0), (16.0, 7.0), (20.0, 0.0)],
                     closed: false,
+                    is_bezier: false,
                 },
             ],
             // 3. Y-shaped Antibody / Receptor
             vec![
-                SceneCurve { id: 1, points: vec![(0.0, 24.0), (0.0, 0.0), (-16.0, -18.0)], closed: false },
-                SceneCurve { id: 2, points: vec![(0.0, 0.0), (16.0, -18.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(-5.0, -6.0), (-13.0, -15.0)], closed: false },
-                SceneCurve { id: 4, points: vec![(5.0, -6.0), (13.0, -15.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(0.0, 24.0), (0.0, 0.0), (-16.0, -18.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(0.0, 0.0), (16.0, -18.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-5.0, -6.0), (-13.0, -15.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(5.0, -6.0), (13.0, -15.0)], closed: false, is_bezier: false },
             ],
             // 4. DNA Double Helix
             vec![
-                SceneCurve { id: 1, points: dna_a, closed: false },
-                SceneCurve { id: 2, points: dna_b, closed: false },
+                SceneCurve { id: 1, points: dna_a, closed: false, is_bezier: false },
+                SceneCurve { id: 2, points: dna_b, closed: false, is_bezier: false },
             ],
             // 5. Lipid Bilayer Segment
             vec![
-                SceneCurve { id: 1, points: vec![(-30.0, -8.0), (30.0, -8.0)], closed: false },
-                SceneCurve { id: 2, points: vec![(-30.0, 8.0), (30.0, 8.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-30.0, -8.0), (30.0, -8.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(-30.0, 8.0), (30.0, 8.0)], closed: false, is_bezier: false },
                 circle(3, -20.0, -12.0, 4.0, 4.0, 10),
                 circle(4, 0.0, -12.0, 4.0, 4.0, 10),
                 circle(5, 20.0, -12.0, 4.0, 4.0, 10),
@@ -684,11 +770,12 @@ impl TemplateLibrary {
                 id: 1,
                 points: vec![(-7.0, -24.0), (7.0, -24.0), (6.0, -8.0), (22.0, 22.0), (-22.0, 22.0), (-6.0, -8.0)],
                 closed: true,
+                is_bezier: false,
             }],
             // 7. Round-Bottom Flask
             vec![
                 circle(1, 0.0, 8.0, 18.0, 18.0, 20),
-                SceneCurve { id: 2, points: vec![(-6.0, -24.0), (-6.0, -9.0), (6.0, -9.0), (6.0, -24.0)], closed: false },
+                SceneCurve { id: 2, points: vec![(-6.0, -24.0), (-6.0, -9.0), (6.0, -9.0), (6.0, -24.0)], closed: false, is_bezier: false },
             ],
             // 8. Enzyme / Active-Site Pacman
             vec![SceneCurve {
@@ -702,6 +789,7 @@ impl TemplateLibrary {
                     pts
                 },
                 closed: true,
+                is_bezier: false,
             }],
         ];
         libs.push(Self {
@@ -729,59 +817,59 @@ impl TemplateLibrary {
             // 1. 1-Neck Round-Bottom Flask
             vec![
                 circle(1, 0.0, 12.0, 20.0, 20.0, 24),
-                SceneCurve { id: 2, points: vec![(-6.0, -26.0), (-6.0, -7.0), (6.0, -7.0), (6.0, -26.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(-8.0, -26.0), (8.0, -26.0)], closed: false },
+                SceneCurve { id: 2, points: vec![(-6.0, -26.0), (-6.0, -7.0), (6.0, -7.0), (6.0, -26.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-8.0, -26.0), (8.0, -26.0)], closed: false, is_bezier: false },
             ],
             // 2. 3-Neck Round-Bottom Flask
             vec![
                 circle(1, 0.0, 12.0, 22.0, 20.0, 24),
-                SceneCurve { id: 2, points: vec![(-5.0, -26.0), (-5.0, -8.0), (5.0, -8.0), (5.0, -26.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(-22.0, -14.0), (-14.0, -2.0), (-8.0, -6.0), (-16.0, -18.0)], closed: false },
-                SceneCurve { id: 4, points: vec![(22.0, -14.0), (14.0, -2.0), (8.0, -6.0), (16.0, -18.0)], closed: false },
+                SceneCurve { id: 2, points: vec![(-5.0, -26.0), (-5.0, -8.0), (5.0, -8.0), (5.0, -26.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-22.0, -14.0), (-14.0, -2.0), (-8.0, -6.0), (-16.0, -18.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(22.0, -14.0), (14.0, -2.0), (8.0, -6.0), (16.0, -18.0)], closed: false, is_bezier: false },
             ],
             // 3. Liebig Reflux Condenser
             vec![
-                SceneCurve { id: 1, points: vec![(-4.0, -32.0), (-4.0, 32.0)], closed: false },
-                SceneCurve { id: 2, points: vec![(4.0, -32.0), (4.0, 32.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(-11.0, -20.0), (11.0, -20.0), (11.0, 20.0), (-11.0, 20.0)], closed: true },
-                SceneCurve { id: 4, points: vec![(-11.0, 14.0), (-20.0, 14.0)], closed: false },
-                SceneCurve { id: 5, points: vec![(11.0, -14.0), (20.0, -14.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-4.0, -32.0), (-4.0, 32.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(4.0, -32.0), (4.0, 32.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-11.0, -20.0), (11.0, -20.0), (11.0, 20.0), (-11.0, 20.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(-11.0, 14.0), (-20.0, 14.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 5, points: vec![(11.0, -14.0), (20.0, -14.0)], closed: false, is_bezier: false },
             ],
             // 4. Separatory / Dropping Funnel
             vec![
-                SceneCurve { id: 1, points: vec![(-5.0, -28.0), (5.0, -28.0), (18.0, -8.0), (3.0, 18.0), (3.0, 30.0), (-3.0, 30.0), (-3.0, 18.0), (-18.0, -8.0)], closed: true },
-                SceneCurve { id: 2, points: vec![(-9.0, 21.0), (9.0, 21.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-5.0, -28.0), (5.0, -28.0), (18.0, -8.0), (3.0, 18.0), (3.0, 30.0), (-3.0, 30.0), (-3.0, 18.0), (-18.0, -8.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(-9.0, 21.0), (9.0, 21.0)], closed: false, is_bezier: false },
             ],
             // 5. Schlenk Vacuum / Gas Manifold (3-Port)
             vec![
-                SceneCurve { id: 1, points: vec![(-36.0, -10.0), (36.0, -10.0), (36.0, -4.0), (-36.0, -4.0)], closed: true },
-                SceneCurve { id: 2, points: vec![(-36.0, 4.0), (36.0, 4.0), (36.0, 10.0), (-36.0, 10.0)], closed: true },
-                SceneCurve { id: 3, points: vec![(-22.0, -4.0), (-22.0, 22.0)], closed: false },
-                SceneCurve { id: 4, points: vec![(0.0, -4.0), (0.0, 22.0)], closed: false },
-                SceneCurve { id: 5, points: vec![(22.0, -4.0), (22.0, 22.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-36.0, -10.0), (36.0, -10.0), (36.0, -4.0), (-36.0, -4.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(-36.0, 4.0), (36.0, 4.0), (36.0, 10.0), (-36.0, 10.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-22.0, -4.0), (-22.0, 22.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(0.0, -4.0), (0.0, 22.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 5, points: vec![(22.0, -4.0), (22.0, 22.0)], closed: false, is_bezier: false },
                 circle(6, -22.0, 14.0, 4.0, 4.0, 10),
                 circle(7, 0.0, 14.0, 4.0, 4.0, 10),
                 circle(8, 22.0, 14.0, 4.0, 4.0, 10),
             ],
             // 6. Tube Furnace
             vec![
-                SceneCurve { id: 1, points: vec![(-24.0, -14.0), (24.0, -14.0), (24.0, 14.0), (-24.0, 14.0)], closed: true },
-                SceneCurve { id: 2, points: vec![(-38.0, -4.0), (38.0, -4.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(-38.0, 4.0), (38.0, 4.0)], closed: false },
-                SceneCurve { id: 4, points: vec![(-16.0, -10.0), (-8.0, -6.0), (0.0, -10.0), (8.0, -6.0), (16.0, -10.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-24.0, -14.0), (24.0, -14.0), (24.0, 14.0), (-24.0, 14.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(-38.0, -4.0), (38.0, -4.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(-38.0, 4.0), (38.0, 4.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(-16.0, -10.0), (-8.0, -6.0), (0.0, -10.0), (8.0, -6.0), (16.0, -10.0)], closed: false, is_bezier: false },
             ],
             // 7. Mass Flow Controller (MFC)
             vec![
-                SceneCurve { id: 1, points: vec![(-18.0, -14.0), (18.0, -14.0), (18.0, 14.0), (-18.0, 14.0)], closed: true },
-                SceneCurve { id: 2, points: vec![(-30.0, 0.0), (-18.0, 0.0)], closed: false },
-                SceneCurve { id: 3, points: vec![(18.0, 0.0), (30.0, 0.0)], closed: false },
-                SceneCurve { id: 4, points: vec![(-10.0, 6.0), (0.0, -6.0), (10.0, 6.0)], closed: false },
+                SceneCurve { id: 1, points: vec![(-18.0, -14.0), (18.0, -14.0), (18.0, 14.0), (-18.0, 14.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(-30.0, 0.0), (-18.0, 0.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(18.0, 0.0), (30.0, 0.0)], closed: false, is_bezier: false },
+                SceneCurve { id: 4, points: vec![(-10.0, 6.0), (0.0, -6.0), (10.0, 6.0)], closed: false, is_bezier: false },
             ],
             // 8. 3-Way Valve / Gas-Line Tee + Elbow Tubing
             vec![
-                SceneCurve { id: 1, points: vec![(-24.0, 0.0), (-8.0, -8.0), (-8.0, 8.0)], closed: true },
-                SceneCurve { id: 2, points: vec![(24.0, 0.0), (8.0, -8.0), (8.0, 8.0)], closed: true },
-                SceneCurve { id: 3, points: vec![(0.0, 22.0), (-8.0, 8.0), (8.0, 8.0)], closed: true },
+                SceneCurve { id: 1, points: vec![(-24.0, 0.0), (-8.0, -8.0), (-8.0, 8.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 2, points: vec![(24.0, 0.0), (8.0, -8.0), (8.0, 8.0)], closed: true, is_bezier: false },
+                SceneCurve { id: 3, points: vec![(0.0, 22.0), (-8.0, 8.0), (8.0, 8.0)], closed: true, is_bezier: false },
                 circle(4, 0.0, 0.0, 5.0, 5.0, 12),
             ],
         ];
@@ -1014,8 +1102,16 @@ pub fn extract_curves_from_cdxml(cdxml: &CdxmlDocument) -> Vec<SceneCurve> {
             .collect();
         let points: Vec<(f64, f64)> = nums.chunks_exact(2).map(|c| (c[0], c[1])).collect();
         let closed = node.attr("Closed").map(|s| s == "yes").unwrap_or(false);
+        let is_bezier = node
+            .attr("IsBezier")
+            .map(|s| !s.eq_ignore_ascii_case("no") && !s.eq_ignore_ascii_case("false") && s != "0")
+            .unwrap_or(true)
+            && !node
+                .attr("CurveType")
+                .map(|s| s.eq_ignore_ascii_case("Polyline") || s.eq_ignore_ascii_case("Polygon"))
+                .unwrap_or(false);
         if !points.is_empty() {
-            out.push(SceneCurve { id, points, closed });
+            out.push(SceneCurve { id, points, closed, is_bezier });
         }
     }
     out
@@ -1158,11 +1254,13 @@ pub fn serialize_scene_ext_cdxml(
     for c in curves {
         let pts: Vec<String> = c.points.iter().map(|(x, y)| format!("{x:.2} {y:.2}")).collect();
         let closed = if c.closed { " Closed=\"yes\"" } else { "" };
+        let bez = if c.is_bezier { "" } else { " IsBezier=\"no\"" };
         out.push_str(&format!(
-            "<curve id=\"{}\" CurvePoints=\"{}\"{}/>",
+            "<curve id=\"{}\" CurvePoints=\"{}\"{}{}/>",
             c.id,
             pts.join(" "),
-            closed
+            closed,
+            bez
         ));
     }
     for g in graphics {
@@ -1215,68 +1313,154 @@ pub fn arrows_to_svg_fragment_styled(arrows: &[SceneArrow], ink: &str) -> String
         let hl = 5.0;
         let hw = 2.0;
 
-        // Equilibrium double-shaft if both head & tail are HalfLeft
+        let is_retro = a.arrowhead_head.eq_ignore_ascii_case("Retrosynthetic");
+        let is_curved = a.arrowhead_head == "Curved" || a.arrowhead_head == "CurvedCCW";
         let is_eq = a.arrowhead_head == "HalfLeft" && a.arrowhead_tail.as_deref() == Some("HalfLeft");
-        if is_eq {
-            let off = 1.6;
+
+        let mut mid_pt = (0.5 * (x1 + x2), 0.5 * (y1 + y2));
+        let mut dip_u = (ux, uy);
+
+        if is_retro {
+            let sep = 1.6;
+            let hw_retro = hw * 1.6;
+            let stop = hl * (sep / hw_retro);
+            let ex = x2 - ux * stop;
+            let ey = y2 - uy * stop;
             out.push_str(&format!(
                 "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
-                x1 + nx * off, y1 + ny * off, x2 + nx * off, y2 + ny * off
+                x1 + nx * sep, y1 + ny * sep, ex + nx * sep, ey + ny * sep
             ));
             out.push_str(&format!(
                 "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
-                x1 - nx * off, y1 - ny * off, x2 - nx * off, y2 - ny * off
+                x1 - nx * sep, y1 - ny * sep, ex - nx * sep, ey - ny * sep
             ));
-        } else {
             out.push_str(&format!(
-                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                "<path d=\"M {:.2} {:.2} L {x2:.2} {y2:.2} L {:.2} {:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\" stroke-linejoin=\"miter\"/>\n",
+                x2 - ux * hl + nx * hw_retro,
+                y2 - uy * hl + ny * hw_retro,
+                x2 - ux * hl - nx * hw_retro,
+                y2 - uy * hl - ny * hw_retro
             ));
-        }
-
-        // Head arrowhead
-        if a.arrowhead_head == "HalfLeft" {
+        } else if is_curved {
+            let sign = if a.arrowhead_head == "CurvedCCW" { 1.0 } else { -1.0 };
+            let cx = 0.5 * (x1 + x2) + sign * nx * (len * 0.35);
+            let cy = 0.5 * (y1 + y2) + sign * ny * (len * 0.35);
+            mid_pt = (0.25 * x1 + 0.5 * cx + 0.25 * x2, 0.25 * y1 + 0.5 * cy + 0.25 * y2);
+            let sdx = cx - x1;
+            let sdy = cy - y1;
+            let slen = sdx.hypot(sdy).max(1e-6);
+            dip_u = (sdx / slen, sdy / slen);
+            out.push_str(&format!(
+                "<path d=\"M {x1:.2} {y1:.2} Q {cx:.2} {cy:.2} {x2:.2} {y2:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+            ));
+            let tdx = x2 - cx;
+            let tdy = y2 - cy;
+            let tlen = tdx.hypot(tdy).max(1e-6);
+            let tux = tdx / tlen;
+            let tuy = tdy / tlen;
+            let tnx = -tuy;
+            let tny = tux;
             out.push_str(&format!(
                 "<polygon points=\"{x2:.2},{y2:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
-                x2 - ux * hl + nx * hw,
-                y2 - uy * hl + ny * hw,
-                x2 - ux * (hl * 0.7),
-                y2 - uy * (hl * 0.7)
+                x2 - tux * hl + tnx * hw,
+                y2 - tuy * hl + tny * hw,
+                x2 - tux * hl - tnx * hw,
+                y2 - tuy * hl - tny * hw
             ));
-        } else {
-            out.push_str(&format!(
-                "<polygon points=\"{x2:.2},{y2:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
-                x2 - ux * hl + nx * hw,
-                y2 - uy * hl + ny * hw,
-                x2 - ux * hl - nx * hw,
-                y2 - uy * hl - ny * hw
-            ));
-        }
-
-        // Optional tail arrowhead (resonance / equilibrium)
-        if let Some(tail_kind) = a.arrowhead_tail.as_deref() {
-            if tail_kind == "HalfLeft" {
+            if a.arrowhead_tail.is_some() {
+                let stux = -dip_u.0;
+                let stuy = -dip_u.1;
+                let stnx = -stuy;
+                let stny = stux;
                 out.push_str(&format!(
                     "<polygon points=\"{x1:.2},{y1:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
-                    x1 + ux * hl - nx * hw,
-                    y1 + uy * hl - ny * hw,
-                    x1 + ux * (hl * 0.7),
-                    y1 + uy * (hl * 0.7)
+                    x1 - stux * hl + stnx * hw,
+                    y1 - stuy * hl + stny * hw,
+                    x1 - stux * hl - stnx * hw,
+                    y1 - stuy * hl - stny * hw
+                ));
+            }
+        } else {
+            // Equilibrium double-shaft if both head & tail are HalfLeft
+            let eq_off = if is_eq { 1.6 } else { 0.0 };
+            if is_eq {
+                out.push_str(&format!(
+                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                    x1 + nx * eq_off, y1 + ny * eq_off, x2 + nx * eq_off, y2 + ny * eq_off
+                ));
+                out.push_str(&format!(
+                    "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                    x1 - nx * eq_off, y1 - ny * eq_off, x2 - nx * eq_off, y2 - ny * eq_off
                 ));
             } else {
                 out.push_str(&format!(
-                    "<polygon points=\"{x1:.2},{y1:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
-                    x1 + ux * hl + nx * hw,
-                    y1 + uy * hl + ny * hw,
-                    x1 + ux * hl - nx * hw,
-                    y1 + uy * hl - ny * hw
+                    "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
                 ));
             }
+
+            // Head arrowhead (offset onto forward shaft for equilibrium arrows)
+            if a.arrowhead_head == "HalfLeft" {
+                let hx = x2 + nx * eq_off;
+                let hy = y2 + ny * eq_off;
+                out.push_str(&format!(
+                    "<polygon points=\"{hx:.2},{hy:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
+                    hx - ux * hl + nx * hw,
+                    hy - uy * hl + ny * hw,
+                    hx - ux * (hl * 0.7),
+                    hy - uy * (hl * 0.7)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<polygon points=\"{x2:.2},{y2:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
+                    x2 - ux * hl + nx * hw,
+                    y2 - uy * hl + ny * hw,
+                    x2 - ux * hl - nx * hw,
+                    y2 - uy * hl - ny * hw
+                ));
+            }
+
+            // Optional tail arrowhead (resonance / equilibrium)
+            if let Some(tail_kind) = a.arrowhead_tail.as_deref() {
+                if tail_kind == "HalfLeft" {
+                    let tx = x1 - nx * eq_off;
+                    let ty = y1 - ny * eq_off;
+                    out.push_str(&format!(
+                        "<polygon points=\"{tx:.2},{ty:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
+                        tx + ux * hl - nx * hw,
+                        ty + uy * hl - ny * hw,
+                        tx + ux * (hl * 0.7),
+                        ty + uy * (hl * 0.7)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<polygon points=\"{x1:.2},{y1:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{ink}\"/>\n",
+                        x1 + ux * hl + nx * hw,
+                        y1 + uy * hl + ny * hw,
+                        x1 + ux * hl - nx * hw,
+                        y1 + uy * hl - ny * hw
+                    ));
+                }
+            }
+        }
+
+        // Dipole tail crossbar (+)
+        if a.dipole {
+            let (dux, duy) = dip_u;
+            let dnx = -duy;
+            let dny = dux;
+            let bar_dist = 4.0_f64.min(len * 0.25);
+            let bx = x1 + dux * bar_dist;
+            let by = y1 + duy * bar_dist;
+            let bar_hw = 3.0;
+            out.push_str(&format!(
+                "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                bx - dnx * bar_hw, by - dny * bar_hw, bx + dnx * bar_hw, by + dny * bar_hw
+            ));
         }
 
         // NoGo="Cross" X mark across midpoint
         if a.no_go.as_deref() == Some("Cross") {
-            let mx = 0.5 * (x1 + x2);
-            let my = 0.5 * (y1 + y2);
+            let (mx, my) = mid_pt;
             out.push_str(&format!(
                 "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.75\"/>\n",
                 mx - 4.0, my - 4.0, mx + 4.0, my + 4.0
@@ -1288,6 +1472,38 @@ pub fn arrows_to_svg_fragment_styled(arrows: &[SceneArrow], ink: &str) -> String
         }
     }
     out
+}
+
+/// Renders document header and footer text relative to the actual SVG `viewBox`.
+pub fn render_header_footer_svg(
+    hf: &HeaderFooter,
+    min_x: f64,
+    min_y: f64,
+    width: f64,
+    height: f64,
+    ink: &str,
+) -> String {
+    let mut svg = String::new();
+    let cx = min_x + width * 0.5;
+    if let Some(hdr) = &hf.header {
+        if !hdr.is_empty() {
+            let esc = hdr.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            svg.push_str(&format!(
+                "<text x=\"{cx:.2}\" y=\"{:.2}\" font-size=\"9\" text-anchor=\"middle\" fill=\"{ink}\">{esc}</text>\n",
+                min_y + 12.0
+            ));
+        }
+    }
+    if let Some(ftr) = &hf.footer {
+        if !ftr.is_empty() {
+            let esc = ftr.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            svg.push_str(&format!(
+                "<text x=\"{cx:.2}\" y=\"{:.2}\" font-size=\"9\" text-anchor=\"middle\" fill=\"{ink}\">{esc}</text>\n",
+                min_y + height - 6.0
+            ));
+        }
+    }
+    svg
 }
 
 pub fn render_scene_ext_svg(
@@ -1315,17 +1531,19 @@ pub fn render_scene_ext_svg_styled(
         if c.points.len() >= 2 {
             let mut d = format!("M {:.2} {:.2}", c.points[0].0, c.points[0].1);
             let mut i = 1;
-            while i + 2 < c.points.len() {
-                d.push_str(&format!(
-                    " C {:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}",
-                    c.points[i].0,
-                    c.points[i].1,
-                    c.points[i + 1].0,
-                    c.points[i + 1].1,
-                    c.points[i + 2].0,
-                    c.points[i + 2].1
-                ));
-                i += 3;
+            if c.is_bezier {
+                while i + 2 < c.points.len() {
+                    d.push_str(&format!(
+                        " C {:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}",
+                        c.points[i].0,
+                        c.points[i].1,
+                        c.points[i + 1].0,
+                        c.points[i + 1].1,
+                        c.points[i + 2].0,
+                        c.points[i + 2].1
+                    ));
+                    i += 3;
+                }
             }
             while i < c.points.len() {
                 d.push_str(&format!(" L {:.2} {:.2}", c.points[i].0, c.points[i].1));
@@ -1345,22 +1563,156 @@ pub fn render_scene_ext_svg_styled(
         let h = (y2 - y1).abs();
         let rx = x1.min(x2);
         let ry = y1.min(y2);
-        if g.graphic_type == "Rectangle" {
-            svg.push_str(&format!(
-                "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
-            ));
-        } else if g.graphic_type == "Orbital" || g.graphic_type == "Oval" {
-            svg.push_str(&format!(
-                "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
-                rx + w * 0.5, ry + h * 0.5, (w * 0.5).max(1.0), (h * 0.5).max(1.0)
-            ));
-        } else if g.graphic_type == "Symbol" {
-            let cx = rx + w * 0.5;
-            let cy = ry + h * 0.5;
-            let r = (w.min(h) * 0.5).max(4.0);
-            svg.push_str(&format!(
-                "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
-            ));
+        match g.graphic_type.as_str() {
+            "Rectangle" => {
+                svg.push_str(&format!(
+                    "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                ));
+            }
+            "Orbital" | "Oval" => {
+                svg.push_str(&format!(
+                    "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                    rx + w * 0.5, ry + h * 0.5, (w * 0.5).max(1.0), (h * 0.5).max(1.0)
+                ));
+            }
+            "Symbol" => {
+                let cx = rx + w * 0.5;
+                let cy = ry + h * 0.5;
+                let r = (w.min(h) * 0.5).max(4.0);
+                match g.sub_type.as_deref() {
+                    Some("CircleMinus") => {
+                        svg.push_str(&format!(
+                            "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{:.2}\" y1=\"{cy:.2}\" x2=\"{:.2}\" y2=\"{cy:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                            cx - r * 0.5, cx + r * 0.5
+                        ));
+                    }
+                    Some("Radical") => {
+                        let dr = (r * 0.35).max(1.4);
+                        svg.push_str(&format!(
+                            "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{dr:.2}\" fill=\"{ink}\"/>\n"
+                        ));
+                    }
+                    Some("LonePair") => {
+                        let dr = (r * 0.25).max(1.1);
+                        let dx = r * 0.35;
+                        svg.push_str(&format!(
+                            "<circle cx=\"{:.2}\" cy=\"{cy:.2}\" r=\"{dr:.2}\" fill=\"{ink}\"/>\n",
+                            cx - dx
+                        ));
+                        svg.push_str(&format!(
+                            "<circle cx=\"{:.2}\" cy=\"{cy:.2}\" r=\"{dr:.2}\" fill=\"{ink}\"/>\n",
+                            cx + dx
+                        ));
+                    }
+                    _ => {
+                        // CirclePlus (default)
+                        svg.push_str(&format!(
+                            "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"{r:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{:.2}\" y1=\"{cy:.2}\" x2=\"{:.2}\" y2=\"{cy:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                            cx - r * 0.5, cx + r * 0.5
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{cx:.2}\" y1=\"{:.2}\" x2=\"{cx:.2}\" y2=\"{:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n",
+                            cy - r * 0.5, cy + r * 0.5
+                        ));
+                    }
+                }
+            }
+            "Bracket" => {
+                let x_max = rx + w;
+                let y_max = ry + h;
+                let arm = (w * 0.14).clamp(3.0, 8.0).min((w * 0.4).max(2.0));
+                match g.sub_type.as_deref() {
+                    Some("Round") => {
+                        let my = ry + h * 0.5;
+                        svg.push_str(&format!(
+                            "<path d=\"M {:.2} {ry:.2} Q {:.2} {my:.2} {:.2} {y_max:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\"/>\n",
+                            rx + arm, rx - arm * 0.35, rx + arm
+                        ));
+                        svg.push_str(&format!(
+                            "<path d=\"M {:.2} {ry:.2} Q {:.2} {my:.2} {:.2} {y_max:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\"/>\n",
+                            x_max - arm, x_max + arm * 0.35, x_max - arm
+                        ));
+                    }
+                    Some("Curly") => {
+                        let my = ry + h * 0.5;
+                        let tip_y = (h * 0.12).min(4.0);
+                        let y_top_bend = ry + h * 0.12;
+                        let y_bot_bend = y_max - h * 0.12;
+                        let y_up = (my - tip_y).max(y_top_bend);
+                        let y_dn = (my + tip_y).min(y_bot_bend);
+                        for side in [-1.0_f64, 1.0_f64] {
+                            let bx = if side < 0.0 { rx } else { x_max };
+                            let x_arm = bx - side * arm;
+                            let x_mid = bx - side * (arm * 0.35);
+                            let x_tip = bx + side * (arm * 0.25);
+                            svg.push_str(&format!(
+                                "<path d=\"M {x_arm:.2} {ry:.2} Q {x_mid:.2} {ry:.2} {x_mid:.2} {y_top_bend:.2} L {x_mid:.2} {y_up:.2} Q {x_mid:.2} {my:.2} {x_tip:.2} {my:.2} Q {x_mid:.2} {my:.2} {x_mid:.2} {y_dn:.2} L {x_mid:.2} {y_bot_bend:.2} Q {x_mid:.2} {y_max:.2} {x_arm:.2} {y_max:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\"/>\n"
+                            ));
+                        }
+                    }
+                    _ => {
+                        // Square bracket [ ]
+                        svg.push_str(&format!(
+                            "<path d=\"M {:.2} {ry:.2} L {rx:.2} {ry:.2} L {rx:.2} {y_max:.2} L {:.2} {y_max:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\"/>\n",
+                            rx + arm, rx + arm
+                        ));
+                        svg.push_str(&format!(
+                            "<path d=\"M {:.2} {ry:.2} L {x_max:.2} {ry:.2} L {x_max:.2} {y_max:.2} L {:.2} {y_max:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.65\"/>\n",
+                            x_max - arm, x_max - arm
+                        ));
+                    }
+                }
+            }
+            "Line" => {
+                svg.push_str(&format!(
+                    "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                ));
+            }
+            "CleavageLine" => {
+                let dx = x2 - x1;
+                let dy = y2 - y1;
+                let len = dx.hypot(dy).max(1e-6);
+                let nx = -dy / len;
+                let ny = dx / len;
+                let n_waves = ((len / 6.0).round() as usize).clamp(2, 16);
+                let amp = 2.0;
+                let mut d = format!("M {x1:.2} {y1:.2}");
+                for k in 0..n_waves {
+                    let t_mid = (k as f64 + 0.5) / (n_waves as f64);
+                    let t_end = (k as f64 + 1.0) / (n_waves as f64);
+                    let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                    let cx = x1 + dx * t_mid + nx * (amp * sign);
+                    let cy = y1 + dy * t_mid + ny * (amp * sign);
+                    let ex = x1 + dx * t_end;
+                    let ey = y1 + dy * t_end;
+                    d.push_str(&format!(" Q {cx:.2} {cy:.2} {ex:.2} {ey:.2}"));
+                }
+                svg.push_str(&format!(
+                    "<path d=\"{d}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.85\" stroke-dasharray=\"3,2\"/>\n"
+                ));
+            }
+            "VariableAttachment" => {
+                svg.push_str(&format!(
+                    "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+                ));
+                svg.push_str(&format!(
+                    "<circle cx=\"{x1:.2}\" cy=\"{y1:.2}\" r=\"2.00\" fill=\"{ink}\"/>\n"
+                ));
+            }
+            "MultiCenter" => {
+                let cx = rx + w * 0.5;
+                let cy = ry + h * 0.5;
+                svg.push_str(&format!(
+                    "<circle cx=\"{cx:.2}\" cy=\"{cy:.2}\" r=\"2.20\" fill=\"{ink}\"/>\n"
+                ));
+            }
+            _ => {}
         }
     }
     for t in tables {
@@ -1403,8 +1755,13 @@ pub fn render_scene_ext_svg_styled(
         let w = (x2 - x1).abs().max(20.0);
         let h = (y2 - y1).abs().max(40.0);
         let oy = ry + h * (1.0 - tlc.origin_fraction);
+        let fy = ry + h * 0.08;
         svg.push_str(&format!(
             "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"none\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+        ));
+        svg.push_str(&format!(
+            "<line x1=\"{rx:.2}\" y1=\"{fy:.2}\" x2=\"{:.2}\" y2=\"{fy:.2}\" stroke=\"{ink}\" stroke-dasharray=\"2,2\" stroke-width=\"0.50\"/>\n",
+            rx + w
         ));
         svg.push_str(&format!(
             "<line x1=\"{rx:.2}\" y1=\"{oy:.2}\" x2=\"{:.2}\" y2=\"{oy:.2}\" stroke=\"{ink}\" stroke-dasharray=\"2,2\" stroke-width=\"0.50\"/>\n",
@@ -1412,7 +1769,7 @@ pub fn render_scene_ext_svg_styled(
         ));
         for (i, &rf) in tlc.spot_rfs.iter().enumerate() {
             let sx = rx + w * ((i + 1) as f64) / ((tlc.spot_rfs.len() + 1) as f64);
-            let sy = oy - rf * (oy - ry);
+            let sy = oy - rf * (oy - fy);
             let (cr, cg, cb) = tlc.spot_colors.get(i).copied().unwrap_or((25, 25, 25));
             svg.push_str(&format!(
                 "<circle cx=\"{sx:.2}\" cy=\"{sy:.2}\" r=\"2.4\" fill=\"rgb({cr},{cg},{cb})\"/>\n"
@@ -1422,7 +1779,7 @@ pub fn render_scene_ext_svg_styled(
                     let esc = lbl.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
                     svg.push_str(&format!(
                         "<text x=\"{sx:.2}\" y=\"{:.2}\" font-size=\"6.5\" text-anchor=\"middle\" fill=\"{ink}\">{esc}</text>\n",
-                        oy + 7.5
+                        ry + h + 8.0
                     ));
                 }
             }
@@ -1436,18 +1793,7 @@ pub fn render_scene_ext_svg_styled(
             ));
         }
     }
-    if let Some(hdr) = &hf.header {
-        let esc = hdr.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        svg.push_str(&format!(
-            "<text x=\"270.00\" y=\"24.00\" font-size=\"9\" text-anchor=\"middle\" fill=\"{ink}\">{esc}</text>\n"
-        ));
-    }
-    if let Some(ftr) = &hf.footer {
-        let esc = ftr.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        svg.push_str(&format!(
-            "<text x=\"270.00\" y=\"700.00\" font-size=\"9\" text-anchor=\"middle\" fill=\"{ink}\">{esc}</text>\n"
-        ));
-    }
+    svg.push_str(&render_header_footer_svg(hf, 0.0, 12.0, 540.0, 694.0, ink));
     svg
 }
 
@@ -1461,19 +1807,19 @@ pub fn build_haworth_pyranose(blen: f64) -> ChemMolecule {
     let s = blen;
     // Perspective flat hexagon: C1(right), C2(front-right), C3(front-left), C4(left), C5(back-left), O5(back-right)
     let coords = [
-        (1.00 * s, 0.00 * s, 6),  // 0: C1
-        (0.55 * s, 0.55 * s, 6),  // 1: C2
-        (-0.55 * s, 0.55 * s, 6), // 2: C3
-        (-1.00 * s, 0.00 * s, 6), // 3: C4
-        (-0.55 * s, -0.48 * s, 6),// 4: C5
-        (0.55 * s, -0.48 * s, 8), // 5: O5
+        (1.05 * s, 0.00 * s, 6),  // 0: C1
+        (0.55 * s, 0.60 * s, 6),  // 1: C2
+        (-0.55 * s, 0.60 * s, 6), // 2: C3
+        (-1.05 * s, 0.00 * s, 6), // 3: C4
+        (-0.55 * s, -0.60 * s, 6),// 4: C5
+        (0.55 * s, -0.60 * s, 8), // 5: O5
         // Vertical axial substituents (up/down)
-        (1.00 * s, -0.82 * s, 8), // 6: C1-OH (β, up)
-        (0.55 * s, 1.38 * s, 8),  // 7: C2-OH (down)
-        (-0.55 * s, -0.28 * s, 8),// 8: C3-OH (up)
-        (-1.00 * s, 0.82 * s, 8), // 9: C4-OH (down)
-        (-0.55 * s, -1.25 * s, 6),// 10: C6 (up)
-        (-1.25 * s, -1.60 * s, 8),// 11: C6-OH
+        (1.05 * s, -0.82 * s, 8), // 6: C1-OH (β, up)
+        (0.55 * s, 1.42 * s, 8),  // 7: C2-OH (down)
+        (-0.55 * s, -0.05 * s, 8),// 8: C3-OH (up, >5 pt clear of C5 & C4-C5)
+        (-1.05 * s, 0.82 * s, 8), // 9: C4-OH (down)
+        (-0.55 * s, -1.38 * s, 6),// 10: C6 (up)
+        (-1.25 * s, -1.72 * s, 8),// 11: C6-OH
     ];
     for (i, &(x, y, z)) in coords.iter().enumerate() {
         let mut a = ChemAtom::new((i + 1) as u32, z);
@@ -1699,4 +2045,211 @@ pub fn build_norbornane_2d(blen: f64) -> ChemMolecule {
         m.add_bond((20 + k) as u32, u, v, 1, BondDisplay::Solid);
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt_to_seg_dist(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len2 = dx * dx + dy * dy;
+        if len2 <= 1e-12 {
+            return (px - x1).hypot(py - y1);
+        }
+        let t = (((px - x1) * dx + (py - y1) * dy) / len2).clamp(0.0, 1.0);
+        (px - (x1 + t * dx)).hypot(py - (y1 + t * dy))
+    }
+
+    #[test]
+    fn test_polyline_vs_bezier_svg_and_cdxml_roundtrip() {
+        let poly = SceneCurve {
+            id: 1,
+            points: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            closed: true,
+            is_bezier: false,
+        };
+        let bez = SceneCurve {
+            id: 2,
+            points: vec![(0.0, 0.0), (5.0, -10.0), (15.0, -10.0), (20.0, 0.0)],
+            closed: false,
+            is_bezier: true,
+        };
+        let hf = PageHeaderFooter::default();
+        let poly_svg = render_scene_ext_svg_styled(&[], &[poly.clone()], &[], &[], &[], &hf, "black");
+        assert!(poly_svg.contains(" L 10.00 0.00") && !poly_svg.contains(" C "), "{poly_svg}");
+        let bez_svg = render_scene_ext_svg_styled(&[], &[bez.clone()], &[], &[], &[], &hf, "black");
+        assert!(bez_svg.contains(" C 5.00 -10.00, 15.00 -10.00, 20.00 0.00"), "{bez_svg}");
+
+        // CDXML roundtrip preserves is_bezier flag
+        let mut inner = String::new();
+        serialize_scene_ext_cdxml(&[], &[poly, bez], &[], &[], &mut inner);
+        assert!(inner.contains("IsBezier=\"no\""), "{inner}");
+        let xml = format!("<CDXML><page>{inner}</page></CDXML>");
+        let parsed = CdxmlDocument::parse(&xml).unwrap();
+        let curves = extract_curves_from_cdxml(&parsed);
+        assert_eq!(curves.len(), 2);
+        assert!(!curves[0].is_bezier);
+        assert!(curves[1].is_bezier);
+
+        // Builtin BioGraphics & Lab Glassware curves are polylines
+        for lib in TemplateLibrary::builtin_libraries() {
+            for group in &lib.graphic_templates {
+                assert!(group.iter().all(|c| !c.is_bezier));
+            }
+        }
+    }
+
+    #[test]
+    fn test_arrows_and_graphics_svg_rendering() {
+        let arrows = vec![
+            SceneArrow {
+                id: 1,
+                tail: (0.0, 0.0),
+                head: (40.0, 0.0),
+                arrowhead_head: "Retrosynthetic".into(),
+                arrowhead_tail: None,
+                no_go: None,
+                dipole: false,
+            },
+            SceneArrow {
+                id: 2,
+                tail: (0.0, 20.0),
+                head: (40.0, 20.0),
+                arrowhead_head: "Curved".into(),
+                arrowhead_tail: None,
+                no_go: None,
+                dipole: false,
+            },
+            SceneArrow {
+                id: 3,
+                tail: (0.0, 40.0),
+                head: (40.0, 40.0),
+                arrowhead_head: "CurvedCCW".into(),
+                arrowhead_tail: None,
+                no_go: None,
+                dipole: false,
+            },
+            SceneArrow {
+                id: 4,
+                tail: (0.0, 60.0),
+                head: (40.0, 60.0),
+                arrowhead_head: "HalfLeft".into(),
+                arrowhead_tail: Some("HalfLeft".into()),
+                no_go: None,
+                dipole: false,
+            },
+            SceneArrow {
+                id: 5,
+                tail: (0.0, 80.0),
+                head: (40.0, 80.0),
+                arrowhead_head: "Full".into(),
+                arrowhead_tail: None,
+                no_go: None,
+                dipole: true,
+            },
+        ];
+        let retro_svg = arrows_to_svg_fragment_styled(&arrows[0..1], "black");
+        assert_eq!(retro_svg.matches("<line ").count(), 2, "{retro_svg}");
+        assert!(retro_svg.contains("<path d=\"M ") && retro_svg.contains("L 40.00 0.00"), "{retro_svg}");
+
+        let cw_svg = arrows_to_svg_fragment_styled(&arrows[1..2], "black");
+        let ccw_svg = arrows_to_svg_fragment_styled(&arrows[2..3], "black");
+        assert!(cw_svg.contains(" Q 20.00 6.00 40.00 20.00") && cw_svg.contains("<polygon "), "{cw_svg}");
+        assert!(ccw_svg.contains(" Q 20.00 54.00 40.00 40.00") && ccw_svg.contains("<polygon "), "{ccw_svg}");
+
+        let eq_svg = arrows_to_svg_fragment_styled(&arrows[3..4], "black");
+        assert!(eq_svg.contains("points=\"40.00,61.60") && eq_svg.contains("points=\"0.00,58.40"), "{eq_svg}");
+
+        let dip_svg = arrows_to_svg_fragment_styled(&arrows[4..5], "black");
+        assert_eq!(dip_svg.matches("<line ").count(), 2, "shaft + dipole crossbar: {dip_svg}");
+
+        let graphics = vec![
+            SceneGraphic { id: 10, graphic_type: "Bracket".into(), sub_type: Some("Square".into()), bbox: (0.0, 0.0, 40.0, 30.0) },
+            SceneGraphic { id: 11, graphic_type: "Bracket".into(), sub_type: Some("Round".into()), bbox: (50.0, 0.0, 90.0, 30.0) },
+            SceneGraphic { id: 12, graphic_type: "Bracket".into(), sub_type: Some("Curly".into()), bbox: (100.0, 0.0, 140.0, 30.0) },
+            SceneGraphic { id: 13, graphic_type: "Line".into(), sub_type: None, bbox: (0.0, 40.0, 30.0, 50.0) },
+            SceneGraphic { id: 14, graphic_type: "CleavageLine".into(), sub_type: None, bbox: (40.0, 40.0, 70.0, 50.0) },
+            SceneGraphic { id: 15, graphic_type: "VariableAttachment".into(), sub_type: None, bbox: (80.0, 40.0, 100.0, 50.0) },
+            SceneGraphic { id: 16, graphic_type: "MultiCenter".into(), sub_type: None, bbox: (110.0, 40.0, 120.0, 50.0) },
+            SceneGraphic { id: 17, graphic_type: "Symbol".into(), sub_type: Some("CirclePlus".into()), bbox: (0.0, 60.0, 10.0, 70.0) },
+            SceneGraphic { id: 18, graphic_type: "Symbol".into(), sub_type: Some("CircleMinus".into()), bbox: (20.0, 60.0, 30.0, 70.0) },
+            SceneGraphic { id: 19, graphic_type: "Symbol".into(), sub_type: Some("Radical".into()), bbox: (40.0, 60.0, 50.0, 70.0) },
+            SceneGraphic { id: 20, graphic_type: "Symbol".into(), sub_type: Some("LonePair".into()), bbox: (60.0, 60.0, 70.0, 70.0) },
+        ];
+        let hf = PageHeaderFooter::default();
+        let gsvg = render_scene_ext_svg_styled(&[], &[], &graphics, &[], &[], &hf, "black");
+        assert!(gsvg.contains("stroke-dasharray=\"3,2\""), "CleavageLine dashed/wavy: {gsvg}");
+        assert!(gsvg.contains("<line x1=\"0.00\" y1=\"40.00\" x2=\"30.00\" y2=\"50.00\""), "{gsvg}");
+        assert!(gsvg.contains("cx=\"45.00\" cy=\"65.00\"") && gsvg.contains("fill=\"black\""), "Radical dot: {gsvg}");
+        assert!(gsvg.contains("cx=\"63.25\"") && gsvg.contains("cx=\"66.75\""), "LonePair dots: {gsvg}");
+    }
+
+    #[test]
+    fn test_haworth_clearance_tlc_header_warnings_and_generic_expand() {
+        // 1. Haworth pyranose C3-OH clearance > 4 pt & zero check_structure warnings
+        let haw = build_haworth_pyranose(14.4);
+        let haw_warns = crate::check_structure(&haw, &[]);
+        assert!(
+            haw_warns.iter().all(|w| !w.message.to_ascii_lowercase().contains("close") && !w.message.to_ascii_lowercase().contains("overlap")),
+            "Haworth pyranose should have no atom/bond proximity warnings: {haw_warns:?}"
+        );
+        let c4 = &haw.atoms[3];
+        let c5 = &haw.atoms[4];
+        let c3_oh = &haw.atoms[8];
+        let d_c5 = (c3_oh.x - c5.x).hypot(c3_oh.y - c5.y);
+        let d_c4c5 = pt_to_seg_dist(c3_oh.x, c3_oh.y, c4.x, c4.y, c5.x, c5.y);
+        assert!(d_c5 > 4.0 && d_c4c5 > 4.0, "d_c5={d_c5:.2}, d_c4c5={d_c4c5:.2}");
+
+        // 2. TLC SVG solvent front, Rf scaling, and lane label below border
+        let tlc = SceneTlcPlate {
+            id: 1,
+            bbox: (10.0, 20.0, 60.0, 120.0), // ry=20, h=100 -> fy=28, oy=100
+            origin_fraction: 0.20,
+            spot_rfs: vec![0.50],
+            spot_labels: vec!["SM".into()],
+            spot_colors: vec![(10, 10, 10)],
+            solvent_label: "Hex/EtOAc".into(),
+        };
+        let tsvg = render_scene_ext_svg_styled(&[], &[], &[], &[], &[tlc], &PageHeaderFooter::default(), "black");
+        assert!(tsvg.contains("y1=\"28.00\""), "solvent front at fy=28: {tsvg}");
+        assert!(tsvg.contains("cy=\"64.00\""), "spot at oy - 0.5*(100-28) = 64: {tsvg}");
+        assert!(tsvg.contains("y=\"128.00\""), "lane label at ry+h+8 = 128: {tsvg}");
+
+        // 3. Header/Footer viewBox-relative positioning
+        let hf = PageHeaderFooter {
+            header: Some("Top".into()),
+            footer: Some("Bot".into()),
+            width_pages: 1,
+            height_pages: 1,
+        };
+        let hf_svg = render_header_footer_svg(&hf, 10.0, 20.0, 200.0, 100.0, "black");
+        assert!(hf_svg.contains("x=\"110.00\" y=\"32.00\"") && hf_svg.contains("x=\"110.00\" y=\"114.00\""), "{hf_svg}");
+
+        // 4. Warning preference indices
+        assert_eq!(UserPreferences::warning_index_for_message("Atoms are overlapping or too close."), Some(4));
+        assert_eq!(UserPreferences::warning_index_for_message("Invalid isotope mass"), Some(2));
+        assert_eq!(UserPreferences::warning_index_for_message("Crossing bond detected"), Some(11));
+        assert_eq!(UserPreferences::warning_index_for_message("Radical valence notice"), Some(12));
+
+        // 5. Generic expansion skips caption fragment and clears stale label/H/valence metadata
+        let xml = r#"<CDXML><page>
+            <fragment id="1"><n id="10" p="0 0"><t><s>Title</s></t></n></fragment>
+            <fragment id="2">
+                <n id="20" p="0 0"/>
+                <n id="21" p="14.4 0" NodeType="ElementList" ElementList="9 17" NumHydrogens="1" Valence="3"><t><s>[F,Cl]</s></t></n>
+                <b id="30" B="20" E="21"/>
+            </fragment>
+        </page></CDXML>"#;
+        let doc = CdxmlDocument::parse(xml).unwrap();
+        let expanded = expand_generic_structure_from_cdxml(&doc);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].atoms[1].z, 9);
+        assert_eq!(expanded[1].atoms[1].z, 17);
+        assert!(expanded[0].atoms[1].label.is_none());
+        assert!(!expanded[0].atoms[1].is_unspecified_label);
+        assert!(expanded[0].atoms[1].explicit_num_hydrogens.is_none());
+        assert!(expanded[0].atoms[1].valence_override.is_none());
+    }
 }

@@ -1,7 +1,7 @@
 //! Organometallic & Coordination Chemistry Engine (18-Electron Rule / Green CBC)
 //! and Polymer / Materials Repeat-Unit Calculator + BigSMILES Generator.
 
-use crate::{compute_analysis_report, get_element, BondDisplay, ChemMolecule};
+use crate::{get_element, BondDisplay, CcAromaticityInfo, CcVal, ChemMolecule};
 
 // ============================================================================
 // 1. Organometallic & Coordination Chemistry (18-Electron Rule & Green CBC)
@@ -39,6 +39,7 @@ pub fn transition_metal_group(z: i32) -> Option<i32> {
 /// to report formal oxidation state, d^n count, 18e- / 16e- electron count, and coordination geometry.
 pub fn analyze_organometallic_complexes(mol: &ChemMolecule) -> Vec<MetalComplexReport> {
     let n = mol.atoms.len();
+    let val = CcVal::compute(mol);
     let mut adj: Vec<Vec<(usize, i32, BondDisplay)>> = vec![Vec::new(); n];
     for b in &mol.bonds {
         if b.begin_atom < n && b.end_atom < n {
@@ -152,18 +153,31 @@ pub fn analyze_organometallic_complexes(mol: &ChemMolecule) -> Vec<MetalComplexR
                 x_cnt += 3;
                 details.push(format!("≡{lsym} (X3 carbyne/nitrido, 6e-)"));
             } else {
-                // Single bond classification:
-                // Halogens (F, Cl, Br, I), H, C (alkyl/aryl unless CO!), alkoxide O (deg<=2), amide N (deg==2 single) -> X-type
-                // Phosphines P (deg>=3 or deg==1 PH3), carbonyl C=O (deg==2), amines/ammines N (deg>=3, deg==1 neutral NH3, or aromatic/nitrile), ethers/aqua O (deg>=3) -> L-type
+                // Single bond Green CBC (Covalent Bond Classification) rules:
+                // - Halogens (F, Cl, Br, I), H, alkyl/aryl C (excluding CO), alkoxide/hydroxide O,
+                //   thiolate S, and amido/phosphido N/P (-NR2, -PR2, -NHR) -> X-type.
+                // - Carbonyl C=O, nitrile/imine/pyridine N (bond order >= 2 to non-metal),
+                //   neutral pnictogen donors (N/P with total coordination l_deg + imp_h >= 4, e.g.
+                //   M-PR3, M-NR3, M-NH3, M-NH2R, M-NHR2, or unspecified shorthand M-N/M-P with charge == 0),
+                //   neutral chalcogen donors (O/S with sbo + imp_h >= 3, e.g. M-OR2, M-OH2, M-[OH2],
+                //   M-O=CR2, or shorthand M-O/M-S on dicationic+ metal with charge >= 2) -> L-type.
+                let imp_h = val.implicit_h(lig) as usize;
                 let is_co = la.z == 6 && l_deg == 2 && adj[lig].iter().any(|&(k, o, _)| mol.atoms[k].z == 8 && o >= 2);
                 let is_nitrile_or_imine_n = la.z == 7
-                    && adj[lig].iter().any(|&(k, o, _)| k != mi && (o >= 2 || o == 4));
+                    && adj[lig].iter().any(|&(k, o, _)| k != mi && o >= 2);
+                let is_pnictogen_l = matches!(la.z, 7 | 15)
+                    && (l_deg + imp_h >= 4
+                        || (l_deg == 1 && la.charge == 0 && la.explicit_num_hydrogens.is_none()));
+                let is_chalcogen_l = matches!(la.z, 8 | 16)
+                    && ((val.sbo[lig].max(0) as usize) + imp_h >= 3
+                        || (l_deg == 1
+                            && la.charge == 0
+                            && la.explicit_num_hydrogens.is_none()
+                            && atom.charge >= 2));
                 let is_l = is_co
                     || is_nitrile_or_imine_n
-                    || (la.z == 15 && (l_deg >= 3 || (l_deg == 1 && la.charge == 0)))
-                    || (la.z == 7 && (l_deg >= 3 || (l_deg == 1 && la.charge == 0)))
-                    || (la.z == 8 && l_deg >= 3)
-                    || (la.z == 16 && l_deg >= 3)
+                    || is_pnictogen_l
+                    || is_chalcogen_l
                     || lbl_low == "co"
                     || lbl_low.starts_with("pph")
                     || lbl_low.starts_with("pme")
@@ -274,9 +288,65 @@ pub fn compute_polymer_metrics(
     mol_frac_a: f64,
     topology: CopolymerTopology,
 ) -> PolymerReport {
-    let rep = compute_analysis_report(repeat_unit);
-    // Subtract 2 H masses (2.016 Da) when converting drawn closed monomer into divalent repeat unit
-    let ru_mw = (rep.mol_weight - 2.01588).max(12.0);
+    let n = repeat_unit.atoms.len();
+    let arom = CcAromaticityInfo::perceive(repeat_unit);
+    let has_polymerizable_vinyl = repeat_unit.bonds.iter().any(|b| {
+        b.order == 2
+            && b.begin_atom < n
+            && b.end_atom < n
+            && repeat_unit.atoms[b.begin_atom].z == 6
+            && repeat_unit.atoms[b.end_atom].z == 6
+            && !arom.is_atom_aromatic(b.begin_atom)
+            && !arom.is_atom_aromatic(b.end_atom)
+    });
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in &repeat_unit.bonds {
+        if b.begin_atom < n && b.end_atom < n && b.begin_atom != b.end_atom {
+            adj[b.begin_atom].push(b.end_atom);
+            adj[b.end_atom].push(b.begin_atom);
+        }
+    }
+    let has_strained_ring = repeat_unit.bonds.iter().any(|b| {
+        if b.begin_atom >= n || b.end_atom >= n || b.begin_atom == b.end_atom {
+            return false;
+        }
+        let (u, v) = (b.begin_atom, b.end_atom);
+        for &w in &adj[u] {
+            if w == v {
+                continue;
+            }
+            if adj[w].contains(&v) {
+                return true; // 3-membered ring (epoxide, aziridine, cyclopropane)
+            }
+            for &x in &adj[w] {
+                if x != u && x != v && adj[x].contains(&v) {
+                    return true; // 4-membered ring (oxetane, beta-lactone, cyclobutane)
+                }
+            }
+        }
+        false
+    });
+
+    let val = CcVal::compute(repeat_unit);
+    let h_count: usize = repeat_unit
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let exp = usize::from(a.z == 1 && a.isotope == 0);
+            let imp = if a.z > 0 { val.implicit_h(i) as usize } else { 0 };
+            exp + imp
+        })
+        .sum();
+
+    let mut fp = repeat_unit.compute_formula_properties();
+    // Subtract 2 H only when converting a saturated alkane/fragment into a divalent repeat unit
+    // (addition monomers with vinyl C=C and strained 3/4-membered ROP cycles already match repeat-unit mass).
+    if !has_polymerizable_vinyl && !has_strained_ring && h_count >= 2 {
+        fp.increment_atom(1, 0, -2.0);
+    }
+    let repeat_formula = fp.get_formula();
+    let ru_mw = fp.get_molecular_weight().max(12.0);
     // f64::clamp propagates NaN; treat a NaN fraction as pure A
     let fa = if mol_frac_a.is_nan() { 1.0 } else { mol_frac_a.clamp(0.01, 1.0) };
     let fb = 1.0 - fa;
@@ -298,13 +368,13 @@ pub fn compute_polymer_metrics(
     let clean_smi = if repeat_smiles.trim().is_empty() { "CC" } else { repeat_smiles.trim() };
     let big_smiles = match topology {
         CopolymerTopology::Homopolymer => format!("{{[$]{clean_smi}[$]}}"),
-        CopolymerTopology::Random => format!("{{[$]{clean_smi}[$],[$]C(C)([$])}}"),
-        CopolymerTopology::Block => format!("{{[$]{clean_smi}[$]}}{{[$]C(C)[$]}}"),
-        CopolymerTopology::Alternating => format!("{{[<]{clean_smi}[<],[>]C(C)[>]}}"),
+        CopolymerTopology::Random => format!("{{[$]{clean_smi}[$],[$]CC(C)[$]}}"),
+        CopolymerTopology::Block => format!("{{[][$]{clean_smi}[$][<]}}{{[>][$]CC(C)[$][]}}"),
+        CopolymerTopology::Alternating => format!("{{[<]{clean_smi}[<],[>]CC(C)[>]}}"),
     };
 
     PolymerReport {
-        repeat_formula: rep.formula,
+        repeat_formula,
         repeat_mw: ru_mw,
         effective_unit_mw: eff_mw,
         end_group_mw: end_group_mw.max(0.0),
@@ -378,5 +448,126 @@ mod tests {
         assert_eq!(r.d_electrons, 6);
         assert_eq!(r.total_valence_electrons, 18);
         assert_eq!(r.coordination_number, 2);
+    }
+
+    #[test]
+    fn test_green_cbc_amido_phosphine_aqua_and_cisplatin_solid_bonds() {
+        // 1. Ti(NMe2)4: four amido -NMe2 ligands (l_deg=3, imp_h=0) are X-type -> Ti(IV), d0, 8e-
+        let mut ti = ChemMolecule::new();
+        ti.add_atom(ChemAtom::new(1, 22)); // Ti (group 4)
+        let mut bid = 10u32;
+        for _ in 0..4 {
+            let n_idx = ti.add_atom(ChemAtom::new(ti.atoms.len() as u32 + 1, 7));
+            let c1 = ti.add_atom(ChemAtom::new(ti.atoms.len() as u32 + 1, 6));
+            let c2 = ti.add_atom(ChemAtom::new(ti.atoms.len() as u32 + 1, 6));
+            ti.add_bond(bid, 0, n_idx, 1, BondDisplay::Solid); bid += 1;
+            ti.add_bond(bid, n_idx, c1, 1, BondDisplay::Solid); bid += 1;
+            ti.add_bond(bid, n_idx, c2, 1, BondDisplay::Solid); bid += 1;
+        }
+        let r_ti = &analyze_organometallic_complexes(&ti)[0];
+        assert_eq!(r_ti.x_ligands, 4);
+        assert_eq!(r_ti.l_ligands, 0);
+        assert_eq!(r_ti.oxidation_state, 4);
+        assert_eq!(r_ti.d_electrons, 0);
+        assert_eq!(r_ti.total_valence_electrons, 8);
+
+        // 2. Pd(PMe3)4 with solid bonds: four phosphines (l_deg=4) are L-type -> Pd(0), d10, 18e-
+        let mut pd = ChemMolecule::new();
+        pd.add_atom(ChemAtom::new(1, 46)); // Pd (group 10)
+        for _ in 0..4 {
+            let p_idx = pd.add_atom(ChemAtom::new(pd.atoms.len() as u32 + 1, 15));
+            pd.add_bond(bid, 0, p_idx, 1, BondDisplay::Solid); bid += 1;
+            for _ in 0..3 {
+                let c = pd.add_atom(ChemAtom::new(pd.atoms.len() as u32 + 1, 6));
+                pd.add_bond(bid, p_idx, c, 1, BondDisplay::Solid); bid += 1;
+            }
+        }
+        let r_pd = &analyze_organometallic_complexes(&pd)[0];
+        assert_eq!(r_pd.x_ligands, 0);
+        assert_eq!(r_pd.l_ligands, 4);
+        assert_eq!(r_pd.oxidation_state, 0);
+        assert_eq!(r_pd.total_valence_electrons, 18);
+
+        // 3. Cisplatin drawn with solid single bonds [Pt](Cl)(Cl)(N)N -> Pt(II), d8, 16e-
+        let mut cis_solid = ChemMolecule::new();
+        cis_solid.add_atom(ChemAtom::new(1, 78));
+        cis_solid.add_atom(ChemAtom::new(2, 17));
+        cis_solid.add_atom(ChemAtom::new(3, 17));
+        cis_solid.add_atom(ChemAtom::new(4, 7));
+        cis_solid.add_atom(ChemAtom::new(5, 7));
+        cis_solid.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        cis_solid.add_bond(2, 0, 2, 1, BondDisplay::Solid);
+        cis_solid.add_bond(3, 0, 3, 1, BondDisplay::Solid);
+        cis_solid.add_bond(4, 0, 4, 1, BondDisplay::Solid);
+        let r_cis = &analyze_organometallic_complexes(&cis_solid)[0];
+        assert_eq!(r_cis.x_ligands, 2);
+        assert_eq!(r_cis.l_ligands, 2);
+        assert_eq!(r_cis.oxidation_state, 2);
+        assert_eq!(r_cis.total_valence_electrons, 16);
+
+        // 4. [Fe(H2O)6]2+ shorthand ([Fe+2](O)6) -> 6 L-type aqua, Fe(II), d6, 18e-
+        let mut fe_aq = ChemMolecule::new();
+        let mut fe = ChemAtom::new(1, 26);
+        fe.charge = 2;
+        fe_aq.add_atom(fe);
+        for k in 0..6 {
+            let o = fe_aq.add_atom(ChemAtom::new(k + 2, 8));
+            fe_aq.add_bond(k + 10, 0, o, 1, BondDisplay::Solid);
+        }
+        let r_fe = &analyze_organometallic_complexes(&fe_aq)[0];
+        assert_eq!(r_fe.l_ligands, 6);
+        assert_eq!(r_fe.x_ligands, 0);
+        assert_eq!(r_fe.oxidation_state, 2);
+        assert_eq!(r_fe.total_valence_electrons, 18);
+
+        // 5. Ti(OMe)4 alkoxide (l_deg=2) -> 4 X-type, Ti(IV), d0, 8e-
+        let mut ti_or = ChemMolecule::new();
+        ti_or.add_atom(ChemAtom::new(1, 22));
+        for _ in 0..4 {
+            let o = ti_or.add_atom(ChemAtom::new(ti_or.atoms.len() as u32 + 1, 8));
+            let c = ti_or.add_atom(ChemAtom::new(ti_or.atoms.len() as u32 + 1, 6));
+            ti_or.add_bond(bid, 0, o, 1, BondDisplay::Solid); bid += 1;
+            ti_or.add_bond(bid, o, c, 1, BondDisplay::Solid); bid += 1;
+        }
+        let r_or = &analyze_organometallic_complexes(&ti_or)[0];
+        assert_eq!(r_or.x_ligands, 4);
+        assert_eq!(r_or.l_ligands, 0);
+        assert_eq!(r_or.oxidation_state, 4);
+    }
+
+    #[test]
+    fn test_polymer_vinyl_rop_formula_and_block_bigsmiles() {
+        // 1. Saturated ethane (CC) subtracts 2 H and updates formula to C2H4
+        let mut ethane = ChemMolecule::new();
+        ethane.add_atom(ChemAtom::new(1, 6));
+        ethane.add_atom(ChemAtom::new(2, 6));
+        ethane.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        let rep_sat = compute_polymer_metrics(&ethane, "CC", 10.0, 1.0, 0.0, 42.08, 0.5, CopolymerTopology::Block);
+        assert_eq!(rep_sat.repeat_formula, "C2H4");
+        assert!((rep_sat.repeat_mw - 28.054).abs() < 0.05);
+        assert_eq!(rep_sat.big_smiles, "{[][$]CC[$][<]}{[>][$]CC(C)[$][]}");
+
+        // 2. Ethylene (C=C vinyl monomer) must NOT subtract 2 H
+        let mut ethylene = ChemMolecule::new();
+        ethylene.add_atom(ChemAtom::new(1, 6));
+        ethylene.add_atom(ChemAtom::new(2, 6));
+        ethylene.add_bond(1, 0, 1, 2, BondDisplay::Solid);
+        let rep_vinyl = compute_polymer_metrics(&ethylene, "CC", 10.0, 1.0, 0.0, 42.08, 0.5, CopolymerTopology::Random);
+        assert_eq!(rep_vinyl.repeat_formula, "C2H4");
+        assert!((rep_vinyl.repeat_mw - 28.054).abs() < 0.05);
+        assert_eq!(rep_vinyl.big_smiles, "{[$]CC[$],[$]CC(C)[$]}");
+
+        // 3. Ethylene oxide (3-membered strained ring-opening monomer) must NOT subtract 2 H
+        let mut eo = ChemMolecule::new();
+        eo.add_atom(ChemAtom::new(1, 6));
+        eo.add_atom(ChemAtom::new(2, 6));
+        eo.add_atom(ChemAtom::new(3, 8));
+        eo.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        eo.add_bond(2, 1, 2, 1, BondDisplay::Solid);
+        eo.add_bond(3, 2, 0, 1, BondDisplay::Solid);
+        let rep_eo = compute_polymer_metrics(&eo, "CCO", 10.0, 1.0, 0.0, 42.08, 0.5, CopolymerTopology::Alternating);
+        assert_eq!(rep_eo.repeat_formula, "C2H4O");
+        assert!((rep_eo.repeat_mw - 44.053).abs() < 0.05);
+        assert_eq!(rep_eo.big_smiles, "{[<]CCO[<],[>]CC(C)[>]}");
     }
 }

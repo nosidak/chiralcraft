@@ -175,7 +175,9 @@ pub fn render_energy_profiles_svg(profiles: &[EnergyProfile], ink: &str) -> Stri
                 return;
             }
             let step = (plot_r - plot_l) / (n as f64);
-            let bar_hw = (step * 0.24).clamp(5.0, 14.0);
+            let max_hw = (step * 0.42).min(14.0);
+            let min_hw = 2.0_f64.min(max_hw);
+            let bar_hw = (step * 0.24).clamp(min_hw, max_hw);
             let mut pts = Vec::with_capacity(n);
             for (i, st) in states.iter().enumerate() {
                 let cx = plot_l + (i as f64 + 0.5) * step;
@@ -188,10 +190,12 @@ pub fn render_energy_profiles_svg(profiles: &[EnergyProfile], ink: &str) -> Stri
                 let (x_b, y_b, _) = w_pair[1];
                 let sx = x_a + bar_hw;
                 let ex = x_b - bar_hw;
-                let mx = 0.5 * (sx + ex);
-                svg.push_str(&format!(
-                    "<path d=\"M {sx:.2} {y_a:.2} C {mx:.2} {y_a:.2}, {mx:.2} {y_b:.2}, {ex:.2} {y_b:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"0.9\"{dash_attr}/>\n"
-                ));
+                if sx < ex {
+                    let mx = 0.5 * (sx + ex);
+                    svg.push_str(&format!(
+                        "<path d=\"M {sx:.2} {y_a:.2} C {mx:.2} {y_a:.2}, {mx:.2} {y_b:.2}, {ex:.2} {y_b:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"0.9\"{dash_attr}/>\n"
+                    ));
+                }
             }
             for (i, &(cx, cy, st)) in pts.iter().enumerate() {
                 svg.push_str(&format!(
@@ -237,40 +241,56 @@ pub struct LabReagentInfo {
     pub density_g_ml: Option<f64>, // None for solids
     pub bp_c: Option<f64>,
     pub ghs: &'static str,
+    pub molarity_m: Option<f64>,
+    pub assay_fraction: f64,
 }
 
 pub const LAB_REAGENTS: &[LabReagentInfo] = &[
-    LabReagentInfo { name: "Tetrahydrofuran", abbrev: "THF", formula: "C4H8O", mw: 72.11, density_g_ml: Some(0.889), bp_c: Some(66.0), ghs: "Flammable | Irritant | Peroxide-Former | CMR(Carc2)" },
-    LabReagentInfo { name: "Dichloromethane", abbrev: "DCM", formula: "CH2Cl2", mw: 84.93, density_g_ml: Some(1.326), bp_c: Some(40.0), ghs: "CMR(Carc2) | Irritant | Toxic" },
-    LabReagentInfo { name: "N,N-Dimethylformamide", abbrev: "DMF", formula: "C3H7NO", mw: 73.09, density_g_ml: Some(0.944), bp_c: Some(153.0), ghs: "Flammable | CMR(Repr1B) | Acutely Toxic" },
-    LabReagentInfo { name: "Dimethyl Sulfoxide", abbrev: "DMSO", formula: "C2H6OS", mw: 78.13, density_g_ml: Some(1.100), bp_c: Some(189.0), ghs: "Skin-Penetrating Carrier | Combustible" },
-    LabReagentInfo { name: "Acetonitrile", abbrev: "MeCN", formula: "C2H3N", mw: 41.05, density_g_ml: Some(0.786), bp_c: Some(82.0), ghs: "Flammable | Acutely Toxic | Irritant" },
-    LabReagentInfo { name: "Ethyl Acetate", abbrev: "EtOAc", formula: "C4H8O2", mw: 88.11, density_g_ml: Some(0.902), bp_c: Some(77.0), ghs: "Flammable | Eye Irritant" },
-    LabReagentInfo { name: "Toluene", abbrev: "PhMe", formula: "C7H8", mw: 92.14, density_g_ml: Some(0.867), bp_c: Some(111.0), ghs: "Flammable | CMR(Repr2) | Aspiration Hazard" },
-    LabReagentInfo { name: "Diethyl Ether", abbrev: "Et2O", formula: "C4H10O", mw: 74.12, density_g_ml: Some(0.713), bp_c: Some(35.0), ghs: "Extremely Flammable | Peroxide-Former" },
-    LabReagentInfo { name: "1,4-Dioxane", abbrev: "Dioxane", formula: "C4H8O2", mw: 88.11, density_g_ml: Some(1.033), bp_c: Some(101.0), ghs: "Flammable | CMR(Carc1B) | Peroxide-Former" },
-    LabReagentInfo { name: "Methanol", abbrev: "MeOH", formula: "CH4O", mw: 32.04, density_g_ml: Some(0.792), bp_c: Some(65.0), ghs: "Flammable | Acutely Toxic (Optic Nerve)" },
-    LabReagentInfo { name: "Ethanol", abbrev: "EtOH", formula: "C2H6O", mw: 46.07, density_g_ml: Some(0.789), bp_c: Some(78.0), ghs: "Flammable | Eye Irritant" },
-    LabReagentInfo { name: "n-Hexane", abbrev: "Hex", formula: "C6H14", mw: 86.18, density_g_ml: Some(0.659), bp_c: Some(69.0), ghs: "Flammable | Neurotoxin (STOT RE2) | CMR" },
-    LabReagentInfo { name: "Chloroform", abbrev: "CHCl3", formula: "CHCl3", mw: 119.38, density_g_ml: Some(1.489), bp_c: Some(61.0), ghs: "Acutely Toxic | CMR(Carc2)" },
-    LabReagentInfo { name: "Triethylamine", abbrev: "Et3N", formula: "C6H15N", mw: 101.19, density_g_ml: Some(0.726), bp_c: Some(89.0), ghs: "Flammable | Corrosive | Acutely Toxic" },
-    LabReagentInfo { name: "N,N-Diisopropylethylamine", abbrev: "DIPEA", formula: "C8H19N", mw: 129.24, density_g_ml: Some(0.742), bp_c: Some(127.0), ghs: "Flammable | Corrosive | Irritant" },
-    LabReagentInfo { name: "Pyridine", abbrev: "Py", formula: "C5H5N", mw: 79.10, density_g_ml: Some(0.982), bp_c: Some(115.0), ghs: "Flammable | Acutely Toxic | Irritant" },
-    LabReagentInfo { name: "Trifluoroacetic Acid", abbrev: "TFA", formula: "C2HF3O2", mw: 114.02, density_g_ml: Some(1.489), bp_c: Some(72.0), ghs: "Corrosive | Acutely Toxic (Inhalation)" },
-    LabReagentInfo { name: "Thionyl Chloride", abbrev: "SOCl2", formula: "SOCl2", mw: 118.97, density_g_ml: Some(1.631), bp_c: Some(75.0), ghs: "Water-Reactive | Corrosive | Acutely Toxic" },
-    LabReagentInfo { name: "Oxalyl Chloride", abbrev: "(COCl)2", formula: "C2Cl2O2", mw: 126.93, density_g_ml: Some(1.478), bp_c: Some(63.0), ghs: "Water-Reactive | Corrosive | Acutely Toxic (CO)" },
-    LabReagentInfo { name: "n-Butyllithium (2.5 M Hex)", abbrev: "n-BuLi", formula: "C4H9Li", mw: 64.06, density_g_ml: Some(0.693), bp_c: None, ghs: "PYROPHORIC | Water-Reactive | Corrosive | Flammable" },
-    LabReagentInfo { name: "Sodium Hydride (60% disp)", abbrev: "NaH", formula: "NaH", mw: 24.00, density_g_ml: None, bp_c: None, ghs: "Water-Reactive (H2 Gas) | Flammable Solid" },
-    LabReagentInfo { name: "Lithium Aluminum Hydride", abbrev: "LiAlH4", formula: "LiAlH4", mw: 37.95, density_g_ml: None, bp_c: None, ghs: "Water-Reactive | PYROPHORIC | Corrosive" },
-    LabReagentInfo { name: "Sodium Borohydride", abbrev: "NaBH4", formula: "NaBH4", mw: 37.83, density_g_ml: None, bp_c: None, ghs: "Water-Reactive | Acutely Toxic | Corrosive" },
-    LabReagentInfo { name: "Potassium Carbonate", abbrev: "K2CO3", formula: "K2CO3", mw: 138.21, density_g_ml: None, bp_c: None, ghs: "Irritant (Skin/Eye)" },
-    LabReagentInfo { name: "HATU", abbrev: "HATU", formula: "C10H15F6N6OP", mw: 380.23, density_g_ml: None, bp_c: None, ghs: "Sensitizer | Explosive Dust Caution" },
-    LabReagentInfo { name: "EDC Hydrochloride", abbrev: "EDC·HCl", formula: "C8H18ClN3", mw: 191.70, density_g_ml: None, bp_c: None, ghs: "Irritant | Skin Sensitizer" },
-    LabReagentInfo { name: "4-Dimethylaminopyridine", abbrev: "DMAP", formula: "C7H10N2", mw: 122.17, density_g_ml: None, bp_c: None, ghs: "Acutely Toxic (Dermal/Oral)" },
-    LabReagentInfo { name: "Tetrakis(triphenylphosphine)Pd(0)", abbrev: "Pd(PPh3)4", formula: "C72H60P4Pd", mw: 1155.56, density_g_ml: None, bp_c: None, ghs: "Air/Light-Sensitive | Irritant" },
-    LabReagentInfo { name: "m-CPBA (77%)", abbrev: "mCPBA", formula: "C7H5ClO3", mw: 172.57, density_g_ml: None, bp_c: None, ghs: "Organic Peroxide | Oxidizer | Corrosive" },
-    LabReagentInfo { name: "Acetic Anhydride", abbrev: "Ac2O", formula: "C4H6O3", mw: 102.09, density_g_ml: Some(1.082), bp_c: Some(140.0), ghs: "Flammable | Corrosive | Acutely Toxic" },
+    LabReagentInfo { name: "Tetrahydrofuran", abbrev: "THF", formula: "C4H8O", mw: 72.11, density_g_ml: Some(0.889), bp_c: Some(66.0), ghs: "Flammable | Irritant | Peroxide-Former | CMR(Carc2)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Dichloromethane", abbrev: "DCM", formula: "CH2Cl2", mw: 84.93, density_g_ml: Some(1.326), bp_c: Some(40.0), ghs: "CMR(Carc2) | Irritant | Toxic", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "N,N-Dimethylformamide", abbrev: "DMF", formula: "C3H7NO", mw: 73.09, density_g_ml: Some(0.944), bp_c: Some(153.0), ghs: "Flammable | CMR(Repr1B) | Acutely Toxic", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Dimethyl Sulfoxide", abbrev: "DMSO", formula: "C2H6OS", mw: 78.13, density_g_ml: Some(1.100), bp_c: Some(189.0), ghs: "Skin-Penetrating Carrier | Combustible", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Acetonitrile", abbrev: "MeCN", formula: "C2H3N", mw: 41.05, density_g_ml: Some(0.786), bp_c: Some(82.0), ghs: "Flammable | Acutely Toxic | Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Ethyl Acetate", abbrev: "EtOAc", formula: "C4H8O2", mw: 88.11, density_g_ml: Some(0.902), bp_c: Some(77.0), ghs: "Flammable | Eye Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Toluene", abbrev: "PhMe", formula: "C7H8", mw: 92.14, density_g_ml: Some(0.867), bp_c: Some(111.0), ghs: "Flammable | CMR(Repr2) | Aspiration Hazard", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Diethyl Ether", abbrev: "Et2O", formula: "C4H10O", mw: 74.12, density_g_ml: Some(0.713), bp_c: Some(35.0), ghs: "Extremely Flammable | Peroxide-Former", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "1,4-Dioxane", abbrev: "Dioxane", formula: "C4H8O2", mw: 88.11, density_g_ml: Some(1.033), bp_c: Some(101.0), ghs: "Flammable | CMR(Carc1B) | Peroxide-Former", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Methanol", abbrev: "MeOH", formula: "CH4O", mw: 32.04, density_g_ml: Some(0.792), bp_c: Some(65.0), ghs: "Flammable | Acutely Toxic (Optic Nerve)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Ethanol", abbrev: "EtOH", formula: "C2H6O", mw: 46.07, density_g_ml: Some(0.789), bp_c: Some(78.0), ghs: "Flammable | Eye Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "n-Hexane", abbrev: "Hex", formula: "C6H14", mw: 86.18, density_g_ml: Some(0.659), bp_c: Some(69.0), ghs: "Flammable | Neurotoxin (STOT RE2) | CMR", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Chloroform", abbrev: "CHCl3", formula: "CHCl3", mw: 119.38, density_g_ml: Some(1.489), bp_c: Some(61.0), ghs: "Acutely Toxic | CMR(Carc2)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Triethylamine", abbrev: "Et3N", formula: "C6H15N", mw: 101.19, density_g_ml: Some(0.726), bp_c: Some(89.0), ghs: "Flammable | Corrosive | Acutely Toxic", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "N,N-Diisopropylethylamine", abbrev: "DIPEA", formula: "C8H19N", mw: 129.24, density_g_ml: Some(0.742), bp_c: Some(127.0), ghs: "Flammable | Corrosive | Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Pyridine", abbrev: "Py", formula: "C5H5N", mw: 79.10, density_g_ml: Some(0.982), bp_c: Some(115.0), ghs: "Flammable | Acutely Toxic | Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Trifluoroacetic Acid", abbrev: "TFA", formula: "C2HF3O2", mw: 114.02, density_g_ml: Some(1.489), bp_c: Some(72.0), ghs: "Corrosive | Acutely Toxic (Inhalation)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Thionyl Chloride", abbrev: "SOCl2", formula: "SOCl2", mw: 118.97, density_g_ml: Some(1.631), bp_c: Some(75.0), ghs: "Water-Reactive | Corrosive | Acutely Toxic", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Oxalyl Chloride", abbrev: "(COCl)2", formula: "C2Cl2O2", mw: 126.93, density_g_ml: Some(1.478), bp_c: Some(63.0), ghs: "Water-Reactive | Corrosive | Acutely Toxic (CO)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "n-Butyllithium (2.5 M Hex)", abbrev: "n-BuLi", formula: "C4H9Li", mw: 64.06, density_g_ml: Some(0.693), bp_c: None, ghs: "PYROPHORIC | Water-Reactive | Corrosive | Flammable", molarity_m: Some(2.5), assay_fraction: 1.0 },
+    LabReagentInfo { name: "Sodium Hydride (60% disp)", abbrev: "NaH", formula: "NaH", mw: 24.00, density_g_ml: None, bp_c: None, ghs: "Water-Reactive (H2 Gas) | Flammable Solid", molarity_m: None, assay_fraction: 0.60 },
+    LabReagentInfo { name: "Lithium Aluminum Hydride", abbrev: "LiAlH4", formula: "LiAlH4", mw: 37.95, density_g_ml: None, bp_c: None, ghs: "Water-Reactive | PYROPHORIC | Corrosive", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Sodium Borohydride", abbrev: "NaBH4", formula: "NaBH4", mw: 37.83, density_g_ml: None, bp_c: None, ghs: "Water-Reactive | Acutely Toxic | Corrosive", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Potassium Carbonate", abbrev: "K2CO3", formula: "K2CO3", mw: 138.21, density_g_ml: None, bp_c: None, ghs: "Irritant (Skin/Eye)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "HATU", abbrev: "HATU", formula: "C10H15F6N6OP", mw: 380.23, density_g_ml: None, bp_c: None, ghs: "Sensitizer | Explosive Dust Caution", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "EDC Hydrochloride", abbrev: "EDC·HCl", formula: "C8H18ClN3", mw: 191.70, density_g_ml: None, bp_c: None, ghs: "Irritant | Skin Sensitizer", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "4-Dimethylaminopyridine", abbrev: "DMAP", formula: "C7H10N2", mw: 122.17, density_g_ml: None, bp_c: None, ghs: "Acutely Toxic (Dermal/Oral)", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "Tetrakis(triphenylphosphine)Pd(0)", abbrev: "Pd(PPh3)4", formula: "C72H60P4Pd", mw: 1155.56, density_g_ml: None, bp_c: None, ghs: "Air/Light-Sensitive | Irritant", molarity_m: None, assay_fraction: 1.0 },
+    LabReagentInfo { name: "m-CPBA (77%)", abbrev: "mCPBA", formula: "C7H5ClO3", mw: 172.57, density_g_ml: None, bp_c: None, ghs: "Organic Peroxide | Oxidizer | Corrosive", molarity_m: None, assay_fraction: 0.77 },
+    LabReagentInfo { name: "Acetic Anhydride", abbrev: "Ac2O", formula: "C4H6O3", mw: 102.09, density_g_ml: Some(1.082), bp_c: Some(140.0), ghs: "Flammable | Corrosive | Acutely Toxic", molarity_m: None, assay_fraction: 1.0 },
 ];
+
+/// Computes `(mass_g, volume_ml)` to charge `mmol` of reagent `r`, accounting for
+/// molarity of commercial solutions (e.g. 2.5 M n-BuLi) and assay/dispersion weight fractions (e.g. 60% NaH, 77% m-CPBA).
+pub fn compute_reagent_amount(r: &LabReagentInfo, mmol: f64) -> (f64, Option<f64>) {
+    if let Some(m) = r.molarity_m.filter(|&m| m > 0.0) {
+        let vol_ml = mmol / m;
+        let mass_g = mmol * r.mw / 1000.0;
+        (mass_g, Some(vol_ml))
+    } else {
+        let mass_g = (mmol * r.mw / 1000.0) / r.assay_fraction.clamp(0.01, 1.0);
+        let vol_ml = r.density_g_ml.filter(|&d| d > 0.0).map(|d| mass_g / d);
+        (mass_g, vol_ml)
+    }
+}
 
 pub fn lookup_lab_reagent(query: &str) -> Vec<&'static LabReagentInfo> {
     let q = query.trim().to_ascii_lowercase();
@@ -303,7 +323,12 @@ pub fn generate_si_experimental_block(
     let c13 = predict_13c_nmr(product);
     let ir = predict_ir_spectrum(product);
     let hrms = simulate_hrms(product, "[M+H]+");
-    let mh_mz = hrms.peaks.first().map(|p| p.mz).unwrap_or(rep.exact_mass + 1.0073);
+    let mh_mz = hrms
+        .adducts
+        .iter()
+        .find(|a| a.name == "[M+H]+")
+        .map(|a| a.mz)
+        .unwrap_or(rep.exact_mass + 1.007276);
 
     let reactants_desc: Vec<String> = stoich
         .iter()
@@ -345,6 +370,58 @@ pub fn generate_si_experimental_block(
 // 3. Native LaTeX (`\chemfig` / `\schemestart`) & TikZ Exporter
 // ============================================================================
 
+fn escape_tex_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_chemfig_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '(' => out.push_str("{(}"),
+            ')' => out.push_str("{)}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_chemfig_arrow_caption(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '[' => out.push_str("{[}"),
+            ']' => out.push_str("{]}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Converts a `ChemMolecule` into compilable LaTeX `\chemfig{...}` syntax!
 pub fn molecule_to_chemfig(mol: &ChemMolecule) -> String {
     let n = mol.atoms.len();
@@ -370,7 +447,7 @@ pub fn molecule_to_chemfig(mol: &ChemMolecule) -> String {
     let atom_tex = |idx: usize| -> String {
         let a = &mol.atoms[idx];
         if let Some(lbl) = &a.label {
-            return lbl.clone();
+            return escape_chemfig_label(lbl);
         }
         if a.z == 6 && a.charge == 0 && !adj[idx].is_empty() {
             return String::new();
@@ -510,17 +587,163 @@ pub fn molecule_to_chemfig(mol: &ChemMolecule) -> String {
 /// Exports the full document scene as a compilable LaTeX `\schemestart ... \schemestop` snippet.
 pub fn document_to_chemfig_scheme(doc: &InteractiveDocument) -> String {
     let mut out = String::from("% Generated by ChiralCraft — requires \\usepackage{chemfig}\n\\schemestart\n");
-    for (i, m) in doc.scene.molecules.iter().enumerate() {
-        if i > 0 {
-            if i == 1 && !doc.scene.arrows.is_empty() {
-                out.push_str("  \\arrow{->[Reagents][Conditions]}\n");
-            } else {
+    if doc.scene.molecules.is_empty() {
+        out.push_str("\\schemestop\n");
+        return out;
+    }
+
+    let mol_centroid = |m: &ChemMolecule| -> (f64, f64) {
+        if m.atoms.is_empty() {
+            return (0.0, 0.0);
+        }
+        let n = m.atoms.len() as f64;
+        let sx: f64 = m.atoms.iter().map(|a| a.x).sum();
+        let sy: f64 = m.atoms.iter().map(|a| a.y).sum();
+        (sx / n, sy / n)
+    };
+
+    if doc.scene.arrows.is_empty() {
+        for (i, m) in doc.scene.molecules.iter().enumerate() {
+            if i > 0 {
                 out.push_str("  \\+ \n");
             }
+            out.push_str("  ");
+            out.push_str(&molecule_to_chemfig(m));
+            out.push('\n');
         }
-        out.push_str("  ");
-        out.push_str(&molecule_to_chemfig(m));
-        out.push('\n');
+        out.push_str("\\schemestop\n");
+        return out;
+    }
+
+    // Determine primary reaction axis from arrow vectors (head - tail)
+    let sum_dx: f64 = doc.scene.arrows.iter().map(|a| a.head.0 - a.tail.0).sum();
+    let sum_dy: f64 = doc.scene.arrows.iter().map(|a| a.head.1 - a.tail.1).sum();
+    let axis = if sum_dx.hypot(sum_dy) >= 1e-6 {
+        let l = sum_dx.hypot(sum_dy);
+        Some((sum_dx / l, sum_dy / l))
+    } else {
+        doc.scene.arrows.iter().find_map(|a| {
+            let dx = a.head.0 - a.tail.0;
+            let dy = a.head.1 - a.tail.1;
+            let l = dx.hypot(dy);
+            if l >= 1e-6 { Some((dx / l, dy / l)) } else { None }
+        })
+    };
+
+    let Some((ux, uy)) = axis else {
+        // Degenerate zero-length arrows: fall back to index split
+        for (i, m) in doc.scene.molecules.iter().enumerate() {
+            if i > 0 {
+                if i == 1 {
+                    out.push_str("  \\arrow{->}\n");
+                } else {
+                    out.push_str("  \\+ \n");
+                }
+            }
+            out.push_str("  ");
+            out.push_str(&molecule_to_chemfig(m));
+            out.push('\n');
+        }
+        out.push_str("\\schemestop\n");
+        return out;
+    };
+
+    let mut sorted_arrows: Vec<(usize, f64)> = doc
+        .scene
+        .arrows
+        .iter()
+        .enumerate()
+        .map(|(ai, a)| {
+            let mx = 0.5 * (a.tail.0 + a.head.0);
+            let my = 0.5 * (a.tail.1 + a.head.1);
+            (ai, mx * ux + my * uy)
+        })
+        .collect();
+    sorted_arrows.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Attach nearby above/below captions to their nearest reaction arrow
+    let mut arrow_above: Vec<Vec<(f64, String)>> = vec![Vec::new(); sorted_arrows.len()];
+    let mut arrow_below: Vec<Vec<(f64, String)>> = vec![Vec::new(); sorted_arrows.len()];
+    for cap in &doc.scene.captions {
+        let txt = cap.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let mut best: Option<(usize, f64, f64)> = None; // (sorted_arrow_slot, dist2, perp_down)
+        for (slot, &(ai, _)) in sorted_arrows.iter().enumerate() {
+            let a = &doc.scene.arrows[ai];
+            let dx = a.head.0 - a.tail.0;
+            let dy = a.head.1 - a.tail.1;
+            let len = dx.hypot(dy);
+            let (aux, auy) = if len >= 1e-6 { (dx / len, dy / len) } else { (ux, uy) };
+            let mx = 0.5 * (a.tail.0 + a.head.0);
+            let my = 0.5 * (a.tail.1 + a.head.1);
+            let rx = cap.x - mx;
+            let ry = cap.y - my;
+            let along = rx * aux + ry * auy;
+            let perp_down = rx * (-auy) + ry * aux;
+            let max_along = (len * 0.65).max(36.0);
+            if along.abs() <= max_along && perp_down.abs() <= 60.0 {
+                let d2 = along * along + perp_down * perp_down;
+                if best.map(|b| d2 < b.1).unwrap_or(true) {
+                    best = Some((slot, d2, perp_down));
+                }
+            }
+        }
+        if let Some((slot, _, perp_down)) = best {
+            let escaped = escape_chemfig_arrow_caption(txt);
+            if perp_down < 0.0 {
+                arrow_above[slot].push((perp_down.abs(), escaped));
+            } else {
+                arrow_below[slot].push((perp_down.abs(), escaped));
+            }
+        }
+    }
+
+    // Partition molecules into buckets around arrows by projected centroid along (ux, uy)
+    let mut buckets: Vec<Vec<(f64, usize)>> = vec![Vec::new(); sorted_arrows.len() + 1];
+    for (mi, m) in doc.scene.molecules.iter().enumerate() {
+        let (cx, cy) = mol_centroid(m);
+        let mp = cx * ux + cy * uy;
+        let bucket = sorted_arrows.iter().filter(|&&(_, ap)| ap < mp).count();
+        buckets[bucket].push((mp, mi));
+    }
+    for b in &mut buckets {
+        b.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    for (slot, bucket) in buckets.iter().enumerate() {
+        for (bi, &(_, mi)) in bucket.iter().enumerate() {
+            if bi > 0 {
+                out.push_str("  \\+ \n");
+            }
+            out.push_str("  ");
+            out.push_str(&molecule_to_chemfig(&doc.scene.molecules[mi]));
+            out.push('\n');
+        }
+        if let Some(&(ai, _)) = sorted_arrows.get(slot) {
+            let arr = &doc.scene.arrows[ai];
+            let arrow_sym = if arr.arrowhead_head == "HalfLeft" && arr.arrowhead_tail.as_deref() == Some("HalfLeft") {
+                "<=>"
+            } else if arr.arrowhead_head.eq_ignore_ascii_case("Retrosynthetic") {
+                "=>"
+            } else if arr.arrowhead_tail.is_some() {
+                "<->"
+            } else {
+                "->"
+            };
+            arrow_above[slot].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            arrow_below[slot].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let above: String = arrow_above[slot].iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(", ");
+            let below: String = arrow_below[slot].iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(", ");
+            if above.is_empty() && below.is_empty() {
+                out.push_str(&format!("  \\arrow{{{arrow_sym}}}\n"));
+            } else if below.is_empty() {
+                out.push_str(&format!("  \\arrow{{{arrow_sym}[{above}]}}\n"));
+            } else {
+                out.push_str(&format!("  \\arrow{{{arrow_sym}[{above}][{below}]}}\n"));
+            }
+        }
     }
     out.push_str("\\schemestop\n");
     out
@@ -546,11 +769,31 @@ pub fn document_to_tikz(doc: &InteractiveDocument) -> String {
             ));
         }
         for (ai, a) in mol.atoms.iter().enumerate() {
-            let lbl = a.label.clone().or_else(|| {
+            let lbl = a.label.as_deref().map(escape_tex_text).or_else(|| {
                 if a.z != 6 || a.charge != 0 {
                     let sym = get_element(a.z).map(|e| e.symbol).unwrap_or("?");
                     let h = val.implicit_h_counts.get(ai).copied().unwrap_or(0);
-                    Some(if h > 1 { format!("{sym}H$_{h}$") } else if h == 1 { format!("{sym}H") } else { sym.to_string() })
+                    let mut s = if h > 1 {
+                        format!("{sym}H$_{{{h}}}$")
+                    } else if h == 1 {
+                        format!("{sym}H")
+                    } else {
+                        sym.to_string()
+                    };
+                    if a.charge > 0 {
+                        if a.charge == 1 {
+                            s.push_str("$^{+}$");
+                        } else {
+                            s.push_str(&format!("$^{{{}+}}$", a.charge));
+                        }
+                    } else if a.charge < 0 {
+                        if a.charge == -1 {
+                            s.push_str("$^{-}$");
+                        } else {
+                            s.push_str(&format!("$^{{{}-}}$", -a.charge));
+                        }
+                    }
+                    Some(s)
                 } else {
                     None
                 }
@@ -598,30 +841,144 @@ pub fn load_screening_library(path: &str, bond_len: f64) -> Result<Vec<Screening
             raw.push((title, rec.molecule));
         }
     } else {
-        for (i, line) in text.lines().enumerate() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') || t.to_ascii_lowercase().starts_with("smiles") {
-                continue;
-            }
-            let (smi, title) = if t.contains(',') {
-                let mut parts = t.splitn(2, ',');
-                let a = parts.next().unwrap_or("").trim().trim_matches('"');
-                let b = parts.next().unwrap_or("").trim().trim_matches('"');
-                // Support either "SMILES,Name" or "ID,SMILES"
-                if smiles_to_molecule(a).is_ok() {
-                    (a.to_string(), if b.is_empty() { format!("CMPD-{:03}", i + 1) } else { b.to_string() })
-                } else {
-                    (b.split(',').next().unwrap_or("").trim().trim_matches('"').to_string(), a.to_string())
+        let non_empty: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.starts_with('#'))
+            .collect();
+        let is_csv = low.ends_with(".csv")
+            || (!low.ends_with(".smi")
+                && !low.ends_with(".smiles")
+                && non_empty.iter().any(|l| l.contains(',')));
+
+        if is_csv {
+            let split_csv_row = |line: &str| -> Vec<String> {
+                let mut fields = Vec::new();
+                let mut cur = String::new();
+                let mut in_quotes = false;
+                let mut chars = line.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '"' {
+                        if in_quotes && chars.peek() == Some(&'"') {
+                            chars.next();
+                            cur.push('"');
+                        } else {
+                            in_quotes = !in_quotes;
+                        }
+                    } else if ch == ',' && !in_quotes {
+                        fields.push(cur.trim().to_string());
+                        cur.clear();
+                    } else {
+                        cur.push(ch);
+                    }
                 }
-            } else {
-                let mut parts = t.split_whitespace();
-                let a = parts.next().unwrap_or("");
-                let b = parts.next().unwrap_or("");
-                (a.to_string(), if b.is_empty() { format!("CMPD-{:03}", i + 1) } else { b.to_string() })
+                fields.push(cur.trim().to_string());
+                fields
             };
-            if let Ok(mut m) = smiles_to_molecule(&smi) {
-                clean_up_structure_preserving_stereo(&mut m, &[], bond_len);
-                raw.push((title, m));
+
+            let rows: Vec<Vec<String>> = non_empty.iter().map(|l| split_csv_row(l)).collect();
+            if !rows.is_empty() {
+                let is_smiles_header = |s: &str| -> bool {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "smiles" | "canonical_smiles" | "isomeric_smiles" | "smi" | "structure" | "mol_smiles"
+                    )
+                };
+                let is_name_header = |s: &str| -> bool {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "name" | "title" | "id" | "compound" | "compound_id" | "cid" | "mol_id"
+                    )
+                };
+
+                let (smi_col, name_col, start_row) =
+                    if let Some(sc) = rows[0].iter().position(|c| is_smiles_header(c)) {
+                        let nc = rows[0]
+                            .iter()
+                            .enumerate()
+                            .find(|&(ci, c)| ci != sc && is_name_header(c))
+                            .map(|(ci, _)| ci)
+                            .or_else(|| (0..rows[0].len()).find(|&ci| ci != sc));
+                        (sc, nc, 1usize)
+                    } else {
+                        let sample = &rows[..rows.len().min(64)];
+                        let max_cols = sample.iter().map(|r| r.len()).max().unwrap_or(0);
+                        let mut best_col = 0usize;
+                        let mut best_score = (0usize, 0usize, 0usize);
+                        for c in 0..max_cols {
+                            let mut valid = 0usize;
+                            let mut syntax_hits = 0usize;
+                            let mut total_atoms = 0usize;
+                            for r in sample {
+                                if let Some(cell) = r.get(c) {
+                                    if !cell.is_empty() {
+                                        if let Ok(mol) = smiles_to_molecule(cell) {
+                                            valid += 1;
+                                            if cell.chars().any(|ch| {
+                                                matches!(
+                                                    ch,
+                                                    '=' | '#' | '(' | ')' | '[' | ']' | '@' | '/' | '\\' | '.'
+                                                        | '1'..='9'
+                                                        | 'c' | 'n' | 'o' | 's' | 'p' | 'b'
+                                                )
+                                            }) {
+                                                syntax_hits += 1;
+                                            }
+                                            total_atoms += mol.atoms.len();
+                                        }
+                                    }
+                                }
+                            }
+                            let score = (valid, syntax_hits, total_atoms);
+                            if score > best_score {
+                                best_score = score;
+                                best_col = c;
+                            }
+                        }
+                        let nc = (0..max_cols).find(|&ci| ci != best_col);
+                        (best_col, nc, 0usize)
+                    };
+
+                for (idx, row) in rows.iter().enumerate().skip(start_row) {
+                    let smi = row.get(smi_col).map(|s| s.as_str()).unwrap_or("");
+                    if smi.is_empty() {
+                        continue;
+                    }
+                    let title = name_col
+                        .and_then(|c| row.get(c))
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("CMPD-{:03}", idx + 1 - start_row));
+                    if let Ok(mut m) = smiles_to_molecule(smi) {
+                        clean_up_structure_preserving_stereo(&mut m, &[], bond_len);
+                        raw.push((title, m));
+                    }
+                }
+            }
+        } else {
+            for (i, t) in non_empty.iter().enumerate() {
+                if t.to_ascii_lowercase().starts_with("smiles") {
+                    continue;
+                }
+                let (smi, title) = match t.split_once(char::is_whitespace) {
+                    Some((a, rest)) => {
+                        let name = rest.trim();
+                        (
+                            a.trim().to_string(),
+                            if name.is_empty() {
+                                format!("CMPD-{:03}", i + 1)
+                            } else {
+                                name.to_string()
+                            },
+                        )
+                    }
+                    None => (t.to_string(), format!("CMPD-{:03}", i + 1)),
+                };
+                if let Ok(mut m) = smiles_to_molecule(&smi) {
+                    clean_up_structure_preserving_stereo(&mut m, &[], bond_len);
+                    raw.push((title, m));
+                }
             }
         }
     }
@@ -1205,5 +1562,143 @@ mod tests {
     fn test_unesc_field_multibyte_after_percent() {
         assert_eq!(unesc_field("%€x"), "%€x");
         assert_eq!(unesc_field(&esc_field("a|b%c,€")), "a|b%c,€");
+    }
+
+    #[test]
+    fn test_si_monoisotopic_mh_boron() {
+        // Phenylboronic acid C6H7BO2: 10B peak (~122.06) is lighter than monoisotopic 11B [M+H]+ (~123.0612)
+        let pba = smiles_to_molecule("OB(O)c1ccccc1").unwrap();
+        let hrms = simulate_hrms(&pba, "[M+H]+");
+        let expected_mh = hrms.adducts.iter().find(|a| a.name == "[M+H]+").unwrap().mz;
+        assert!(expected_mh > 123.0, "expected monoisotopic 11B [M+H]+ > 123.0, got {expected_mh}");
+        let si = generate_si_experimental_block(&pba, "Phenylboronic acid", &[], "THF", 5.0, "rt", "1 h", 90.0);
+        let expected_str = format!("{expected_mh:.4}");
+        assert!(si.contains(&expected_str), "SI block should report monoisotopic [M+H]+ {expected_str}:\n{si}");
+    }
+
+    #[test]
+    fn test_reagent_amount_molarity_and_assay() {
+        let buli = LAB_REAGENTS.iter().find(|r| r.abbrev == "n-BuLi").unwrap();
+        let (mass_g, vol_ml) = compute_reagent_amount(buli, 10.0);
+        assert!((vol_ml.unwrap() - 4.0).abs() < 1e-9, "10 mmol of 2.5 M n-BuLi = 4.000 mL, got {vol_ml:?}");
+        assert!((mass_g - 0.6406).abs() < 1e-4, "active solute mass = 0.6406 g, got {mass_g}");
+
+        let nah = LAB_REAGENTS.iter().find(|r| r.abbrev == "NaH").unwrap();
+        let (nah_mass, nah_vol) = compute_reagent_amount(nah, 10.0);
+        assert!((nah_mass - 0.400).abs() < 1e-6 && nah_vol.is_none(), "60% NaH disp for 10 mmol = 0.400 g");
+
+        let mcpba = LAB_REAGENTS.iter().find(|r| r.abbrev == "mCPBA").unwrap();
+        let (mcpba_mass, mcpba_vol) = compute_reagent_amount(mcpba, 10.0);
+        assert!((mcpba_mass - 1.7257 / 0.77).abs() < 1e-4 && mcpba_vol.is_none());
+    }
+
+    #[test]
+    fn test_chemfig_scheme_partition_and_tikz_charges_escaping() {
+        let mut doc = InteractiveDocument::new_saved_seed("Rxn", crate::DocumentSettings::acs_document_1996());
+        let mol_a = smiles_to_molecule("CO").unwrap();
+        let mut mol_b = smiles_to_molecule("CCl").unwrap();
+        for a in &mut mol_b.atoms { a.x += 45.0; }
+        let mut mol_c = smiles_to_molecule("COC").unwrap();
+        for a in &mut mol_c.atoms { a.x += 170.0; }
+        doc.scene.molecules = vec![mol_a, mol_b, mol_c];
+        doc.scene.arrows.push(crate::SceneArrow {
+            id: 100,
+            tail: (80.0, 0.0),
+            head: (130.0, 0.0),
+            arrowhead_head: "Full".into(),
+            arrowhead_tail: None,
+            no_go: None,
+            dipole: false,
+        });
+        doc.scene.captions.push(crate::CaptionNode {
+            id: 101,
+            x: 105.0,
+            y: -14.0,
+            text: "Pd(PPh3)4".into(),
+            element: None,
+            generic_nickname: None,
+            warning: None,
+            justification: crate::LabelJustification::Center,
+        });
+        doc.scene.captions.push(crate::CaptionNode {
+            id: 102,
+            x: 105.0,
+            y: 14.0,
+            text: "THF, 60 C".into(),
+            element: None,
+            generic_nickname: None,
+            warning: None,
+            justification: crate::LabelJustification::Center,
+        });
+
+        let scheme = document_to_chemfig_scheme(&doc);
+        let plus_pos = scheme.find("\\+").expect("reactants separated by \\+");
+        let arrow_pos = scheme.find("\\arrow{->[Pd(PPh3)4][THF, 60 C]}").expect("arrow with attached captions");
+        assert!(plus_pos < arrow_pos, "A + B must precede arrow -> C:\n{scheme}");
+
+        // TikZ formal charges and TeX/chemfig metacharacter escaping
+        let mut ion = ChemMolecule::new();
+        let mut n_plus = ChemAtom::new(1, 7);
+        n_plus.charge = 1;
+        n_plus.x = 0.0;
+        let mut o_minus = ChemAtom::new(2, 8);
+        o_minus.charge = -1;
+        o_minus.x = 14.4;
+        let mut custom = ChemAtom::new(3, 6);
+        custom.x = 28.8;
+        custom.label = Some("R_1(Ph)%&#{}".into());
+        ion.add_atom(n_plus);
+        ion.add_atom(o_minus);
+        ion.add_atom(custom);
+        ion.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+        ion.add_bond(11, 1, 2, 1, BondDisplay::Solid);
+
+        let cf = molecule_to_chemfig(&ion);
+        assert!(cf.contains("R\\_1{(}Ph{)}\\%\\&\\#\\{\\}"), "{cf}");
+
+        let mut tdoc = InteractiveDocument::new_saved_seed("Ion", crate::DocumentSettings::acs_document_1996());
+        tdoc.scene.molecules.push(ion);
+        let tikz = document_to_tikz(&tdoc);
+        assert!(tikz.contains("$^{+}$") && tikz.contains("$^{-}$"), "{tikz}");
+        assert!(tikz.contains("R\\_1(Ph)\\%\\&\\#\\{\\}"), "{tikz}");
+    }
+
+    #[test]
+    fn test_load_screening_library_csv_pin_and_smi_multiword() {
+        let dir = std::env::temp_dir();
+        let csv_no_hdr = dir.join("chiralcraft_test_pin_no_hdr.csv");
+        std::fs::write(&csv_no_hdr, "PIN,c1ccccc1O\n").unwrap();
+        let recs1 = load_screening_library(csv_no_hdr.to_str().unwrap(), 14.4).unwrap();
+        let _ = std::fs::remove_file(&csv_no_hdr);
+        assert_eq!(recs1.len(), 1);
+        assert_eq!(recs1[0].title, "PIN");
+        assert_eq!(recs1[0].formula, "C6H6O");
+
+        let csv_with_hdr = dir.join("chiralcraft_test_pin_with_hdr.csv");
+        std::fs::write(&csv_with_hdr, "ID,SMILES\nPIN,c1ccccc1O\n").unwrap();
+        let recs2 = load_screening_library(csv_with_hdr.to_str().unwrap(), 14.4).unwrap();
+        let _ = std::fs::remove_file(&csv_with_hdr);
+        assert_eq!(recs2.len(), 1);
+        assert_eq!(recs2[0].title, "PIN");
+        assert_eq!(recs2[0].formula, "C6H6O");
+
+        let smi_path = dir.join("chiralcraft_test_multiword.smi");
+        std::fs::write(&smi_path, "c1ccccc1O Phenol Reagent Grade\n").unwrap();
+        let recs3 = load_screening_library(smi_path.to_str().unwrap(), 14.4).unwrap();
+        let _ = std::fs::remove_file(&smi_path);
+        assert_eq!(recs3.len(), 1);
+        assert_eq!(recs3[0].title, "Phenol Reagent Grade");
+    }
+
+    #[test]
+    fn test_energy_profile_dense_states_safe_connectors() {
+        let mut ep = EnergyProfile::starter(99, 0.0, 0.0);
+        ep.bbox = (0.0, 0.0, 120.0, 80.0);
+        ep.pathway_b.clear();
+        ep.pathway_a = (0..24)
+            .map(|i| EnergyState { label: format!("S{i}"), energy: (i % 5) as f64 * 4.0, is_ts: i % 2 == 1 })
+            .collect();
+        let svg = render_energy_profiles_svg(&[ep], "black");
+        assert!(!svg.contains("NaN") && svg.contains("<line "), "{svg}");
     }
 }

@@ -116,8 +116,8 @@ pub fn add_explicit_hydrogens_3d(mol: &ChemMolecule) -> ExplicitHResult {
         };
         let xh_len_pt = xh_len_ang * PT_PER_ANG;
 
-        let has_triple = adj[i].iter().any(|&(_, o)| o >= 3);
-        let has_double = adj[i].iter().any(|&(_, o)| o == 2) || arom.is_atom_aromatic(i);
+        let has_triple = adj[i].iter().any(|&(_, o)| matches!(o, 3 | 4));
+        let has_double = adj[i].iter().any(|&(_, o)| o == 2 || o == 6) || arom.is_atom_aromatic(i);
         let dirs: Vec<[f64; 3]> = adj[i]
             .iter()
             .filter_map(|&(nb, _)| {
@@ -334,9 +334,9 @@ fn cov_rad(z: i32) -> f64 {
 
 fn ideal_bond_len_ang(z1: i32, z2: i32, order: i32, arom: bool) -> f64 {
     let r0 = cov_rad(z1) + cov_rad(z2);
-    if arom {
+    if arom || order == 6 {
         r0 * 0.915
-    } else if order >= 3 {
+    } else if matches!(order, 3 | 4) {
         r0 * 0.79
     } else if order == 2 {
         r0 * 0.88
@@ -433,7 +433,7 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
             bonded[u][v] = true;
             bonded[v][u] = true;
             let r0 = ideal_bond_len_ang(mol.atoms[u].z, mol.atoms[v].z, b.order, arom.is_bond_aromatic(bi));
-            let kb = if b.order >= 2 { 520.0 } else { 320.0 };
+            let kb = if matches!(b.order, 2 | 3 | 4 | 6) { 520.0 } else { 320.0 };
             bonds_info.push((u, v, r0, kb));
         }
     }
@@ -444,9 +444,9 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
     let mut pair_13 = vec![vec![false; n]; n];
     for j in 0..n {
         let deg = adj[j].len();
-        let has_triple = adj[j].iter().any(|&(_, o)| o >= 3);
+        let has_triple = adj[j].iter().any(|&(_, o)| matches!(o, 3 | 4));
         let double_cnt = adj[j].iter().filter(|&&(_, o)| o == 2).count();
-        let has_double = double_cnt >= 1 || arom.is_atom_aromatic(j);
+        let has_double = double_cnt >= 1 || arom.is_atom_aromatic(j) || adj[j].iter().any(|&(_, o)| o == 6);
         let theta0 = if has_triple || (deg == 2 && double_cnt >= 2) {
             std::f64::consts::PI
         } else if deg >= 4 {
@@ -475,17 +475,44 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
     let cx = mol.atoms.iter().map(|a| a.x).sum::<f64>() / nf;
     let cy = mol.atoms.iter().map(|a| a.y).sum::<f64>() / nf;
     let cz = mol.atoms.iter().map(|a| a.z_coord).sum::<f64>() / nf;
-    let is_flat = mol.atoms.iter().all(|a| (a.z_coord - cz).abs() < 1e-3);
+    let heavy_count = mol.atoms.iter().filter(|a| a.z > 1).count();
+    let is_flat = if heavy_count > 0 {
+        let heavy_cz = mol.atoms.iter().filter(|a| a.z > 1).map(|a| a.z_coord).sum::<f64>()
+            / (heavy_count as f64);
+        mol.atoms
+            .iter()
+            .filter(|a| a.z > 1)
+            .all(|a| (a.z_coord - heavy_cz).abs() < 1e-3)
+    } else {
+        mol.atoms.iter().all(|a| (a.z_coord - cz).abs() < 1e-3)
+    };
+    let mut heavy_dz = vec![0.0_f64; n];
+    if is_flat {
+        for (i, a) in mol.atoms.iter().enumerate() {
+            if (heavy_count == 0 || a.z > 1)
+                && !arom.is_atom_aromatic(i)
+                && !adj[i].iter().any(|&(_, o)| matches!(o, 2 | 3 | 4 | 6))
+            {
+                heavy_dz[i] = if i % 2 == 0 { 0.32 } else { -0.32 };
+            }
+        }
+    }
     let mut pos: Vec<[f64; 3]> = mol
         .atoms
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            let z_init = if is_flat && !arom.is_atom_aromatic(i) && !adj[i].iter().any(|&(_, o)| o >= 2) {
-                if i % 2 == 0 { 0.32 } else { -0.32 }
+            let dz = if heavy_dz[i] != 0.0 {
+                heavy_dz[i]
+            } else if is_flat && a.z == 1 {
+                adj[i]
+                    .iter()
+                    .find_map(|&(nb, _)| (heavy_dz[nb] != 0.0).then_some(heavy_dz[nb]))
+                    .unwrap_or(0.0)
             } else {
-                (a.z_coord - cz) / PT_PER_ANG
+                0.0
             };
+            let z_init = (a.z_coord - cz) / PT_PER_ANG + dz;
             [(a.x - cx) / PT_PER_ANG, (a.y - cy) / PT_PER_ANG, z_init]
         })
         .collect();
@@ -702,5 +729,62 @@ mod tests {
                 assert!((0.85..=1.25).contains(&d), "X-H distance out of range: {d:.3} Å");
             }
         }
+    }
+
+    #[test]
+    fn test_dative_and_aromatic_bond_orders_not_treated_as_triple() {
+        // Order 5 (dative) must use single-bond length, not triple-bond 0.79x
+        let r_nb_single = ideal_bond_len_ang(7, 5, 1, false);
+        let r_nb_dative = ideal_bond_len_ang(7, 5, 5, false);
+        assert!((r_nb_dative - r_nb_single).abs() < 1e-9, "Dative bond should use single-bond r0");
+
+        // Order 6 (aromatic) must use aromatic ~0.915x length, not triple-bond 0.79x
+        let r_cc_arom = ideal_bond_len_ang(6, 6, 6, false);
+        assert!((r_cc_arom - (cov_rad(6) * 2.0 * 0.915)).abs() < 1e-9);
+
+        // Benzene drawn with order == 6 aromatic bonds must relax to ~1.39 Å and ~120° angles (not 180° linear)
+        let mut benz = ChemMolecule::new();
+        for i in 0..6 {
+            let ang = (i as f64) * std::f64::consts::TAU / 6.0;
+            let mut c = ChemAtom::new(i as u32 + 1, 6);
+            c.x = 14.4 * ang.cos();
+            c.y = 14.4 * ang.sin();
+            benz.add_atom(c);
+        }
+        for i in 0..6 {
+            benz.add_bond(10 + i as u32, i, (i + 1) % 6, 6, BondDisplay::Solid);
+        }
+        let (opt, _) = optimize_geometry_3d(&benz, 180);
+        let d01 = measure_distance_angstrom(&opt, 0, 1).unwrap();
+        let a012 = measure_angle_deg(&opt, 0, 1, 2).unwrap();
+        assert!((d01 - 1.39).abs() < 0.08, "Aromatic C:C should relax to ~1.39 Å, got {d01:.3}");
+        assert!((a012 - 120.0).abs() < 5.0, "Aromatic C:C:C angle should stay ~120°, got {a012:.1}°");
+    }
+
+    #[test]
+    fn test_flat_sp3_ring_with_symmetric_explicit_h_puckers_heavy_atoms() {
+        // Flat 2D cyclohexane (all 6 C at z = 0)
+        let mut cyc = ChemMolecule::new();
+        for i in 0..6 {
+            let ang = (i as f64) * std::f64::consts::TAU / 6.0;
+            let mut c = ChemAtom::new(i as u32 + 1, 6);
+            c.x = 14.4 * ang.cos();
+            c.y = 14.4 * ang.sin();
+            cyc.add_atom(c);
+        }
+        for i in 0..6 {
+            cyc.add_bond(10 + i as u32, i, (i + 1) % 6, 1, BondDisplay::Solid);
+        }
+        // Adding explicit H creates symmetric ±z H coordinates while heavy C ring stays flat at z = 0
+        let with_h = add_explicit_hydrogens_3d(&cyc);
+        assert_eq!(with_h.added_h_count, 12);
+        let (opt, _) = optimize_geometry_3d(&with_h.molecule, 200);
+        let min_cz = opt.atoms[0..6].iter().map(|a| a.z_coord).fold(f64::INFINITY, f64::min);
+        let max_cz = opt.atoms[0..6].iter().map(|a| a.z_coord).fold(f64::NEG_INFINITY, f64::max);
+        let spread_ang = (max_cz - min_cz) / PT_PER_ANG;
+        assert!(
+            spread_ang > 0.15,
+            "Cyclohexane heavy carbon ring must pucker out of plane despite symmetric explicit H, got spread {spread_ang:.3} Å"
+        );
     }
 }

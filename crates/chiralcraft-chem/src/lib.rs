@@ -157,6 +157,22 @@ pub fn get_element_exact_mass(z: i32) -> CsRealNum {
             best = iso;
         }
     }
+    if best.abundance() <= 0.0 {
+        let aw = elem.atomic_weight();
+        if aw > 0.0 {
+            let mut closest = &isos[0];
+            let mut best_diff = (closest.mass() - aw).abs();
+            for iso in &isos[1..] {
+                let diff = (iso.mass() - aw).abs();
+                if diff < best_diff {
+                    best_diff = diff;
+                    closest = iso;
+                }
+            }
+            return CsRealNum::new(closest.mass(), 0.0);
+        }
+        return CsRealNum::new(aw, 0.0);
+    }
     CsRealNum::new(best.mass(), 0.0)
 }
 
@@ -463,6 +479,7 @@ impl CsFormulaProperties {
         }
 
         let mut sym_to_emit = key.symbol.as_str();
+        let mut isotope_prefix: Option<i32> = None;
         let mut needs_paren = false;
 
         // 6. Explicit isotope substitution (0x180477b10-0x180477b95)
@@ -470,7 +487,19 @@ impl CsFormulaProperties {
             if let Some(iso) = get_isotope(key.z, key.isotope) {
                 if !iso.symbol.is_empty() {
                     sym_to_emit = iso.symbol;
-                } else if flag_b2 == 0 {
+                } else {
+                    isotope_prefix = Some(key.isotope);
+                    if flag_b2 == 0 {
+                        if let Some(last_ch) = out.chars().last() {
+                            if !last_ch.is_whitespace() && !matches!(last_ch, '(' | '[' | '{') {
+                                needs_paren = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                isotope_prefix = Some(key.isotope);
+                if flag_b2 == 0 {
                     if let Some(last_ch) = out.chars().last() {
                         if !last_ch.is_whitespace() && !matches!(last_ch, '(' | '[' | '{') {
                             needs_paren = true;
@@ -482,6 +511,9 @@ impl CsFormulaProperties {
 
         if needs_paren {
             out.push('(');
+        }
+        if let Some(mass_num) = isotope_prefix {
+            out.push_str(&mass_num.to_string());
         }
         out.push_str(sym_to_emit);
         if needs_paren {
@@ -1057,8 +1089,6 @@ impl CcVal {
                         eff_chg == 1 && req_base == 0
                     } else if is_alkaline_earth(z) {
                         (eff_chg == 1 || eff_chg == 2) && (eff_chg + req_base == 2)
-                    } else if is_halogen(z) {
-                        eff_chg == 1 && req_base < 3
                     } else {
                         false
                     };
@@ -1179,7 +1209,10 @@ impl CcVal {
         // 4. IdentifyTacitDativeBonds (0x1802029d0) for double-bonded hypervalent pnictogens/chalcogens
         for i in 0..n {
             let z = mol.atoms[i].z;
-            let eligible = is_pnictogen_or_b(z) || is_metal_or_metalloid(z) || matches!(z, 6 | 14);
+            let eligible = is_pnictogen_or_b(z)
+                || is_chalcogen_like(z)
+                || is_metal_or_metalloid(z)
+                || matches!(z, 6 | 14);
             if !eligible {
                 continue;
             }
@@ -1270,7 +1303,8 @@ impl CcAromaticityInfo {
         let nbrs = mol.neighbors(atom_idx);
 
         let mut in_ring_active = 0usize;
-        let mut ring_dbl_or_arom = 0usize;
+        let mut ring_dbl = 0usize;
+        let mut ring_arom = 0usize;
         let mut exo_dbl_hetero = 0usize;
         let mut has_triple = false;
 
@@ -1281,8 +1315,10 @@ impl CcAromaticityInfo {
             }
             if active_bonds.contains(&bi) {
                 in_ring_active += 1;
-                if ord == 2 || ord == 6 {
-                    ring_dbl_or_arom += 1;
+                if ord == 2 {
+                    ring_dbl += 1;
+                } else if ord == 6 {
+                    ring_arom += 1;
                 }
             } else if ord == 2 && matches!(mol.atoms[nbr].z, 7 | 8 | 16) {
                 exo_dbl_hetero += 1;
@@ -1291,12 +1327,13 @@ impl CcAromaticityInfo {
         if in_ring_active < 2 || has_triple || rad != 0 {
             return None;
         }
+        let ring_dbl_or_arom = ring_dbl + ring_arom;
         let total_deg = nbrs.len() + (val.implicit_h(atom_idx) as usize);
 
         match z {
             // Case 0: Boron (B=5)
             5 => {
-                if chg == 0 && total_deg <= 3 && ring_dbl_or_arom == 0 {
+                if chg == 0 && total_deg <= 3 && ring_dbl == 0 {
                     Some(0)
                 } else if chg == -1 && ring_dbl_or_arom >= 1 {
                     Some(1)
@@ -1308,11 +1345,11 @@ impl CcAromaticityInfo {
             6 | 14 | 32 => {
                 if ring_dbl_or_arom >= 1 && chg == 0 && exo_dbl_hetero == 0 {
                     Some(1)
-                } else if exo_dbl_hetero >= 1 && chg == 0 {
+                } else if exo_dbl_hetero >= 1 && chg == 0 && ring_dbl == 0 {
                     Some(0)
-                } else if chg == 1 && total_deg <= 3 && ring_dbl_or_arom == 0 {
+                } else if chg == 1 && total_deg <= 3 && ring_dbl == 0 {
                     Some(0)
-                } else if chg == -1 && total_deg <= 3 && ring_dbl_or_arom == 0 {
+                } else if chg == -1 && total_deg <= 3 && ring_dbl == 0 {
                     Some(2)
                 } else {
                     None
@@ -1320,9 +1357,21 @@ impl CcAromaticityInfo {
             }
             // Case 2 & 5: Pnictogens (N=7, P=15, As=33, Sb=51, Bi=83)
             7 | 15 | 33 | 51 | 83 => {
-                if ring_dbl_or_arom >= 1 && (chg == 0 || chg == 1) && exo_dbl_hetero == 0 {
+                if exo_dbl_hetero != 0 {
+                    None
+                } else if chg == 1 && ring_dbl_or_arom >= 1 {
                     Some(1)
-                } else if chg == 0 && ring_dbl_or_arom == 0 && total_deg <= 3 && exo_dbl_hetero == 0 {
+                } else if chg == 0 && ring_dbl >= 1 {
+                    Some(1)
+                } else if chg == 0 && ring_arom >= 1 {
+                    if total_deg == 3 {
+                        Some(2)
+                    } else if total_deg <= 2 {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else if chg == 0 && ring_dbl_or_arom == 0 && total_deg <= 3 {
                     Some(2)
                 } else {
                     None
@@ -1332,7 +1381,7 @@ impl CcAromaticityInfo {
             8 | 16 | 34 | 52 | 84 => {
                 if chg == 1 && ring_dbl_or_arom >= 1 {
                     Some(1)
-                } else if chg == 0 && ring_dbl_or_arom == 0 && total_deg <= 2 {
+                } else if chg == 0 && ring_dbl == 0 && total_deg <= 2 {
                     Some(2)
                 } else {
                     None
@@ -1381,18 +1430,25 @@ impl CcAromaticityInfo {
         let cycles = find_simple_cycles_subset(mol, &active_bonds, 18);
         for (cycle_atoms, cycle_bonds) in cycles {
             let all_explicit_arom = cycle_bonds.iter().all(|&bi| mol.bonds[bi].order == 6);
+            let has_pi_bond = cycle_bonds
+                .iter()
+                .any(|&bi| matches!(mol.bonds[bi].order, 2 | 6));
+            let mut has_empty_orbital_acceptor = false;
             let mut pi_electrons = 0usize;
             let mut valid = true;
 
             for &ai in &cycle_atoms {
                 if let Some(cap) = Self::atom_pi_capacity(mol, &val, ai, &active_bonds) {
+                    if cap == 0 {
+                        has_empty_orbital_acceptor = true;
+                    }
                     pi_electrons += cap;
                 } else {
                     valid = false;
                     break;
                 }
             }
-            if !valid {
+            if !valid || (!has_pi_bond && !has_empty_orbital_acceptor) {
                 continue;
             }
 
@@ -1501,6 +1557,17 @@ fn find_simple_cycles_subset(
 /// Converts `order == 6` delocalized aromatic bonds into valid alternating single (`1`) / double (`2`)
 /// Kekulé bonds (analogous to `CoreChemistryCommon::ccKekulize`), returning `true` if a valid matching exists.
 pub fn kekulize_aromatic_bonds(mol: &mut ChemMolecule) -> bool {
+    kekulize_aromatic_bonds_excluding(mol, None)
+}
+
+/// Converts `order == 6` delocalized aromatic bonds into valid alternating single (`1`) / double (`2`)
+/// Kekulé bonds while preventing `forbidden_double_bond` from being assigned `order == 2`
+/// (it stays in the aromatic adjacency graph so its endpoints retain normal double-bond requirements,
+/// and ends up as `order == 1` in any matching).
+pub fn kekulize_aromatic_bonds_excluding(
+    mol: &mut ChemMolecule,
+    forbidden_double_bond: Option<usize>,
+) -> bool {
     let arom_edges: Vec<usize> = mol
         .bonds
         .iter()
@@ -1582,6 +1649,7 @@ pub fn kekulize_aromatic_bonds(mol: &mut ChemMolecule) -> bool {
         nodes: &[usize],
         adj: &[Vec<(usize, usize)>],
         needs_double: &[bool],
+        forbidden_double_bond: Option<usize>,
         covered: &mut [bool],
         matched_double: &mut [bool],
         steps: &mut usize,
@@ -1599,11 +1667,20 @@ pub fn kekulize_aromatic_bonds(mol: &mut ChemMolecule) -> bool {
         }
         let u = nodes[p];
         for &(v, bi) in &adj[u] {
-            if needs_double[v] && !covered[v] {
+            if Some(bi) != forbidden_double_bond && needs_double[v] && !covered[v] {
                 covered[u] = true;
                 covered[v] = true;
                 matched_double[bi] = true;
-                if backtrack(p + 1, nodes, adj, needs_double, covered, matched_double, steps) {
+                if backtrack(
+                    p + 1,
+                    nodes,
+                    adj,
+                    needs_double,
+                    forbidden_double_bond,
+                    covered,
+                    matched_double,
+                    steps,
+                ) {
                     return true;
                 }
                 matched_double[bi] = false;
@@ -1614,7 +1691,16 @@ pub fn kekulize_aromatic_bonds(mol: &mut ChemMolecule) -> bool {
         false
     }
 
-    if !backtrack(0, &nodes, &adj, &needs_double, &mut covered, &mut matched_double, &mut steps) {
+    if !backtrack(
+        0,
+        &nodes,
+        &adj,
+        &needs_double,
+        forbidden_double_bond,
+        &mut covered,
+        &mut matched_double,
+        &mut steps,
+    ) {
         return false;
     }
     for &bi in &arom_edges {
@@ -1687,6 +1773,26 @@ pub fn calc_tetrahedral_subs(mol: &ChemMolecule, atom_idx: usize) -> Tetrahedral
 pub fn analyze_tetrahedral_in_3d(mol: &ChemMolecule, atom_idx: usize, invert: bool) -> Option<u8> {
     if !mol.has_3d_coords {
         return None;
+    }
+    let ca = mol.atoms.get(atom_idx)?;
+    let nbrs = mol.neighbors(atom_idx);
+    if nbrs.len() < 3 || nbrs.len() > 4 {
+        return None;
+    }
+    let has_multiple_bond = nbrs
+        .iter()
+        .any(|&(_, bi)| matches!(mol.bonds[bi].order, 2 | 3 | 4 | 6));
+    if ca.z == 6 && has_multiple_bond {
+        return None;
+    }
+    if nbrs.len() == 3 && has_multiple_bond {
+        let chg = ca.clamped_charge();
+        let has_lone_pair = (matches!(ca.z, 16 | 34 | 52) && chg == 0)
+            || (matches!(ca.z, 15 | 33 | 51) && chg == -1);
+        let has_imp_h = CcVal::compute(mol).implicit_h(atom_idx) >= 1;
+        if !has_lone_pair && !has_imp_h {
+            return None;
+        }
     }
     let subs = calc_tetrahedral_subs(mol, atom_idx);
     if subs.subs[2] == -1 {
@@ -1770,8 +1876,12 @@ pub fn analyze_tetrahedral_in_3d(mol: &ChemMolecule, atom_idx: usize, invert: bo
 /// Evaluates 2D coordinates `(x, y)` and wedge/hash bond displays (`WedgeBegin`/`WedgeEnd`,
 /// `WedgedHashBegin`/`WedgedHashEnd`, `Hash`, `Bold`, `Wavy`) around `atom_idx`.
 pub fn analyze_tetrahedral_in_2d(mol: &ChemMolecule, atom_idx: usize) -> Option<u8> {
-    let ca = &mol.atoms[atom_idx];
-    if ca.z == 6 && mol.neighbors(atom_idx).iter().any(|&(_, bi)| mol.bonds[bi].order >= 2) {
+    let ca = mol.atoms.get(atom_idx)?;
+    let nbrs = mol.neighbors(atom_idx);
+    if nbrs.len() < 3 || nbrs.len() > 4 {
+        return None;
+    }
+    if ca.z == 6 && nbrs.iter().any(|&(_, bi)| mol.bonds[bi].order >= 2) {
         return None;
     }
     let subs = calc_tetrahedral_subs(mol, atom_idx);
@@ -2045,23 +2155,38 @@ pub fn cip_adjust_stereo_code_for_atom(code: u8, group_type: u32) -> u8 {
 }
 
 #[inline]
-fn effective_cip_isotope(atom: &ChemAtom) -> i32 {
-    if atom.isotope != 0 {
-        atom.isotope
-    } else if atom.z == 225 {
-        2
-    } else if atom.z == 226 {
-        3
-    } else if (1..=118).contains(&atom.z) {
-        let m = get_element_exact_mass(atom.z).val;
-        if m > 0.0 {
-            m.round() as i32
-        } else {
-            1
-        }
+fn scaled_atomic_mass(mass: f64) -> i64 {
+    if mass.is_finite() && mass > 0.0 {
+        (mass * 1_000_000.0).round() as i64
     } else {
-        1
+        0
     }
+}
+
+#[inline]
+fn effective_cip_mass_scaled_for(z: i32, isotope: i32) -> i64 {
+    let (eff_z, eff_iso) = if z == 225 {
+        (1, if isotope != 0 { isotope } else { 2 })
+    } else if z == 226 {
+        (1, if isotope != 0 { isotope } else { 3 })
+    } else {
+        (z, isotope)
+    };
+    if eff_iso != 0 {
+        let m = get_isotope(eff_z, eff_iso)
+            .map(|iso| iso.mass())
+            .unwrap_or(eff_iso as f64);
+        scaled_atomic_mass(m)
+    } else if let Some(elem) = get_element(eff_z) {
+        scaled_atomic_mass(elem.atomic_weight())
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn effective_cip_mass_scaled(atom: &ChemAtom) -> i64 {
+    effective_cip_mass_scaled_for(atom.z, atom.isotope)
 }
 
 #[inline]
@@ -2077,38 +2202,45 @@ fn effective_cip_z(atom: &ChemAtom) -> i32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CipNode {
     z: i32,
-    iso: i32,
+    mass_scaled: i64,
     children: Vec<CipNode>,
 }
 
 impl CipNode {
-    fn spheres(&self) -> (Vec<Vec<i32>>, Vec<Vec<i32>>) {
-        let mut z_spheres = Vec::new();
-        let mut iso_spheres = Vec::new();
+    fn spheres(&self) -> (Vec<Vec<Vec<i32>>>, Vec<Vec<Vec<i64>>>) {
+        let mut z_spheres = vec![vec![vec![self.z]]];
+        let mut mass_spheres = vec![vec![vec![self.mass_scaled]]];
         let mut frontier: Vec<&CipNode> = vec![self];
         while !frontier.is_empty() {
-            let zs: Vec<i32> = frontier.iter().map(|n| n.z).collect();
-            let isos: Vec<i32> = frontier.iter().map(|n| n.iso).collect();
-            z_spheres.push(zs);
-            iso_spheres.push(isos);
+            let mut z_groups: Vec<Vec<i32>> = Vec::with_capacity(frontier.len());
+            let mut mass_groups: Vec<Vec<i64>> = Vec::with_capacity(frontier.len());
             let mut next = Vec::new();
-            for n in frontier {
-                for ch in &n.children {
+            for parent in &frontier {
+                let zs: Vec<i32> = parent.children.iter().map(|ch| ch.z).collect();
+                let ms: Vec<i64> = parent.children.iter().map(|ch| ch.mass_scaled).collect();
+                z_groups.push(zs);
+                mass_groups.push(ms);
+                for ch in &parent.children {
                     next.push(ch);
                 }
             }
+            if next.is_empty() {
+                break;
+            }
+            z_spheres.push(z_groups);
+            mass_spheres.push(mass_groups);
             frontier = next;
         }
-        (z_spheres, iso_spheres)
+        (z_spheres, mass_spheres)
     }
 }
 
 impl Ord for CipNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let (az, aiso) = self.spheres();
-        let (bz, biso) = other.spheres();
+        let (az, amass) = self.spheres();
+        let (bz, bmass) = other.spheres();
         match az.cmp(&bz) {
-            std::cmp::Ordering::Equal => aiso.cmp(&biso),
+            std::cmp::Ordering::Equal => amass.cmp(&bmass),
             ord => ord,
         }
     }
@@ -2130,14 +2262,14 @@ fn build_cip_digraph(
     budget: &mut usize,
 ) -> CipNode {
     let Some(a) = mol.atoms.get(curr_atom) else {
-        return CipNode { z: 0, iso: 0, children: Vec::new() };
+        return CipNode { z: 0, mass_scaled: 0, children: Vec::new() };
     };
     let z = effective_cip_z(a);
-    let iso = effective_cip_isotope(a);
+    let mass_scaled = effective_cip_mass_scaled(a);
     if max_depth == 0 || *budget == 0 || visited.contains(&curr_atom) {
         return CipNode {
             z,
-            iso,
+            mass_scaled,
             children: Vec::new(),
         };
     }
@@ -2157,7 +2289,7 @@ fn build_cip_digraph(
                 for _ in 1..incoming_bond_order {
                     children.push(CipNode {
                         z: effective_cip_z(pa),
-                        iso: effective_cip_isotope(pa),
+                        mass_scaled: effective_cip_mass_scaled(pa),
                         children: Vec::new(),
                     });
                 }
@@ -2181,7 +2313,7 @@ fn build_cip_digraph(
             for _ in 0..ord {
                 children.push(CipNode {
                     z: effective_cip_z(na),
-                    iso: effective_cip_isotope(na),
+                    mass_scaled: effective_cip_mass_scaled(na),
                     children: Vec::new(),
                 });
             }
@@ -2192,22 +2324,23 @@ fn build_cip_digraph(
             for _ in 1..ord {
                 children.push(CipNode {
                     z: effective_cip_z(na),
-                    iso: effective_cip_isotope(na),
+                    mass_scaled: effective_cip_mass_scaled(na),
                     children: Vec::new(),
                 });
             }
         }
     }
+    let imp_h_mass = effective_cip_mass_scaled_for(1, 0);
     for _ in 0..val.implicit_h(curr_atom) {
         children.push(CipNode {
             z: 1,
-            iso: 1,
+            mass_scaled: imp_h_mass,
             children: Vec::new(),
         });
     }
     children.sort_by(|x, y| y.cmp(x));
     visited.pop();
-    CipNode { z, iso, children }
+    CipNode { z, mass_scaled, children }
 }
 
 fn build_ligand_digraph(
@@ -2218,9 +2351,16 @@ fn build_ligand_digraph(
     max_depth: usize,
 ) -> CipNode {
     if sub_idx < 0 || (sub_idx as usize) >= mol.atoms.len() {
+        if val.implicit_h(center_atom) >= 1 {
+            return CipNode {
+                z: 1,
+                mass_scaled: effective_cip_mass_scaled_for(1, 0),
+                children: Vec::new(),
+            };
+        }
         return CipNode {
-            z: 1,
-            iso: 1,
+            z: 0,
+            mass_scaled: 0,
             children: Vec::new(),
         };
     }
@@ -2300,7 +2440,12 @@ fn compute_tetrahedral_cip_code_with_val(mol: &ChemMolecule, val: &CcVal, atom_i
                 let is_non_self = neighbors.iter().filter(|&&(n, _)| n != atom_idx).count();
                 if cur != start || is_non_self >= 2 {
                     // Check local parity/stereo on neighbor stereocenters
-                    let code = analyze_tetrahedral_in_2d(mol, cur).unwrap_or(0);
+                    let code = if mol.has_3d_coords {
+                        analyze_tetrahedral_in_3d(mol, cur, false)
+                    } else {
+                        analyze_tetrahedral_in_2d(mol, cur)
+                    }
+                    .unwrap_or(0);
                     if code != 0 {
                         // Rank direct neighbors without full recursion to avoid cycles
                         let cur_subs = calc_tetrahedral_subs(mol, cur);
@@ -2436,8 +2581,26 @@ fn compute_double_bond_cip_code_with_val(mol: &ChemMolecule, val: &CcVal, bond_i
         let n0 = build_ligand_digraph(mol, val, db_atom, nbrs[0] as i32, 16);
         let n1 = if nbrs.len() == 2 {
             build_ligand_digraph(mol, val, db_atom, nbrs[1] as i32, 16)
+        } else if val.implicit_h(db_atom) >= 1 {
+            CipNode {
+                z: 1,
+                mass_scaled: effective_cip_mass_scaled_for(1, 0),
+                children: Vec::new(),
+            }
         } else {
-            build_ligand_digraph(mol, val, db_atom, -1, 16)
+            let db_a = &mol.atoms[db_atom];
+            let chg = db_a.clamped_charge();
+            let has_lone_pair = (matches!(db_a.z, 7 | 15 | 33) && chg <= 0)
+                || (matches!(db_a.z, 8 | 16) && chg == 1);
+            if has_lone_pair {
+                CipNode {
+                    z: 0,
+                    mass_scaled: 0,
+                    children: Vec::new(),
+                }
+            } else {
+                return None;
+            }
         };
         let high_idx = match n0.cmp(&n1) {
             std::cmp::Ordering::Greater => 0,
@@ -2445,8 +2608,18 @@ fn compute_double_bond_cip_code_with_val(mol: &ChemMolecule, val: &CcVal, bond_i
             std::cmp::Ordering::Equal => return None,
         };
         if high_idx == 1 && nbrs.len() == 1 {
-            // Implicit H outranked the explicit substituent (cannot happen for Z >= 2, only if explicit is H with lower iso)
-            return None;
+            // Implicit H outranked the explicit substituent (e.g. explicit 1H vs implicit natural H)
+            let exp_atom = &mol.atoms[nbrs[0]];
+            let c = &mol.atoms[db_atom];
+            let o = &mol.atoms[other_db];
+            let v_bond = [o.x - c.x, -(o.y - c.y), o.z_coord - c.z_coord];
+            let v_sub = [exp_atom.x - c.x, -(exp_atom.y - c.y), exp_atom.z_coord - c.z_coord];
+            let cross = [
+                -(v_bond[1] * v_sub[2] - v_bond[2] * v_sub[1]),
+                -(v_bond[2] * v_sub[0] - v_bond[0] * v_sub[2]),
+                -(v_bond[0] * v_sub[1] - v_bond[1] * v_sub[0]),
+            ];
+            return Some((nbrs[0], cross));
         }
         let high_atom = &mol.atoms[nbrs[high_idx]];
         let c = &mol.atoms[db_atom];
@@ -2561,37 +2734,51 @@ pub fn compute_axial_allene_cip(mol: &ChemMolecule, center_idx: usize) -> Option
         let e = &mol.atoms[end];
         if let Some((nbr, bi)) = sub {
             let s = &mol.atoms[nbr];
-            let dx = s.x - e.x;
-            let dy = -(s.y - e.y);
-            let dz_3d = s.z_coord - e.z_coord;
-            let len_xy = (dx * dx + dy * dy).sqrt();
-            if len_xy <= 1e-10 && dz_3d.abs() <= 1e-10 {
-                return None;
-            }
-            let bz = bond_z_at_end(end, bi);
-            let z = if mol.has_3d_coords {
+            if mol.has_3d_coords {
                 has_stereo = true;
-                dz_3d
+                let dx = s.x - e.x;
+                let dy = s.y - e.y;
+                let dz = s.z_coord - e.z_coord;
+                let len3 = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len3 <= 1e-10 {
+                    return None;
+                }
+                Some([dx / len3, dy / len3, dz / len3])
             } else {
+                let dx = s.x - e.x;
+                let dy = -(s.y - e.y);
+                let len_xy = (dx * dx + dy * dy).sqrt();
+                if len_xy <= 1e-10 {
+                    return None;
+                }
+                let bz = bond_z_at_end(end, bi);
                 if bz.abs() > 0.0 {
                     has_stereo = true;
                 }
-                bz
-            };
-            if len_xy > 1e-10 {
-                Some([dx / len_xy, dy / len_xy, z])
-            } else {
-                Some([0.0, 0.0, z])
+                Some([dx / len_xy, dy / len_xy, bz])
             }
         } else {
             let (nbr, bi) = fallback_other?;
             let s = &mol.atoms[nbr];
-            let dx = s.x - e.x;
-            let dy = -(s.y - e.y);
-            let len_xy = (dx * dx + dy * dy).sqrt().max(1e-10);
-            let bz = bond_z_at_end(end, bi);
-            let z = if mol.has_3d_coords { -(s.z_coord - e.z_coord) } else { -bz };
-            Some([-dx / len_xy, -dy / len_xy, z])
+            if mol.has_3d_coords {
+                let dx = s.x - e.x;
+                let dy = s.y - e.y;
+                let dz = s.z_coord - e.z_coord;
+                let len3 = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len3 <= 1e-10 {
+                    return None;
+                }
+                Some([-dx / len3, -dy / len3, -dz / len3])
+            } else {
+                let dx = s.x - e.x;
+                let dy = -(s.y - e.y);
+                let len_xy = (dx * dx + dy * dy).sqrt();
+                if len_xy <= 1e-10 {
+                    return None;
+                }
+                let bz = bond_z_at_end(end, bi);
+                Some([-dx / len_xy, -dy / len_xy, -bz])
+            }
         }
     };
 
@@ -2605,7 +2792,11 @@ pub fn compute_axial_allene_cip(mol: &ChemMolecule, center_idx: usize) -> Option
 
     let ea = &mol.atoms[end_a];
     let eb = &mol.atoms[end_b];
-    let u = [eb.x - ea.x, -(eb.y - ea.y), if mol.has_3d_coords { eb.z_coord - ea.z_coord } else { 0.0 }];
+    let u = if mol.has_3d_coords {
+        [eb.x - ea.x, eb.y - ea.y, eb.z_coord - ea.z_coord]
+    } else {
+        [eb.x - ea.x, -(eb.y - ea.y), 0.0]
+    };
     let u_len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
     if u_len <= 1e-10 {
         return None;
@@ -3447,5 +3638,295 @@ mod tests {
         assert_eq!(compute_medchem_report(&cyc).rotatable_bonds, 0);
         assert!(compute_microspecies_at_ph(&acoh, -20.0).net_charge.is_finite());
         assert!(compute_microspecies_at_ph(&acoh, 40.0).net_charge.is_finite());
+    }
+
+    #[test]
+    fn test_wave1_kekulize_excluding_aromaticity_and_cip_fixes() {
+        // #2: kekulize_aromatic_bonds_excluding keeps excluded bond as single while endpoints remain matched
+        let make_arom_benzene = || {
+            let mut m = ChemMolecule::new();
+            for i in 0..6u32 {
+                m.add_atom(ChemAtom::new(i + 1, 6));
+            }
+            for i in 0..6usize {
+                m.add_bond((i + 1) as u32, i, (i + 1) % 6, 6, BondDisplay::Solid);
+            }
+            m
+        };
+        let mut bz0 = make_arom_benzene();
+        assert!(kekulize_aromatic_bonds_excluding(&mut bz0, Some(0)));
+        assert_eq!(bz0.bonds[0].order, 1);
+        assert_eq!(bz0.bonds.iter().filter(|b| b.order == 2).count(), 3);
+        assert_eq!(bz0.bonds[1].order, 2);
+        assert_eq!(bz0.bonds[3].order, 2);
+        assert_eq!(bz0.bonds[5].order, 2);
+
+        let mut bz1 = make_arom_benzene();
+        assert!(kekulize_aromatic_bonds_excluding(&mut bz1, Some(1)));
+        assert_eq!(bz1.bonds[1].order, 1);
+        assert_eq!(bz1.bonds[0].order, 2);
+        assert_eq!(bz1.bonds[2].order, 2);
+        assert_eq!(bz1.bonds[4].order, 2);
+
+        // #3: dekekulized (order == 6) heterocycles, ions, borazine are aromatic; saturated heteroatom rings are not
+        let make_ring = |zs: &[i32], order: i32| {
+            let mut m = ChemMolecule::new();
+            for (i, &z) in zs.iter().enumerate() {
+                m.add_atom(ChemAtom::new((i + 1) as u32, z));
+            }
+            for i in 0..zs.len() {
+                m.add_bond((i + 1) as u32, i, (i + 1) % zs.len(), order, BondDisplay::Solid);
+            }
+            m
+        };
+        // Dekekulized furan & thiophene
+        for hetero in [8, 16] {
+            let m = make_ring(&[hetero, 6, 6, 6, 6], 6);
+            let arom = CcAromaticityInfo::perceive(&m);
+            assert_eq!(arom.aromatic_atoms.len(), 5, "dekekulized hetero z={hetero} must be aromatic");
+            assert_eq!(arom.aromatic_bonds.len(), 5);
+        }
+        // Dekekulized pyrrole & imidazole
+        let mut pyr = make_ring(&[7, 6, 6, 6, 6], 6);
+        pyr.atoms[0].explicit_num_hydrogens = Some(1);
+        assert_eq!(CcAromaticityInfo::perceive(&pyr).aromatic_atoms.len(), 5);
+
+        let mut imi = make_ring(&[6, 7, 6, 7, 6], 6);
+        imi.atoms[1].explicit_num_hydrogens = Some(1);
+        assert_eq!(CcAromaticityInfo::perceive(&imi).aromatic_atoms.len(), 5);
+
+        // Dekekulized Cp- & tropylium+
+        let mut cp_minus = make_ring(&[6, 6, 6, 6, 6], 6);
+        cp_minus.atoms[0].charge = -1;
+        assert_eq!(CcAromaticityInfo::perceive(&cp_minus).aromatic_atoms.len(), 5);
+
+        let mut trop = make_ring(&[6, 6, 6, 6, 6, 6, 6], 6);
+        trop.atoms[0].charge = 1;
+        assert_eq!(CcAromaticityInfo::perceive(&trop).aromatic_atoms.len(), 7);
+
+        // Borazine (both single-bonded and dekekulized) has empty-orbital B acceptors -> aromatic
+        let bor_single = make_ring(&[5, 7, 5, 7, 5, 7], 1);
+        assert_eq!(CcAromaticityInfo::perceive(&bor_single).aromatic_atoms.len(), 6);
+        let mut bor_arom = make_ring(&[5, 7, 5, 7, 5, 7], 6);
+        for &ni in &[1usize, 3, 5] {
+            bor_arom.atoms[ni].explicit_num_hydrogens = Some(1);
+        }
+        assert_eq!(CcAromaticityInfo::perceive(&bor_arom).aromatic_atoms.len(), 6);
+
+        // Saturated single-bonded heteroatom rings (triaziridine, cyclic ozone, S6) must be rejected
+        for ring in [
+            make_ring(&[7, 7, 7], 1),
+            make_ring(&[8, 8, 8], 1),
+            make_ring(&[16, 16, 16, 16, 16, 16], 1),
+        ] {
+            let arom = CcAromaticityInfo::perceive(&ring);
+            assert!(arom.aromatic_bonds.is_empty(), "saturated heteroatom ring must not be aromatic");
+            assert!(arom.antiaromatic_bonds.is_empty(), "saturated heteroatom ring must not be antiaromatic");
+        }
+
+        // #7: CipNode per-parent grouping prevents lower-ranking parent's children leaking into higher parent
+        let leaf = |z: i32| CipNode {
+            z,
+            mass_scaled: effective_cip_mass_scaled_for(z, 0),
+            children: Vec::new(),
+        };
+        let node_a = CipNode {
+            z: 6,
+            mass_scaled: effective_cip_mass_scaled_for(6, 0),
+            children: vec![
+                leaf(8), // O with 0 children
+                CipNode {
+                    z: 6,
+                    mass_scaled: effective_cip_mass_scaled_for(6, 0),
+                    children: vec![leaf(17), leaf(1), leaf(1)], // CH2Cl
+                },
+                leaf(1),
+            ],
+        };
+        let node_b = CipNode {
+            z: 6,
+            mass_scaled: effective_cip_mass_scaled_for(6, 0),
+            children: vec![
+                CipNode {
+                    z: 8,
+                    mass_scaled: effective_cip_mass_scaled_for(8, 0),
+                    children: vec![leaf(1)], // OH
+                },
+                CipNode {
+                    z: 6,
+                    mass_scaled: effective_cip_mass_scaled_for(6, 0),
+                    children: vec![leaf(1), leaf(1), leaf(1)], // CH3
+                },
+                leaf(1),
+            ],
+        };
+        assert_eq!(node_a.cmp(&node_b), std::cmp::Ordering::Less);
+
+        // #8: bent allene =C= has no implicit H or lone pair -> must NOT get E/Z; explicit-H imine DOES get E/Z
+        let mut bent_allene = ChemMolecule::new();
+        for (id, z, x, y) in [
+            (1, 6, -14.4, 0.0),
+            (2, 6, 0.0, 5.0), // bent central =C=
+            (3, 6, 14.4, 0.0),
+            (4, 17, -21.6, -12.47),
+            (5, 9, -21.6, 12.47),
+            (6, 53, 21.6, -12.47),
+            (7, 35, 21.6, 12.47),
+        ] {
+            let mut a = ChemAtom::new(id, z);
+            a.x = x;
+            a.y = y;
+            bent_allene.add_atom(a);
+        }
+        let b_db1 = bent_allene.add_bond(10, 0, 1, 2, BondDisplay::Solid);
+        let b_db2 = bent_allene.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+        bent_allene.add_bond(12, 0, 3, 1, BondDisplay::Solid);
+        bent_allene.add_bond(13, 0, 4, 1, BondDisplay::Solid);
+        bent_allene.add_bond(14, 2, 5, 1, BondDisplay::Solid);
+        bent_allene.add_bond(15, 2, 6, 1, BondDisplay::Solid);
+        assert_eq!(compute_double_bond_cip_code(&bent_allene, b_db1), 0);
+        assert_eq!(compute_double_bond_cip_code(&bent_allene, b_db2), 0);
+
+        // Explicit-H imine: CH3-CH=N-H uses lone pair on N so H > lone pair resolves Z vs E
+        for (h_y, expected) in [(-12.47_f64, 11u8), (12.47_f64, 10u8)] {
+            let mut imine = ChemMolecule::new();
+            for (id, z, x, y) in [
+                (1, 6, -12.47, 7.2),
+                (2, 6, 0.0, 0.0),
+                (3, 7, 14.4, 0.0),
+                (4, 1, 21.6, h_y),
+            ] {
+                let mut a = ChemAtom::new(id, z);
+                a.x = x;
+                a.y = y;
+                imine.add_atom(a);
+            }
+            imine.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+            let db = imine.add_bond(2, 1, 2, 2, BondDisplay::Solid);
+            imine.add_bond(3, 2, 3, 1, BondDisplay::Solid);
+            assert_eq!(compute_double_bond_cip_code(&imine, db), expected);
+        }
+
+        // #9: 3D axial allene CIP uses right-handed 3D coords without negating Y and normalizes in 3D
+        let make_3d_allene = |i_x: f64| {
+            let mut m = ChemMolecule::new();
+            m.has_3d_coords = true;
+            for (id, z, x, y, zc) in [
+                (1, 6, 0.0, 0.0, 1.0),   // end_a (front)
+                (2, 6, 0.0, 0.0, 0.0),   // center
+                (3, 6, 0.0, 0.0, -1.0),  // end_b (back)
+                (4, 17, 0.0, 1.0, 1.5),  // Cl (high on front -> +y / 12 o'clock)
+                (5, 9, 0.0, -1.0, 1.5),  // F (low on front -> -y / 6 o'clock)
+                (6, 53, i_x, 0.0, -1.5), // I (high on back -> +x=3 o'clock -> P, -x=9 o'clock -> M)
+                (7, 35, -i_x, 0.0, -1.5),
+            ] {
+                let mut a = ChemAtom::new(id, z);
+                a.x = x;
+                a.y = y;
+                a.z_coord = zc;
+                m.add_atom(a);
+            }
+            m.add_bond(1, 0, 1, 2, BondDisplay::Solid);
+            m.add_bond(2, 1, 2, 2, BondDisplay::Solid);
+            m.add_bond(3, 0, 3, 1, BondDisplay::Solid);
+            m.add_bond(4, 0, 4, 1, BondDisplay::Solid);
+            m.add_bond(5, 2, 5, 1, BondDisplay::Solid);
+            m.add_bond(6, 2, 6, 1, BondDisplay::Solid);
+            m
+        };
+        assert_eq!(compute_axial_allene_cip(&make_3d_allene(1.0), 1), Some('P'));
+        assert_eq!(compute_axial_allene_cip(&make_3d_allene(-1.0), 1), Some('M'));
+
+        // #10a: reject >4-coordinate centers in both 2D and 3D
+        let mut p5 = ChemMolecule::new();
+        let mut pc = ChemAtom::new(1, 15);
+        pc.x = 0.0; pc.y = 0.0; pc.z_coord = 0.0;
+        p5.add_atom(pc);
+        for (i, (x, y, zc)) in [
+            (1.0, 0.0, 0.0),
+            (-0.5, 0.866, 0.0),
+            (-0.5, -0.866, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut a = ChemAtom::new((i + 2) as u32, 17);
+            a.x = *x; a.y = *y; a.z_coord = *zc;
+            p5.add_atom(a);
+            let disp = if i == 0 { BondDisplay::WedgeBegin } else { BondDisplay::Solid };
+            p5.add_bond((i + 1) as u32, 0, i + 1, 1, disp);
+        }
+        assert_eq!(analyze_tetrahedral_in_2d(&p5, 0), None);
+        p5.has_3d_coords = true;
+        assert_eq!(analyze_tetrahedral_in_3d(&p5, 0, false), None);
+
+        // #10b: reject puckered 3-coordinate sp2 carbon in 3D
+        let mut sp2_3d = ChemMolecule::new();
+        sp2_3d.has_3d_coords = true;
+        for (id, z, x, y, zc) in [
+            (1, 6, 0.0, 0.0, 0.3),
+            (2, 8, 1.0, 0.0, 0.0),
+            (3, 17, -0.5, 0.866, 0.0),
+            (4, 9, -0.5, -0.866, 0.0),
+        ] {
+            let mut a = ChemAtom::new(id, z);
+            a.x = x; a.y = y; a.z_coord = zc;
+            sp2_3d.add_atom(a);
+        }
+        sp2_3d.add_bond(1, 0, 1, 2, BondDisplay::Solid);
+        sp2_3d.add_bond(2, 0, 2, 1, BondDisplay::Solid);
+        sp2_3d.add_bond(3, 0, 3, 1, BondDisplay::Solid);
+        assert_eq!(analyze_tetrahedral_in_3d(&sp2_3d, 0, false), None);
+
+        // #10c: 3D pseudoasymmetric center resolves r/s via 3D sub_stereo_signature (no 2D wedges)
+        let mut pseudo_3d = ChemMolecule::new();
+        pseudo_3d.has_3d_coords = true;
+        for (id, z, x, y, zc) in [
+            (1, 6, -1.0, -1.0, 0.0),  // 0: C1
+            (2, 6, 0.0, 0.0, 0.0),    // 1: C2 (pseudoasymmetric)
+            (3, 6, 1.0, -1.0, 0.0),   // 2: C3 (mirror of C1)
+            (4, 35, -2.0, -1.0, 1.0), // 3: Br on C1
+            (5, 9, -2.0, -2.0, -1.0), // 4: F on C1
+            (6, 17, 0.0, 1.0, 1.0),   // 5: Cl on C2
+            (7, 35, 2.0, -1.0, 1.0),  // 6: Br on C3
+            (8, 9, 2.0, -2.0, -1.0),  // 7: F on C3
+        ] {
+            let mut a = ChemAtom::new(id, z);
+            a.x = x; a.y = y; a.z_coord = zc;
+            pseudo_3d.add_atom(a);
+        }
+        pseudo_3d.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(2, 1, 2, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(3, 0, 3, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(4, 0, 4, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(5, 1, 5, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(6, 2, 6, 1, BondDisplay::Solid);
+        pseudo_3d.add_bond(7, 2, 7, 1, BondDisplay::Solid);
+        let p_c1 = compute_tetrahedral_cip_code(&pseudo_3d, 0);
+        let p_c3 = compute_tetrahedral_cip_code(&pseudo_3d, 2);
+        assert!(p_c1 != p_c3 && (p_c1 == 2 || p_c1 == 3) && (p_c3 == 2 || p_c3 == 3));
+        let p_c2 = compute_tetrahedral_cip_code(&pseudo_3d, 1);
+        assert!(p_c2 == 4 || p_c2 == 5, "3D pseudoasymmetric center must be r/s (4/5), got {p_c2}");
+
+        // #10d: CIP Rule 2 compares exact isotope mass vs standard atomic weight (79Br < natural Br < 81Br)
+        let mut br_m = ChemMolecule::new();
+        let mut bc = ChemAtom::new(1, 6); bc.x = 0.0; bc.y = 0.0;
+        let mut bf = ChemAtom::new(2, 9); bf.x = 0.0; bf.y = 14.4;
+        let mut br79 = ChemAtom::new(3, 35); br79.x = 14.4; br79.y = 0.0; br79.isotope = 79;
+        let mut br_nat = ChemAtom::new(4, 35); br_nat.x = -14.4; br_nat.y = 0.0; // natural Br (~79.904)
+        for a in [bc, bf, br79, br_nat] { br_m.add_atom(a); }
+        br_m.add_bond(1, 0, 1, 1, BondDisplay::WedgeBegin);
+        br_m.add_bond(2, 0, 2, 1, BondDisplay::Solid);
+        br_m.add_bond(3, 0, 3, 1, BondDisplay::Solid);
+        let mut br_m81 = br_m.clone();
+        br_m81.atoms[2].isotope = 81;
+        let c79 = compute_tetrahedral_cip_code(&br_m, 0);
+        let c81 = compute_tetrahedral_cip_code(&br_m81, 0);
+        assert!(
+            matches!((c79, c81), (2, 3) | (3, 2)),
+            "79Br (< natural Br) and 81Br (> natural Br) must give opposite CIP codes: ({c79}, {c81})"
+        );
     }
 }

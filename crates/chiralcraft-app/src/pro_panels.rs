@@ -36,6 +36,7 @@ pub enum ProPanelAction {
     InsertGelPlate,
     SetRingFill(Option<Color32>),
     SetHighlightColor(Option<Color32>),
+    RefreshStoichiometry,
     ExportStoichiometryCsv(String),
 }
 
@@ -193,6 +194,31 @@ pub fn show_nmr_window(
     act
 }
 
+/// Appends a HELM monomer symbol to `seq_buf`, expanding purely uppercase
+/// 1-letter runs into hyphen-separated tokens only when transitioning to
+/// hyphenated notation, and never splitting mixed-case monomers like `Aib` or `dA`.
+pub fn append_helm_monomer(seq_buf: &mut String, sym: &str) {
+    if sym.is_empty() {
+        return;
+    }
+    let sym_needs_sep = sym.len() > 1 || !sym.chars().all(|c| c.is_ascii_uppercase());
+    let buf_all_upper = seq_buf.chars().all(|c| c.is_ascii_uppercase());
+    if !seq_buf.is_empty() && (sym_needs_sep || seq_buf.contains('-') || !buf_all_upper) {
+        if !seq_buf.ends_with('-') {
+            if !seq_buf.contains('-') && seq_buf.len() > 1 && buf_all_upper {
+                let expanded: String = seq_buf
+                    .chars()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                *seq_buf = expanded;
+            }
+            seq_buf.push('-');
+        }
+    }
+    seq_buf.push_str(sym);
+}
+
 /// Floating `HELM Monomers` Biopolymer Toolbar (`View > Show HELM Monomer Toolbar`).
 pub fn show_helm_monomer_window(
     ctx: &egui::Context,
@@ -241,20 +267,7 @@ pub fn show_helm_monomer_window(
                                     symbol: entry.symbol.clone(),
                                 };
                             } else {
-                                if entry.symbol.len() > 1 || seq_buf.contains('-') {
-                                    if !seq_buf.is_empty() && !seq_buf.ends_with('-') {
-                                        if !seq_buf.contains('-') && seq_buf.chars().all(|c| c.is_ascii_alphabetic()) {
-                                            let expanded: String = seq_buf
-                                                .chars()
-                                                .map(|c| c.to_string())
-                                                .collect::<Vec<_>>()
-                                                .join("-");
-                                            *seq_buf = expanded;
-                                        }
-                                        seq_buf.push('-');
-                                    }
-                                }
-                                seq_buf.push_str(&entry.symbol);
+                                append_helm_monomer(seq_buf, &entry.symbol);
                             }
                         }
                     }
@@ -404,6 +417,9 @@ pub fn show_stoichiometry_window(
                     for r in rows.iter_mut() {
                         r.recalculate(*base_mmol);
                     }
+                }
+                if ui.button("Refresh from Canvas").clicked() {
+                    act = ProPanelAction::RefreshStoichiometry;
                 }
             });
             ui.separator();
@@ -750,4 +766,47 @@ pub fn show_diff_compare_window(
             }
         });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_append_helm_monomer_preserves_mixed_case_and_expands_1letter_only() {
+        // Pure 1-letter uppercase stays compact until a multi-char monomer is appended
+        let mut s = String::new();
+        append_helm_monomer(&mut s, "A");
+        append_helm_monomer(&mut s, "G");
+        assert_eq!(s, "AG");
+        append_helm_monomer(&mut s, "Aib");
+        assert_eq!(s, "A-G-Aib");
+        append_helm_monomer(&mut s, "K");
+        assert_eq!(s, "A-G-Aib-K");
+
+        // Starting with a mixed-case multi-character monomer must NEVER split it into A-i-b
+        let mut m = String::new();
+        append_helm_monomer(&mut m, "Aib");
+        assert_eq!(m, "Aib");
+        append_helm_monomer(&mut m, "G");
+        assert_eq!(m, "Aib-G");
+        append_helm_monomer(&mut m, "dA");
+        assert_eq!(m, "Aib-G-dA");
+
+        // Multi-character mixed-case followed by another multi-character monomer
+        let mut dna = String::new();
+        append_helm_monomer(&mut dna, "dA");
+        append_helm_monomer(&mut dna, "dC");
+        assert_eq!(dna, "dA-dC");
+
+        // Single uppercase followed by multi-character monomer adds separator without redundant split
+        let mut single = "A".to_string();
+        append_helm_monomer(&mut single, "Aib");
+        assert_eq!(single, "A-Aib");
+
+        // Trailing hyphen does not double-insert
+        let mut trailing = "A-".to_string();
+        append_helm_monomer(&mut trailing, "G");
+        assert_eq!(trailing, "A-G");
+    }
 }

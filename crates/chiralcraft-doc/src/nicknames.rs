@@ -192,6 +192,64 @@ impl NicknameTable {
         }
     }
 
+    /// Dynamically composes `"NH<nick>"` (`N`), `"O<nick>"` (`O`), or `"S<nick>"` (`S`) whenever
+    /// `<nick>` exists in `self.entries`, prepending the attaching heteroatom bonded to `<nick>`'s
+    /// attachment point at a clean 120° angle.
+    fn compose_prefixed_def(&self, name: &str) -> Option<NicknameDef> {
+        let (prefix_z, rest) = if let Some(r) = name.strip_prefix("NH") {
+            (7, r)
+        } else if let Some(r) = name.strip_prefix('O') {
+            (8, r)
+        } else if let Some(r) = name.strip_prefix('S') {
+            (16, r)
+        } else {
+            return None;
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let base = self.entries.get(rest)?;
+        if base.fragment.atoms.is_empty() {
+            return None;
+        }
+        let mut frag = base.fragment.clone();
+        let base_attach = base.attach_atom_idx.min(frag.atoms.len() - 1);
+        let (ax, ay) = (frag.atoms[base_attach].x, frag.atoms[base_attach].y);
+        let (adx, ady) = if base.attach_dx.hypot(base.attach_dy) > 1e-3 {
+            (base.attach_dx, base.attach_dy)
+        } else {
+            (-14.4, 0.0)
+        };
+        let next_aid = frag.atoms.iter().map(|a| a.id).max().unwrap_or(0).saturating_add(1);
+        let next_bid = frag.bonds.iter().map(|b| b.id).max().unwrap_or(0).saturating_add(1);
+        let mut linker = ChemAtom::new(next_aid, prefix_z);
+        linker.x = ax + adx;
+        linker.y = ay + ady;
+        let linker_idx = frag.atoms.len();
+        frag.atoms.push(linker);
+        frag.bonds.push(ChemBond {
+            id: next_bid,
+            begin_atom: linker_idx,
+            end_atom: base_attach,
+            order: 1,
+            display: BondDisplay::Solid,
+            visible: true,
+            ignore_warnings: false,
+        });
+        // Rotate (adx, ady) by +60° so the Parent—X—Base bond angle is 120°.
+        let cos60 = 0.5;
+        let sin60 = 3.0_f64.sqrt() * 0.5;
+        let new_dx = adx * cos60 - ady * sin60;
+        let new_dy = adx * sin60 + ady * cos60;
+        Some(NicknameDef {
+            name: name.to_string(),
+            fragment: frag,
+            attach_atom_idx: linker_idx,
+            attach_dx: new_dx,
+            attach_dy: new_dy,
+        })
+    }
+
     /// Real graph-splicing `Structure > Expand Label` (`P17`, `P31`, `P35c`):
     /// Replaces `atom_idx` in `mol` with the nickname's full chemical graph, oriented along
     /// the incident parent bond vector and scaled to `target_bond_len` (default `14.40 pt`).
@@ -213,36 +271,14 @@ impl NicknameTable {
                 other => other,
             })
             .collect();
-        let canonical = match normalized.as_str() {
-            "O2N" => "NO2",
-            "MeO" => "OMe",
-            "EtO" => "OEt",
-            "iPrO" => "OiPr",
-            "tBuO" => "OtBu",
-            "AcO" => "OAc",
-            "PhO" => "OPh",
-            "BnO" => "OBn",
-            "TBSO" => "OTBS",
-            "TMSO" => "OTMS",
-            "TsO" => "OTs",
-            "MsO" => "OMs",
-            "TfO" => "OTf",
-            "F3C" => "CF3",
-            "Cl3C" => "CCl3",
-            "NC" => "CN",
-            "HO2C" => "CO2H",
-            "MeO2C" => "CO2Me",
-            "EtO2C" => "CO2Et",
-            "BocHN" => "NHBoc",
-            "CbzHN" => "NHCbz",
-            "FmocHN" => "NHFmoc",
-            "AcHN" => "NHAc",
-            "MeHN" => "NHMe",
-            "Me2N" => "NMe2",
-            "Et2N" => "NEt2",
-            "O2S" => "SO2",
-            other => other,
-        };
+        let canonical = crate::resolve_reverse_abbreviation(normalized.as_str())
+            .map(|(canon, _)| canon)
+            .unwrap_or_else(|| match normalized.as_str() {
+                "TMSO" => "OTMS",
+                "MeHN" => "NHMe",
+                "O2S" => "SO2",
+                other => other,
+            });
         let owned_fallback;
         let def: &NicknameDef = if let Some(d) = self
             .entries
@@ -251,7 +287,9 @@ impl NicknameTable {
             .or_else(|| self.entries.get(canonical))
         {
             d
-        } else if let Some(fb) = builtin_functional_group_def(canonical) {
+        } else if let Some(fb) = builtin_functional_group_def(canonical)
+            .or_else(|| self.compose_prefixed_def(canonical))
+        {
             owned_fallback = fb;
             &owned_fallback
         } else {
@@ -335,6 +373,9 @@ impl NicknameTable {
             a.charge = src.charge;
             a.isotope = src.isotope;
             a.radical = src.radical;
+            a.valence_override = src.valence_override;
+            a.explicit_num_hydrogens = src.explicit_num_hydrogens;
+            a.label = src.label.clone();
             a.x = target_x + rx;
             a.y = target_y + ry;
             idx_map[i] = mol.atoms.len();
@@ -381,17 +422,15 @@ impl NicknameTable {
             return false;
         };
 
-        // Restore anchor atom as the contracted nickname placeholder
+        // Restore anchor atom as the contracted nickname placeholder, keeping its
+        // current coordinates (in case the molecule moved) and attachment element `a.z`.
         {
             let a = &mut mol.atoms[anchor_old_idx];
-            a.z = 6;
             a.charge = 0;
             a.isotope = 0;
             a.radical = 0;
             a.valence_override = None;
             a.explicit_num_hydrogens = None;
-            a.x = res.anchor_x;
-            a.y = res.anchor_y;
             a.label = Some(res.name.clone());
         }
 
@@ -537,6 +576,67 @@ fn builtin_functional_group_def(name: &str) -> Option<NicknameDef> {
             add_b(&mut m, n, m1, 1);
             add_b(&mut m, n, m2, 1);
         }
+        "NEt2" => {
+            let n = add_a(&mut m, 7, 0, 0.0, 0.0);
+            let c1 = add_a(&mut m, 6, 0, c30, -s30);
+            let c2 = add_a(&mut m, 6, 0, c30, -s30 - l);
+            let c3 = add_a(&mut m, 6, 0, c30, s30);
+            let c4 = add_a(&mut m, 6, 0, c30, s30 + l);
+            add_b(&mut m, n, c1, 1);
+            add_b(&mut m, c1, c2, 1);
+            add_b(&mut m, n, c3, 1);
+            add_b(&mut m, c3, c4, 1);
+        }
+        "NHMe" => {
+            let n = add_a(&mut m, 7, 0, 0.0, 0.0);
+            let me = add_a(&mut m, 6, 0, c30, -s30);
+            add_b(&mut m, n, me, 1);
+        }
+        "OCF3" => {
+            let o = add_a(&mut m, 8, 0, 0.0, 0.0);
+            let c = add_a(&mut m, 6, 0, c30, -s30);
+            let f1 = add_a(&mut m, 9, 0, c30, -s30 - l);
+            let f2 = add_a(&mut m, 9, 0, c30 + l, -s30);
+            let f3 = add_a(&mut m, 9, 0, 2.0 * c30, 0.0);
+            add_b(&mut m, o, c, 1);
+            add_b(&mut m, c, f1, 1);
+            add_b(&mut m, c, f2, 1);
+            add_b(&mut m, c, f3, 1);
+        }
+        "CHO" => {
+            let c = add_a(&mut m, 6, 0, 0.0, 0.0);
+            let o = add_a(&mut m, 8, 0, c30, -s30);
+            add_b(&mut m, c, o, 2);
+        }
+        "CONH2" => {
+            let c = add_a(&mut m, 6, 0, 0.0, 0.0);
+            let o = add_a(&mut m, 8, 0, c30, -s30);
+            let n = add_a(&mut m, 7, 0, c30, s30);
+            add_b(&mut m, c, o, 2);
+            add_b(&mut m, c, n, 1);
+        }
+        "CO2tBu" => {
+            let c = add_a(&mut m, 6, 0, 0.0, 0.0);
+            let o1 = add_a(&mut m, 8, 0, c30, -s30);
+            let o2 = add_a(&mut m, 8, 0, c30, s30);
+            let ct = add_a(&mut m, 6, 0, 2.0 * c30, 0.0);
+            let m1 = add_a(&mut m, 6, 0, 2.0 * c30 + l, 0.0);
+            let m2 = add_a(&mut m, 6, 0, 2.0 * c30, -l);
+            let m3 = add_a(&mut m, 6, 0, 2.0 * c30, l);
+            add_b(&mut m, c, o1, 2);
+            add_b(&mut m, c, o2, 1);
+            add_b(&mut m, o2, ct, 1);
+            add_b(&mut m, ct, m1, 1);
+            add_b(&mut m, ct, m2, 1);
+            add_b(&mut m, ct, m3, 1);
+        }
+        "SO2" => {
+            let s = add_a(&mut m, 16, 0, 0.0, 0.0);
+            let o1 = add_a(&mut m, 8, 0, c30, -s30);
+            let o2 = add_a(&mut m, 8, 0, c30, s30);
+            add_b(&mut m, s, o1, 2);
+            add_b(&mut m, s, o2, 2);
+        }
         _ => return None,
     }
     Some(NicknameDef {
@@ -576,5 +676,91 @@ mod tests {
         assert_eq!(mol.atoms.len(), 2);
         assert_eq!(mol.atoms[1].label.as_deref(), Some("OMe"));
         assert_eq!(mol.atoms[1].explicit_num_hydrogens, None);
+    }
+
+    #[test]
+    fn test_expand_prefixed_reversed_and_moved_contraction() {
+        let mk_attached = |lbl: &str| {
+            let mut mol = ChemMolecule::new();
+            let mut c = ChemAtom::new(1, 6);
+            c.x = 0.0;
+            mol.add_atom(c);
+            let mut lab = ChemAtom::new(2, 6);
+            lab.x = 14.4;
+            lab.label = Some(lbl.to_string());
+            mol.add_atom(lab);
+            mol.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+            mol
+        };
+        let table = NicknameTable::with_factory_defaults();
+        let mut nid = 100u32;
+
+        // OTs / TsO dynamic O-prefix composition
+        let mut m_ots = mk_attached("TsO");
+        let res_ots = table
+            .expand_label_at_atom(&mut m_ots, 1, "TsO", 14.4, &mut nid)
+            .expect("TsO must expand via O + Ts");
+        assert_eq!(m_ots.atoms[1].z, 8, "OTs attachment atom must be O");
+        assert_eq!(m_ots.atoms.len(), 1 + 11, "parent C + O + 10-atom Ts");
+
+        // Move expanded molecule before contracting: anchor must stay at moved coords and keep Z=8
+        for a in &mut m_ots.atoms {
+            a.x += 80.0;
+            a.y += 45.0;
+        }
+        assert!(NicknameTable::contract_residue_group(&mut m_ots, &res_ots));
+        assert_eq!(m_ots.atoms.len(), 2);
+        assert_eq!(m_ots.atoms[1].z, 8, "contraction must preserve attachment element");
+        assert!((m_ots.atoms[1].x - 94.4).abs() < 1e-6 && (m_ots.atoms[1].y - 45.0).abs() < 1e-6);
+
+        // BocHN -> NHBoc dynamic NH-prefix composition
+        let mut m_boc = mk_attached("BocHN");
+        table
+            .expand_label_at_atom(&mut m_boc, 1, "BocHN", 14.4, &mut nid)
+            .expect("BocHN must expand via NH + Boc");
+        assert_eq!(m_boc.atoms[1].z, 7, "NHBoc attachment atom must be N");
+        assert!(m_boc.atoms.len() > 3);
+
+        // Me₃Si -> TMS via resolve_reverse_abbreviation
+        let mut m_tms = mk_attached("Me₃Si");
+        table
+            .expand_label_at_atom(&mut m_tms, 1, "Me₃Si", 14.4, &mut nid)
+            .expect("Me₃Si must resolve to TMS");
+        assert_eq!(m_tms.atoms[1].z, 14, "TMS attachment atom must be Si");
+        assert_eq!(m_tms.atoms.len(), 5, "parent C + Si + 3 Me");
+
+        // Newly added small groups
+        for grp in ["NEt2", "NHMe", "OCF3", "CHO", "CONH2", "CO2tBu", "SO2"] {
+            let mut m = mk_attached(grp);
+            assert!(
+                table.expand_label_at_atom(&mut m, 1, grp, 14.4, &mut nid).is_some(),
+                "{grp} must expand"
+            );
+        }
+
+        // Custom nickname non-anchor atoms preserve valence_override, explicit_num_hydrogens, and label
+        let mut custom_table = NicknameTable::with_factory_defaults();
+        let mut frag = ChemMolecule::new();
+        let mut a0 = ChemAtom::new(1, 6);
+        a0.x = 0.0;
+        let mut a1 = ChemAtom::new(2, 15);
+        a1.x = 14.4;
+        a1.valence_override = Some(5);
+        a1.explicit_num_hydrogens = Some(1);
+        a1.label = Some("P*".to_string());
+        frag.add_atom(a0);
+        frag.add_atom(a1);
+        frag.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        custom_table
+            .define_nickname("MyP", frag, 0, true, true)
+            .expect("define custom nickname");
+        let mut m_cust = mk_attached("MyP");
+        custom_table
+            .expand_label_at_atom(&mut m_cust, 1, "MyP", 14.4, &mut nid)
+            .expect("MyP expands");
+        assert_eq!(m_cust.atoms.len(), 3);
+        assert_eq!(m_cust.atoms[2].valence_override, Some(5));
+        assert_eq!(m_cust.atoms[2].explicit_num_hydrogens, Some(1));
+        assert_eq!(m_cust.atoms[2].label.as_deref(), Some("P*"));
     }
 }

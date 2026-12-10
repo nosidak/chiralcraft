@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chiralcraft_chem::{compute_analysis_report, BondDisplay, ChemAtom, ChemBond, ChemMolecule};
+use chiralcraft_chem::{compute_analysis_report, BondDisplay, ChemAtom, ChemMolecule};
 
 use crate::{DocumentScene, SceneArrow};
 
@@ -62,11 +62,7 @@ impl StoichiometryRow {
 
 /// Builds a live Reaction Stoichiometry Grid from the molecules & reaction arrow in `scene`.
 pub fn build_stoichiometry_rows(scene: &DocumentScene, base_mmol: f64) -> Vec<StoichiometryRow> {
-    let split_x = scene
-        .arrows
-        .first()
-        .map(|a| 0.5 * (a.tail.0 + a.head.0))
-        .unwrap_or(f64::INFINITY);
+    let arrow = scene.arrows.first();
     let mut rows = Vec::new();
     let mut r_idx = 1usize;
     let mut p_idx = 1usize;
@@ -74,8 +70,22 @@ pub fn build_stoichiometry_rows(scene: &DocumentScene, base_mmol: f64) -> Vec<St
         if mol.atoms.is_empty() {
             continue;
         }
-        let cx = mol.atoms.iter().map(|a| a.x).sum::<f64>() / (mol.atoms.len() as f64);
-        let is_product = split_x.is_finite() && cx > split_x;
+        let n_atoms = mol.atoms.len() as f64;
+        let cx = mol.atoms.iter().map(|a| a.x).sum::<f64>() / n_atoms;
+        let cy = mol.atoms.iter().map(|a| a.y).sum::<f64>() / n_atoms;
+        let is_product = arrow
+            .map(|a| {
+                let mx = 0.5 * (a.tail.0 + a.head.0);
+                let my = 0.5 * (a.tail.1 + a.head.1);
+                let proj = (cx - mx) * (a.head.0 - a.tail.0) + (cy - my) * (a.head.1 - a.tail.1);
+                let signed = if a.arrowhead_head == "Retrosynthetic" {
+                    -proj
+                } else {
+                    proj
+                };
+                signed > 0.0
+            })
+            .unwrap_or(false);
         let rep = compute_analysis_report(mol);
         let (role, label) = if is_product {
             let l = format!("Product {p_idx}");
@@ -147,6 +157,209 @@ impl SceneGelPlate {
             ],
         }
     }
+}
+
+fn esc_gel_field(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('|', "%7C")
+        .replace(';', "%3B")
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn unesc_gel_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match s.get(i..i + 3).unwrap_or("") {
+                "%25" => { out.push('%'); i += 3; continue; }
+                "%7C" => { out.push('|'); i += 3; continue; }
+                "%3B" => { out.push(';'); i += 3; continue; }
+                "%3A" => { out.push(':'); i += 3; continue; }
+                "%2C" => { out.push(','); i += 3; continue; }
+                "%0D" => { out.push('\r'); i += 3; continue; }
+                "%0A" => { out.push('\n'); i += 3; continue; }
+                _ => {}
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_tag_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr_name}=\"");
+    let mut pos = 0usize;
+    while let Some(rel) = tag[pos..].find(&needle) {
+        let start = pos + rel;
+        let preceded_by_ws = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let val_start = start + needle.len();
+        if preceded_by_ws {
+            let val_end = tag[val_start..].find('"')? + val_start;
+            return Some(&tag[val_start..val_end]);
+        }
+        pos = val_start;
+    }
+    None
+}
+
+/// Serializes `SceneGelPlate` entries into a CDXML `<objecttag Name="ChiralCraftGelPlate" Value="..."/>`
+/// preserving plate IDs, bounding boxes, lane names, and migration band positions.
+pub fn serialize_gel_plates_cdxml(plates: &[SceneGelPlate]) -> String {
+    if plates.is_empty() {
+        return String::new();
+    }
+    let mut raw = String::new();
+    for gp in plates {
+        let lanes_enc: Vec<String> = gp
+            .lanes
+            .iter()
+            .map(|l| {
+                let bands_s: Vec<String> = l.bands.iter().map(|b| format!("{b:.4}")).collect();
+                format!("{}:{}", esc_gel_field(&l.name), bands_s.join(","))
+            })
+            .collect();
+        raw.push_str(&format!(
+            "GP|{}|{:.4},{:.4},{:.4},{:.4}|{}\n",
+            gp.id,
+            gp.bbox.0,
+            gp.bbox.1,
+            gp.bbox.2,
+            gp.bbox.3,
+            lanes_enc.join(";")
+        ));
+    }
+    let b64 = chiralcraft_formats::base64_encode(raw.as_bytes());
+    format!("<objecttag id=\"990002\" Name=\"ChiralCraftGelPlate\" Value=\"{b64}\"/>")
+}
+
+/// Restores `SceneGelPlate` entries from `<objecttag Name="ChiralCraftGelPlate" Value="..."/>` tags in CDXML text.
+pub fn restore_gel_plates_from_cdxml(cdxml: &str) -> Vec<SceneGelPlate> {
+    let mut plates = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = cdxml[cursor..].find("<objecttag") {
+        let tag_start = cursor + rel;
+        let Some(end_rel) = cdxml[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &cdxml[tag_start..=tag_start + end_rel];
+        cursor = tag_start + end_rel + 1;
+
+        let name = extract_tag_attr(tag, "Name").or_else(|| extract_tag_attr(tag, "name"));
+        if name != Some("ChiralCraftGelPlate") {
+            continue;
+        }
+        let Some(b64) = extract_tag_attr(tag, "Value").or_else(|| extract_tag_attr(tag, "value")) else {
+            continue;
+        };
+        let Ok(bytes) = chiralcraft_formats::base64_decode(b64) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.first().copied() != Some("GP") || parts.len() < 4 {
+                continue;
+            }
+            let Ok(id) = parts[1].parse::<u32>() else {
+                continue;
+            };
+            let bb: Vec<f64> = parts[2].split(',').filter_map(|v| v.parse().ok()).collect();
+            if bb.len() != 4 {
+                continue;
+            }
+            let lanes: Vec<GelLane> = if parts[3].is_empty() {
+                Vec::new()
+            } else {
+                parts[3]
+                    .split(';')
+                    .filter_map(|entry| {
+                        let (raw_name, raw_bands) = entry.split_once(':')?;
+                        let bands = if raw_bands.is_empty() {
+                            Vec::new()
+                        } else {
+                            raw_bands.split(',').filter_map(|b| b.parse::<f64>().ok()).collect()
+                        };
+                        Some(GelLane {
+                            name: unesc_gel_field(raw_name),
+                            bands,
+                        })
+                    })
+                    .collect()
+            };
+            plates.push(SceneGelPlate {
+                id,
+                bbox: (bb[0], bb[1], bb[2], bb[3]),
+                lanes,
+            });
+        }
+    }
+    plates
+}
+
+/// Renders all `SceneGelPlate` diagrams to crisp vector SVG elements matching the canvas appearance.
+pub fn render_gel_plates_svg(plates: &[SceneGelPlate], dark_ink: bool) -> String {
+    let mut svg = String::new();
+    let ink = if dark_ink { "#1A1A1A" } else { "#F0F4F8" };
+    let gel_bg = if dark_ink { "#F5F8FC" } else { "#242C3A" };
+    let well_fill = if dark_ink { "#D7D7D7" } else { "#4A5568" };
+    let band_col = if dark_ink { "#23375F" } else { "#82BEFF" };
+
+    for gep in plates {
+        let (x1, y1, x2, y2) = gep.bbox;
+        let rx = x1.min(x2);
+        let ry = y1.min(y2);
+        let w = (x2 - x1).abs().max(24.0);
+        let h = (y2 - y1).abs().max(32.0);
+        svg.push_str(&format!(
+            "<rect x=\"{rx:.2}\" y=\"{ry:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" rx=\"1.0\" fill=\"{gel_bg}\" stroke=\"{ink}\" stroke-width=\"0.60\"/>\n"
+        ));
+        let nlanes = gep.lanes.len().max(1) as f64;
+        let lane_w = w / nlanes;
+        for (li, lane) in gep.lanes.iter().enumerate() {
+            let lx = rx + (li as f64 + 0.5) * lane_w;
+            let ww = lane_w * 0.58;
+            let wh = 4.0;
+            let wx = lx - ww * 0.5;
+            let wy = ry + 6.0;
+            svg.push_str(&format!(
+                "<rect x=\"{wx:.2}\" y=\"{wy:.2}\" width=\"{ww:.2}\" height=\"{wh:.2}\" rx=\"0.5\" fill=\"{well_fill}\" stroke=\"{ink}\" stroke-width=\"0.50\"/>\n"
+            ));
+            let esc_name = lane
+                .name
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            svg.push_str(&format!(
+                "<text x=\"{lx:.2}\" y=\"{:.2}\" font-size=\"7.5\" text-anchor=\"middle\" fill=\"{ink}\">{esc_name}</text>\n",
+                ry - 3.0
+            ));
+            let bw = lane_w * 0.62;
+            let bh = 2.2;
+            let bx = lx - bw * 0.5;
+            for &pos_f in &lane.bands {
+                let by = ry + 12.0 + pos_f * (h - 16.0);
+                svg.push_str(&format!(
+                    "<rect x=\"{bx:.2}\" y=\"{:.2}\" width=\"{bw:.2}\" height=\"{bh:.2}\" rx=\"0.5\" fill=\"{band_col}\"/>\n",
+                    by - bh * 0.5
+                ));
+            }
+        }
+    }
+    svg
 }
 
 /// Finds all 3..=8-membered ring vertex polygons in `mol` for `Colors > Ring Fill Color`.
@@ -330,6 +543,28 @@ pub fn arrange_catalytic_cycle(
         return 0;
     }
 
+    let mol_visual_radius = |m: &ChemMolecule| -> f64 {
+        let (mut vx1, mut vy1, mut vx2, mut vy2) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for a in &m.atoms {
+            let label_hw = a
+                .label
+                .as_deref()
+                .map(|l| (l.chars().count() as f64) * 3.2)
+                .unwrap_or(0.0);
+            let label_hh = if a.label.is_some() { 6.0 } else { 0.0 };
+            vx1 = vx1.min(a.x - label_hw);
+            vx2 = vx2.max(a.x + label_hw);
+            vy1 = vy1.min(a.y - label_hh);
+            vy2 = vy2.max(a.y + label_hh);
+        }
+        if vx1.is_finite() {
+            0.5 * (vx2 - vx1).hypot(vy2 - vy1).max(20.0)
+        } else {
+            10.0
+        }
+    };
+
     // Remove previous cycle arrows so Clean Up Cycle is idempotent. Only curved arrows whose tail and head
     // sit at the trimmed rim of two *different* cycle members are ours; user mechanism arrows survive.
     let old_centers: Vec<(f64, f64, f64)> = valid
@@ -343,7 +578,7 @@ pub fn arrange_catalytic_cycle(
                 x2 = x2.max(a.x);
                 y2 = y2.max(a.y);
             }
-            x1.is_finite().then(|| (0.5 * (x1 + x2), 0.5 * (y1 + y2), 0.5 * (x2 - x1).hypot(y2 - y1).max(20.0) + 12.0))
+            x1.is_finite().then(|| (0.5 * (x1 + x2), 0.5 * (y1 + y2), mol_visual_radius(m) + 12.0))
         })
         .collect();
     let near = |p: (f64, f64), i: usize| {
@@ -352,7 +587,7 @@ pub fn arrange_catalytic_cycle(
     };
     let k = old_centers.len();
     scene.arrows.retain(|a| {
-        if a.arrowhead_head != "Curved" {
+        if a.arrowhead_head != "Curved" && a.arrowhead_head != "CurvedCCW" {
             return true;
         }
         let ours = (0..k).any(|i| near(a.tail, i) && (0..k).any(|j| j != i && near(a.head, j)));
@@ -365,6 +600,7 @@ pub fn arrange_catalytic_cycle(
         let ang = -std::f64::consts::FRAC_PI_2 + dir * (k as f64) * std::f64::consts::TAU / (n as f64);
         let tx = cx + rx * ang.cos();
         let ty = cy + ry * ang.sin();
+        let mut shift: Option<(f64, f64)> = None;
         if let Some(m) = scene.molecules.get_mut(mi) {
             let (mut x1, mut y1, mut x2, mut y2) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for a in &m.atoms {
@@ -380,13 +616,23 @@ pub fn arrange_catalytic_cycle(
                     a.x += dx;
                     a.y += dy;
                 }
+                shift = Some((dx, dy));
             }
-            let rad = 0.5 * (x2 - x1).hypot(y2 - y1).max(20.0);
+            let rad = mol_visual_radius(m);
             centers.push((tx, ty, rad));
+        }
+        if let Some((dx, dy)) = shift {
+            for c in &mut scene.aromatic_circles {
+                if c.molecule_idx == Some(mi) {
+                    c.center_x += dx;
+                    c.center_y += dy;
+                }
+            }
         }
     }
 
     // Connect consecutive intermediates along the cycle with clean curved arrows trimmed to bounding radii
+    let arrow_kind = if clockwise { "Curved" } else { "CurvedCCW" };
     for k in 0..centers.len() {
         let (x1, y1, r1) = centers[k];
         let (x2, y2, r2) = centers[(k + 1) % centers.len()];
@@ -405,7 +651,7 @@ pub fn arrange_catalytic_cycle(
             id: aid,
             tail,
             head,
-            arrowhead_head: "Curved".to_string(),
+            arrowhead_head: arrow_kind.to_string(),
             arrowhead_tail: None,
             no_go: None,
             dipole: false,
@@ -427,10 +673,6 @@ pub fn insert_starter_catalytic_cycle(scene: &mut DocumentScene, next_id: &mut u
         a.x = cx;
         a.y = cy;
         m.add_atom(a);
-        // Add tiny invisible structural anchor or single ligand stub so bbox is comfortable
-        let bid = *next_id;
-        *next_id += 1;
-        let _ = (bid, ChemBond { id: 0, begin_atom: 0, end_atom: 0, order: 1, display: BondDisplay::Solid, visible: true, ignore_warnings: false });
         idxs.push(scene.molecules.len());
         scene.molecules.push(m);
     }
@@ -707,6 +949,18 @@ pub struct DocumentDiff {
     pub arrow_delta: isize,
     pub table_delta: isize,
     pub tlc_delta: isize,
+    pub curve_delta: isize,
+    pub graphic_delta: isize,
+    pub energy_profile_delta: isize,
+    pub gel_plate_delta: isize,
+    pub arrows_modified: bool,
+    pub curves_modified: bool,
+    pub graphics_modified: bool,
+    pub tables_modified: bool,
+    pub tlc_modified: bool,
+    pub energy_profiles_modified: bool,
+    pub gel_plates_modified: bool,
+    pub header_footer_modified: bool,
 }
 
 impl DocumentDiff {
@@ -717,6 +971,18 @@ impl DocumentDiff {
             || self.arrow_delta != 0
             || self.table_delta != 0
             || self.tlc_delta != 0
+            || self.curve_delta != 0
+            || self.graphic_delta != 0
+            || self.energy_profile_delta != 0
+            || self.gel_plate_delta != 0
+            || self.arrows_modified
+            || self.curves_modified
+            || self.graphics_modified
+            || self.tables_modified
+            || self.tlc_modified
+            || self.energy_profiles_modified
+            || self.gel_plates_modified
+            || self.header_footer_modified
     }
 
     pub fn format_text_report(&self) -> String {
@@ -748,6 +1014,28 @@ impl DocumentDiff {
                 "Objects delta: arrows {:+}, tables {:+}, TLC plates {:+}\n",
                 self.arrow_delta, self.table_delta, self.tlc_delta
             ));
+        }
+        if self.curve_delta != 0
+            || self.graphic_delta != 0
+            || self.energy_profile_delta != 0
+            || self.gel_plate_delta != 0
+        {
+            out.push_str(&format!(
+                "Extended delta: curves {:+}, graphics {:+}, energy profiles {:+}, gel plates {:+}\n",
+                self.curve_delta, self.graphic_delta, self.energy_profile_delta, self.gel_plate_delta
+            ));
+        }
+        let mut mod_parts = Vec::new();
+        if self.arrows_modified { mod_parts.push("arrows"); }
+        if self.curves_modified { mod_parts.push("curves"); }
+        if self.graphics_modified { mod_parts.push("graphics"); }
+        if self.tables_modified { mod_parts.push("tables"); }
+        if self.tlc_modified { mod_parts.push("TLC plates"); }
+        if self.energy_profiles_modified { mod_parts.push("energy profiles"); }
+        if self.gel_plates_modified { mod_parts.push("gel plates"); }
+        if self.header_footer_modified { mod_parts.push("header/footer"); }
+        if !mod_parts.is_empty() {
+            out.push_str(&format!("Modified scene sections: {}\n", mod_parts.join(", ")));
         }
         out
     }
@@ -859,10 +1147,34 @@ pub fn compare_documents(left: &crate::InteractiveDocument, right: &crate::Inter
         });
     }
 
-    let l_caps: Vec<String> = left.scene.captions.iter().map(|c| c.text.clone()).collect();
-    let r_caps: Vec<String> = right.scene.captions.iter().map(|c| c.text.clone()).collect();
-    let added_captions = r_caps.iter().filter(|c| !l_caps.contains(c)).cloned().collect();
-    let removed_captions = l_caps.iter().filter(|c| !r_caps.contains(c)).cloned().collect();
+    let mut l_counts: HashMap<&str, usize> = HashMap::new();
+    for c in &left.scene.captions {
+        *l_counts.entry(c.text.as_str()).or_insert(0) += 1;
+    }
+    let mut r_counts: HashMap<&str, usize> = HashMap::new();
+    for c in &right.scene.captions {
+        *r_counts.entry(c.text.as_str()).or_insert(0) += 1;
+    }
+    let mut added_captions = Vec::new();
+    for c in &right.scene.captions {
+        if let Some(cnt) = l_counts.get_mut(c.text.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        added_captions.push(c.text.clone());
+    }
+    let mut removed_captions = Vec::new();
+    for c in &left.scene.captions {
+        if let Some(cnt) = r_counts.get_mut(c.text.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        removed_captions.push(c.text.clone());
+    }
 
     DocumentDiff {
         left_name: left.name.clone(),
@@ -873,12 +1185,27 @@ pub fn compare_documents(left: &crate::InteractiveDocument, right: &crate::Inter
         arrow_delta: (right.scene.arrows.len() as isize) - (left.scene.arrows.len() as isize),
         table_delta: (right.scene.tables.len() as isize) - (left.scene.tables.len() as isize),
         tlc_delta: (right.scene.tlc_plates.len() as isize) - (left.scene.tlc_plates.len() as isize),
+        curve_delta: (right.scene.curves.len() as isize) - (left.scene.curves.len() as isize),
+        graphic_delta: (right.scene.graphics.len() as isize) - (left.scene.graphics.len() as isize),
+        energy_profile_delta: (right.scene.energy_profiles.len() as isize)
+            - (left.scene.energy_profiles.len() as isize),
+        gel_plate_delta: (right.scene.gel_plates.len() as isize)
+            - (left.scene.gel_plates.len() as isize),
+        arrows_modified: left.scene.arrows != right.scene.arrows,
+        curves_modified: left.scene.curves != right.scene.curves,
+        graphics_modified: left.scene.graphics != right.scene.graphics,
+        tables_modified: left.scene.tables != right.scene.tables,
+        tlc_modified: left.scene.tlc_plates != right.scene.tlc_plates,
+        energy_profiles_modified: left.scene.energy_profiles != right.scene.energy_profiles,
+        gel_plates_modified: left.scene.gel_plates != right.scene.gel_plates,
+        header_footer_modified: left.scene.header_footer != right.scene.header_footer,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AromaticCircle, CaptionNode, DocumentSettings, InteractiveDocument, LabelJustification};
 
     #[test]
     fn test_catalytic_cycle_cleanup_idempotent_and_keeps_user_curved_arrows() {
@@ -899,5 +1226,126 @@ mod tests {
         arrange_catalytic_cycle(&mut scene, &mut nid, &idxs, 250.0, 210.0, 105.0, 88.0, true);
         assert_eq!(scene.arrows.len(), 1 + 4, "re-running cleanup must replace, not duplicate");
         assert!(scene.arrows.iter().any(|a| a.id == 1), "user curved arrow must survive");
+    }
+
+    #[test]
+    fn test_catalytic_cycle_ccw_and_aromatic_circle_translation() {
+        let mut scene = DocumentScene::default();
+        let mut nid = 200u32;
+        let idxs = insert_starter_catalytic_cycle(&mut scene, &mut nid, 200.0, 200.0);
+        // Attach an aromatic circle to member 0 at its current position
+        let (x0, y0) = (scene.molecules[idxs[0]].atoms[0].x, scene.molecules[idxs[0]].atoms[0].y);
+        scene.aromatic_circles.push(AromaticCircle {
+            molecule_idx: Some(idxs[0]),
+            center_x: x0,
+            center_y: y0,
+            radius: 10.0,
+        });
+        arrange_catalytic_cycle(&mut scene, &mut nid, &idxs, 320.0, 260.0, 110.0, 90.0, false);
+        assert_eq!(scene.arrows.len(), 4);
+        assert!(
+            scene.arrows.iter().all(|a| a.arrowhead_head == "CurvedCCW"),
+            "CCW catalytic cycle must emit CurvedCCW arrows"
+        );
+        let (nx0, ny0) = (scene.molecules[idxs[0]].atoms[0].x, scene.molecules[idxs[0]].atoms[0].y);
+        assert!((scene.aromatic_circles[0].center_x - nx0).abs() < 1e-6);
+        assert!((scene.aromatic_circles[0].center_y - ny0).abs() < 1e-6);
+        // Re-running CCW cleanup remains idempotent
+        arrange_catalytic_cycle(&mut scene, &mut nid, &idxs, 320.0, 260.0, 110.0, 90.0, false);
+        assert_eq!(scene.arrows.len(), 4);
+    }
+
+    #[test]
+    fn test_gel_plates_cdxml_and_svg_roundtrip() {
+        let mut plate = SceneGelPlate::default_at(7, 40.0, 50.0);
+        plate.lanes.push(GelLane {
+            name: "Ctrl;A:1|2,3%".to_string(),
+            bands: vec![0.25, 0.75],
+        });
+        let xml = serialize_gel_plates_cdxml(&[plate.clone()]);
+        assert!(xml.contains("ChiralCraftGelPlate"));
+        let wrapped = format!("<CDXML><page id=\"1\">{xml}</page></CDXML>");
+        let restored = restore_gel_plates_from_cdxml(&wrapped);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, 7);
+        assert_eq!(restored[0].lanes.len(), plate.lanes.len());
+        assert_eq!(restored[0].lanes[4].name, "Ctrl;A:1|2,3%");
+        assert!((restored[0].lanes[4].bands[0] - 0.25).abs() < 1e-4);
+
+        let svg = render_gel_plates_svg(&restored, true);
+        assert!(svg.contains("<rect") && svg.contains("Ctrl;A:1|2,3%"));
+    }
+
+    #[test]
+    fn test_stoichiometry_rtl_vertical_and_retrosynthetic() {
+        let mk_mol = |x: f64, y: f64| {
+            let mut m = ChemMolecule::new();
+            let mut a = ChemAtom::new(1, 6);
+            a.x = x;
+            a.y = y;
+            m.add_atom(a);
+            m
+        };
+        // Right-to-left arrow: right molecule is Reactant, left molecule is Product
+        let mut rtl = DocumentScene::default();
+        rtl.molecules.push(mk_mol(260.0, 100.0));
+        rtl.molecules.push(mk_mol(40.0, 100.0));
+        rtl.arrows.push(SceneArrow {
+            id: 1,
+            tail: (200.0, 100.0),
+            head: (100.0, 100.0),
+            arrowhead_head: "Full".to_string(),
+            arrowhead_tail: None,
+            no_go: None,
+            dipole: false,
+        });
+        let rows = build_stoichiometry_rows(&rtl, 1.0);
+        assert_eq!(rows[0].role, "Reactant");
+        assert_eq!(rows[1].role, "Product");
+
+        // Retrosynthetic LTR arrow (Target => Synthon): left Target is Product, right Synthon is Reactant
+        let mut retro = DocumentScene::default();
+        retro.molecules.push(mk_mol(40.0, 100.0));
+        retro.molecules.push(mk_mol(260.0, 100.0));
+        retro.arrows.push(SceneArrow {
+            id: 2,
+            tail: (100.0, 100.0),
+            head: (200.0, 100.0),
+            arrowhead_head: "Retrosynthetic".to_string(),
+            arrowhead_tail: None,
+            no_go: None,
+            dipole: false,
+        });
+        let retro_rows = build_stoichiometry_rows(&retro, 1.0);
+        assert_eq!(retro_rows[0].role, "Product");
+        assert_eq!(retro_rows[1].role, "Reactant");
+    }
+
+    #[test]
+    fn test_compare_documents_multiset_captions_and_scene_objects() {
+        let mut left = InteractiveDocument::new_saved_seed("L", DocumentSettings::acs_document_1996());
+        let cap = |id: u32, text: &str| CaptionNode {
+            id,
+            x: 10.0,
+            y: 10.0,
+            text: text.to_string(),
+            element: None,
+            generic_nickname: None,
+            warning: None,
+            justification: LabelJustification::Left,
+        };
+        left.scene.captions.push(cap(1, "+"));
+        let mut right = left.clone();
+        right.scene.captions.push(cap(2, "+"));
+        let diff = compare_documents(&left, &right);
+        assert!(diff.has_changes());
+        assert_eq!(diff.added_captions, vec!["+".to_string()]);
+        assert!(diff.removed_captions.is_empty());
+
+        let mut right_gel = left.clone();
+        right_gel.scene.gel_plates.push(SceneGelPlate::default_at(1, 10.0, 10.0));
+        let diff_gel = compare_documents(&left, &right_gel);
+        assert!(diff_gel.has_changes());
+        assert_eq!(diff_gel.gel_plate_delta, 1);
     }
 }

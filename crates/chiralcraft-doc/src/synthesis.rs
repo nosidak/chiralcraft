@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use chiralcraft_chem::{
-    compute_analysis_report, compute_medchem_report, BondDisplay, CcAromaticityInfo, ChemAtom,
-    ChemMolecule, MedChemReport,
+    compute_analysis_report, compute_medchem_report, BondDisplay, CcAromaticityInfo, CcVal,
+    ChemAtom, ChemMolecule, MedChemReport,
 };
 use chiralcraft_formats::{molecule_to_smiles, molecules_to_sdf, smiles_to_molecule, SdfRecord};
 
@@ -47,19 +47,47 @@ fn substituent_to_smiles(tok: &str) -> Option<String> {
         "Cl" => "Cl",
         "Br" => "Br",
         "I" => "I",
-        "OH" => "O",
+        "OH" | "HO" => "O",
         "OMe" | "MeO" => "OC",
         "OEt" | "EtO" => "OCC",
+        "OiPr" | "iPrO" => "OC(C)C",
+        "OtBu" | "tBuO" => "OC(C)(C)C",
+        "OPh" | "PhO" => "Oc1ccccc1",
+        "OBn" | "BnO" => "OCc1ccccc1",
+        "OAc" | "AcO" => "OC(=O)C",
+        "OTf" | "TfO" => "OS(=O)(=O)C(F)(F)F",
+        "OMs" | "MsO" => "OS(=O)(=O)C",
+        "OTs" | "TsO" => "OS(=O)(=O)c1ccc(C)cc1",
         "CF3" | "F3C" => "C(F)(F)F",
-        "OCF3" => "OC(F)(F)F",
+        "CHF2" | "CF2H" => "C(F)F",
+        "CCl3" | "Cl3C" => "C(Cl)(Cl)Cl",
+        "OCF3" | "F3CO" => "OC(F)(F)F",
         "CN" | "NC" => "C#N",
         "NO2" | "O2N" => "[N+](=O)[O-]",
         "NH2" | "H2N" => "N",
-        "NMe2" => "N(C)C",
-        "NHAc" => "NC(=O)C",
-        "COOH" | "CO2H" => "C(=O)O",
-        "CO2Me" | "COOMe" => "C(=O)OC",
-        "CONH2" => "C(=O)N",
+        "NHMe" | "MeHN" => "NC",
+        "NHEt" | "EtHN" => "NCC",
+        "NMe2" | "Me2N" => "N(C)C",
+        "NEt2" | "Et2N" => "N(CC)CC",
+        "NHAc" | "AcHN" => "NC(=O)C",
+        "NHBoc" | "BocHN" => "NC(=O)OC(C)(C)C",
+        "SH" | "HS" => "S",
+        "SMe" | "MeS" => "SC",
+        "SEt" | "EtS" => "SCC",
+        "SPh" | "PhS" => "Sc1ccccc1",
+        "Ac" => "C(=O)C",
+        "CHO" | "OHC" => "C=O",
+        "COOH" | "CO2H" | "HO2C" | "HOOC" => "C(=O)O",
+        "CO2Me" | "COOMe" | "MeO2C" => "C(=O)OC",
+        "CO2Et" | "COOEt" | "EtO2C" => "C(=O)OCC",
+        "CO2tBu" | "COOtBu" | "tBuO2C" => "C(=O)OC(C)(C)C",
+        "CONH2" | "H2NOC" => "C(=O)N",
+        "SO2Me" | "Ms" => "S(=O)(=O)C",
+        "SO2NH2" => "S(=O)(=O)N",
+        "SO3H" => "S(=O)(=O)O",
+        "CH2OH" => "CO",
+        "CH2NH2" => "CN",
+        "TMS" | "SiMe3" => "[Si](C)(C)C",
         "Ph" => "c1ccccc1",
         "Bn" => "Cc1ccccc1",
         "Py" | "Pyridyl" => "c1ccncc1",
@@ -71,9 +99,9 @@ fn substituent_to_smiles(tok: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
-fn replace_r_site(mol: &mut ChemMolecule, r_idx: usize, sub_smiles: &str) {
+fn replace_r_site(mol: &mut ChemMolecule, r_idx: usize, sub_smiles: &str) -> bool {
     if r_idx >= mol.atoms.len() {
-        return;
+        return false;
     }
     if sub_smiles.is_empty() {
         // Replace R with implicit H: remove R atom and its bonds
@@ -83,13 +111,13 @@ fn replace_r_site(mol: &mut ChemMolecule, r_idx: usize, sub_smiles: &str) {
             if b.begin_atom > r_idx { b.begin_atom -= 1; }
             if b.end_atom > r_idx { b.end_atom -= 1; }
         }
-        return;
+        return true;
     }
     let Ok(sub) = smiles_to_molecule(sub_smiles) else {
-        return;
+        return false;
     };
     if sub.atoms.is_empty() {
-        return;
+        return false;
     }
     // Replace R atom with atom 0 of substituent, then append remaining substituent atoms & bonds
     {
@@ -126,6 +154,7 @@ fn replace_r_site(mol: &mut ChemMolecule, r_idx: usize, sub_smiles: &str) {
             next_bid += 1;
         }
     }
+    true
 }
 
 fn find_r_atoms(mol: &ChemMolecule, tag: &str) -> Vec<usize> {
@@ -172,16 +201,33 @@ pub fn enumerate_rgroup_library(
     let has_r1 = !find_r_atoms(&base, "R1").is_empty();
     let has_r2 = !find_r_atoms(&base, "R2").is_empty();
     if !has_r1 {
-        // Add an explicit R1 attachment stub on atom 0 so enumeration works even without pre-labeling
+        // Choose the first atom with an open valence (preferring Carbon with implicit H > 0)
+        // so auto-R1 never creates a hypervalent attachment on saturated or terminal atoms.
+        let val = CcVal::compute(&base);
+        let attach_idx = base
+            .atoms
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.z == 6 && val.implicit_h_counts.get(*i).copied().unwrap_or(0) > 0)
+            .or_else(|| {
+                base.atoms
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| val.implicit_h_counts.get(*i).copied().unwrap_or(0) > 0)
+            })
+            .map(|(i, _)| i);
+        let Some(attach_idx) = attach_idx else {
+            return Vec::new();
+        };
         let aid = base.atoms.iter().map(|a| a.id).max().unwrap_or(1) + 1;
         let bid = base.bonds.iter().map(|b| b.id).max().unwrap_or(100) + 1;
         let mut r_atom = ChemAtom::new(aid, 6);
-        r_atom.x = base.atoms[0].x + bond_len_pt;
-        r_atom.y = base.atoms[0].y;
+        r_atom.x = base.atoms[attach_idx].x + bond_len_pt;
+        r_atom.y = base.atoms[attach_idx].y;
         r_atom.label = Some("R1".to_string());
         let ri = base.atoms.len();
         base.add_atom(r_atom);
-        base.add_bond(bid, 0, ri, 1, BondDisplay::Solid);
+        base.add_bond(bid, attach_idx, ri, 1, BondDisplay::Solid);
     }
 
     let r2_iter: Vec<String> = if has_r2 && !r2_list_raw.is_empty() {
@@ -198,18 +244,31 @@ pub fn enumerate_rgroup_library(
             let mut m = base.clone();
             // Replace R2 sites in descending index order first, then R1 sites
             if has_r2 && r2 != "—" {
-                if let Some(r2_smi) = substituent_to_smiles(r2) {
-                    let mut idxs = find_r_atoms(&m, "R2");
-                    idxs.sort_unstable_by(|a, b| b.cmp(a));
-                    for idx in idxs {
-                        replace_r_site(&mut m, idx, &r2_smi);
+                let Some(r2_smi) = substituent_to_smiles(r2) else { continue };
+                let mut idxs = find_r_atoms(&m, "R2");
+                idxs.sort_unstable_by(|a, b| b.cmp(a));
+                let mut r2_ok = true;
+                for idx in idxs {
+                    if !replace_r_site(&mut m, idx, &r2_smi) {
+                        r2_ok = false;
+                        break;
                     }
+                }
+                if !r2_ok {
+                    continue;
                 }
             }
             let mut r1_idxs = find_r_atoms(&m, "R1");
             r1_idxs.sort_unstable_by(|a, b| b.cmp(a));
+            let mut r1_ok = !r1_idxs.is_empty();
             for idx in r1_idxs {
-                replace_r_site(&mut m, idx, &r1_smi);
+                if !replace_r_site(&mut m, idx, &r1_smi) {
+                    r1_ok = false;
+                    break;
+                }
+            }
+            if !r1_ok {
+                continue;
             }
             clean_up_structure_preserving_stereo(&mut m, &[], bond_len_pt);
             let rep = compute_analysis_report(&m);
@@ -337,31 +396,55 @@ fn split_molecule_at_bond(
         return None; // Ring bond; keep acyclic strategic disconnections crisp
     }
 
-    let build_half = |want_a: bool, attach_orig: usize, other_orig: usize, cap_spec: Option<(i32, i32)>| -> ChemMolecule {
+    // BFS from v0 separately so disconnected counterions (e.g. [Na+]) are not dumped into synthon_b.
+    let mut side_b = vec![false; n];
+    side_b[v0] = true;
+    q.push_back(v0);
+    while let Some(cur) = q.pop_front() {
+        for &nb in &adj[cur] {
+            if !side_b[nb] {
+                side_b[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
+
+    let max_existing_id = mol
+        .atoms
+        .iter()
+        .map(|a| a.id)
+        .chain(mol.bonds.iter().map(|b| b.id))
+        .max()
+        .unwrap_or(0);
+
+    let build_half = |side: &[bool], attach_orig: usize, other_orig: usize, cap_spec: Option<(i32, i32)>| -> ChemMolecule {
         let mut out = ChemMolecule::new();
         let mut map = vec![usize::MAX; n];
         for (i, a) in mol.atoms.iter().enumerate() {
-            if side_a[i] == want_a {
+            if side[i] {
                 map[i] = out.atoms.len();
                 out.add_atom(a.clone());
             }
         }
-        let mut next_bid = 500u32;
+        let mut next_bid = max_existing_id.saturating_add(1).max(1);
         for (bi, b) in mol.bonds.iter().enumerate() {
             if bi == cut_bi || b.begin_atom >= n || b.end_atom >= n {
                 continue;
             }
-            if side_a[b.begin_atom] == want_a && side_a[b.end_atom] == want_a {
+            if side[b.begin_atom] && side[b.end_atom] {
                 out.add_bond(next_bid, map[b.begin_atom], map[b.end_atom], b.order, b.display);
-                next_bid += 1;
+                next_bid = next_bid.saturating_add(1);
             }
         }
         if let Some((cz, cap_order)) = cap_spec {
             let att = map[attach_orig];
             if att < out.atoms.len() {
-                let mut nid = out.atoms.iter().map(|a| a.id).max().unwrap_or(1).saturating_add(1);
-                let mut ca = ChemAtom::new(nid, cz);
-                nid = nid.saturating_add(1);
+                let mut alloc_id = || {
+                    let id = next_bid;
+                    next_bid = next_bid.saturating_add(1);
+                    id
+                };
+                let mut ca = ChemAtom::new(alloc_id(), cz);
                 // Place cap atom along the severed bond vector (toward `other_orig`) so it never collides with existing substituents
                 let dx = mol.atoms[other_orig].x - mol.atoms[attach_orig].x;
                 let dy = mol.atoms[other_orig].y - mol.atoms[attach_orig].y;
@@ -371,21 +454,18 @@ fn split_molecule_at_bond(
                 ca.y = out.atoms[att].y + bond_len * uy;
                 let ci = out.atoms.len();
                 out.add_atom(ca);
-                out.add_bond(next_bid, att, ci, cap_order, BondDisplay::Solid);
-                next_bid = next_bid.saturating_add(1);
+                out.add_bond(alloc_id(), att, ci, cap_order, BondDisplay::Solid);
                 if cz == 5 {
                     // Explicit boronic acid -B(OH)2 atoms so formula is C6H7BO2 and valence is valid!
                     let bx = out.atoms[ci].x;
                     let by = out.atoms[ci].y;
                     let ang0 = uy.atan2(ux);
                     for d_ang in [std::f64::consts::FRAC_PI_3, -std::f64::consts::FRAC_PI_3] {
-                        let mut oh = ChemAtom::new(nid, 8);
-                        nid = nid.saturating_add(1);
+                        let mut oh = ChemAtom::new(alloc_id(), 8);
                         oh.x = bx + bond_len * (ang0 + d_ang).cos();
                         oh.y = by + bond_len * (ang0 + d_ang).sin();
                         let oi = out.add_atom(oh);
-                        out.add_bond(next_bid, ci, oi, 1, BondDisplay::Solid);
-                        next_bid = next_bid.saturating_add(1);
+                        out.add_bond(alloc_id(), ci, oi, 1, BondDisplay::Solid);
                     }
                 }
             }
@@ -394,8 +474,8 @@ fn split_molecule_at_bond(
         out
     };
 
-    let ma = build_half(true, u0, v0, cap_u);
-    let mb = build_half(false, v0, u0, cap_v);
+    let ma = build_half(&side_a, u0, v0, cap_u);
+    let mb = build_half(&side_b, v0, u0, cap_v);
     if ma.atoms.is_empty() || mb.atoms.is_empty() {
         return None;
     }
@@ -433,6 +513,25 @@ pub fn suggest_disconnections(mol: &ChemMolecule, bond_len: f64) -> Vec<Retrosyn
             .sum()
     };
 
+    // Neutral amine nitrogen guard: rejects nitro, nitroso, azo, azide, imine, amide,
+    // sulfonamide, and quaternary ammonium nitrogens.
+    let is_neutral_amine_n = |idx: usize| -> bool {
+        let a = &mol.atoms[idx];
+        a.z == 7
+            && a.charge == 0
+            && heavy_valence(idx) <= 3
+            && !adj[idx].iter().any(|&(k, _, o)| {
+                o >= 2 || has_carbonyl(k) || has_sulfonyl(k)
+            })
+    };
+    // True ether oxygen guard: rejects alcohols, esters, and sulfonate esters.
+    let is_true_ether_o = |idx: usize| -> bool {
+        mol.atoms[idx].z == 8
+            && mol.atoms[idx].charge == 0
+            && heavy_deg(idx) >= 2
+            && !adj[idx].iter().any(|&(k, _, _)| has_carbonyl(k) || has_sulfonyl(k))
+    };
+
     let mut hits = Vec::new();
     for (bi, b) in mol.bonds.iter().enumerate() {
         if b.begin_atom >= n || b.end_atom >= n || b.begin_atom == b.end_atom {
@@ -457,19 +556,19 @@ pub fn suggest_disconnections(mol: &ChemMolecule, bond_len: f64) -> Vec<Retrosyn
                 Some(("Sulfonamide Coupling", "Et3N or Pyridine, DCM, 0 °C → rt", 95, None, Some((17, 1))))
             } else if zu == 6 && zv == 6 && arom.is_atom_aromatic(u) && arom.is_atom_aromatic(v) {
                 Some(("Suzuki–Miyaura Biaryl Cross-Coupling", "Pd(PPh3)4 (5 mol%), K2CO3, THF/H2O, 80 °C", 96, Some((35, 1)), Some((5, 1))))
-            } else if zu == 6 && arom.is_atom_aromatic(u) && zv == 7 && !has_carbonyl(u) {
+            } else if zu == 6 && arom.is_atom_aromatic(u) && is_neutral_amine_n(v) && !has_carbonyl(u) {
                 Some(("Buchwald–Hartwig C–N Amination", "Pd2(dba)3, BrettPhos, NaOtBu, dioxane, 100 °C", 90, Some((35, 1)), None))
-            } else if zv == 6 && arom.is_atom_aromatic(v) && zu == 7 && !has_carbonyl(v) {
+            } else if zv == 6 && arom.is_atom_aromatic(v) && is_neutral_amine_n(u) && !has_carbonyl(v) {
                 Some(("Buchwald–Hartwig C–N Amination", "Pd2(dba)3, BrettPhos, NaOtBu, dioxane, 100 °C", 90, None, Some((35, 1))))
-            } else if zu == 8 && zv == 6 && heavy_deg(u) >= 2 && !has_carbonyl(v) && !arom.is_atom_aromatic(v) {
-                // Only true ethers (O with two heavy neighbours); C–OH would "disconnect" to R–Br + H2O.
+            } else if is_true_ether_o(u) && zv == 6 && !has_carbonyl(v) && !arom.is_atom_aromatic(v) {
+                // Only true ethers (O with two heavy neighbours and no carbonyl/sulfonyl neighbor).
                 Some(("Williamson Ether Synthesis", "NaH or K2CO3, DMF, 60 °C", 85, None, Some((35, 1))))
-            } else if zv == 8 && zu == 6 && heavy_deg(v) >= 2 && !has_carbonyl(u) && !arom.is_atom_aromatic(u) {
+            } else if is_true_ether_o(v) && zu == 6 && !has_carbonyl(u) && !arom.is_atom_aromatic(u) {
                 Some(("Williamson Ether Synthesis", "NaH or K2CO3, DMF, 60 °C", 85, Some((35, 1)), None))
-            } else if zu == 7 && zv == 6 && !has_carbonyl(v) && !arom.is_atom_aromatic(v) && heavy_valence(v) <= 3 {
+            } else if is_neutral_amine_n(u) && zv == 6 && !has_carbonyl(v) && !arom.is_atom_aromatic(v) && heavy_valence(v) <= 3 {
                 // After cutting C–N the carbon gains C=O (2 valences): remaining heavy valence must be ≤ 2.
                 Some(("Reductive Amination", "NaBH(OAc)3, AcOH, DCE, rt", 82, None, Some((8, 2))))
-            } else if zv == 7 && zu == 6 && !has_carbonyl(u) && !arom.is_atom_aromatic(u) && heavy_valence(u) <= 3 {
+            } else if is_neutral_amine_n(v) && zu == 6 && !has_carbonyl(u) && !arom.is_atom_aromatic(u) && heavy_valence(u) <= 3 {
                 Some(("Reductive Amination", "NaBH(OAc)3, AcOH, DCE, rt", 82, Some((8, 2)), None))
             } else if has_carbonyl(u) && zv == 6 && arom.is_atom_aromatic(v) {
                 Some(("Friedel–Crafts Acylation", "AlCl3, DCM, 0 °C → rt", 80, Some((17, 1)), None))
@@ -562,6 +661,20 @@ pub fn stamp_retrosynthesis_scheme(
     shift_center(&mut t, t_cx, origin_y);
     shift_center(&mut sa, sa_cx, origin_y);
     shift_center(&mut sb, sb_cx, origin_y);
+
+    let reassign_ids = |m: &mut ChemMolecule, nid: &mut u32| {
+        for a in &mut m.atoms {
+            a.id = *nid;
+            *nid = nid.saturating_add(1);
+        }
+        for b in &mut m.bonds {
+            b.id = *nid;
+            *nid = nid.saturating_add(1);
+        }
+    };
+    reassign_ids(&mut t, next_id);
+    reassign_ids(&mut sa, next_id);
+    reassign_ids(&mut sb, next_id);
 
     scene.molecules.push(t);
     scene.molecules.push(sa);
@@ -738,20 +851,39 @@ pub fn wrap_serpentine_reaction_scheme(
         return 0;
     }
     let cols = per_row.max(2);
-    let col_step = 148.0;
-    let row_step = 115.0;
-    let start_x = 95.0;
-    let start_y = 110.0;
+    let mut max_w = 0.0_f64;
+    let mut max_h = 0.0_f64;
+    for m in &scene.molecules {
+        if m.atoms.is_empty() {
+            continue;
+        }
+        let (mut x1, mut y1, mut x2, mut y2) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for a in &m.atoms {
+            x1 = x1.min(a.x);
+            y1 = y1.min(a.y);
+            x2 = x2.max(a.x);
+            y2 = y2.max(a.y);
+        }
+        max_w = max_w.max(x2 - x1);
+        max_h = max_h.max(y2 - y1);
+    }
+    let col_step = (max_w + 76.0).max(148.0);
+    let row_step = (max_h + 62.0).max(115.0);
+    let start_x = (max_w * 0.5 + 45.0).max(95.0);
+    let start_y = (max_h * 0.5 + 45.0).max(110.0);
 
     let mut centers = Vec::with_capacity(n);
-    for (i, m) in scene.molecules.iter_mut().enumerate() {
+    for i in 0..n {
         let row = i / cols;
         let col_in_row = i % cols;
         // Serpentine: even rows left-to-right, odd rows right-to-left!
         let col = if row % 2 == 0 { col_in_row } else { (cols - 1).saturating_sub(col_in_row) };
         let tx = start_x + (col as f64) * col_step;
         let ty = start_y + (row as f64) * row_step;
-        if !m.atoms.is_empty() {
+        let mut shift: Option<(f64, f64)> = None;
+        if !scene.molecules[i].atoms.is_empty() {
+            let m = &mut scene.molecules[i];
             let (mut x1, mut y1, mut x2, mut y2) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for a in &m.atoms {
                 x1 = x1.min(a.x); y1 = y1.min(a.y); x2 = x2.max(a.x); y2 = y2.max(a.y);
@@ -762,10 +894,19 @@ pub fn wrap_serpentine_reaction_scheme(
                 a.x += dx;
                 a.y += dy;
             }
+            shift = Some((dx, dy));
             let r = 0.5 * (x2 - x1).hypot(y2 - y1).max(24.0);
             centers.push((tx, ty, r));
         } else {
             centers.push((tx, ty, 20.0));
+        }
+        if let Some((dx, dy)) = shift {
+            for c in &mut scene.aromatic_circles {
+                if c.molecule_idx == Some(i) {
+                    c.center_x += dx;
+                    c.center_y += dy;
+                }
+            }
         }
     }
 
@@ -862,5 +1003,98 @@ mod tests {
         let a = &analogs[0].molecule.atoms[6];
         assert!(!a.is_query && !a.is_unspecified_label && a.label.is_none());
         assert_eq!(a.explicit_num_hydrogens, None);
+    }
+
+    #[test]
+    fn test_markush_skips_invalid_substituent_and_picks_open_valence_auto_r1() {
+        let mut core = smiles_to_molecule("c1ccccc1C").unwrap();
+        core.atoms[6].label = Some("R1".to_string());
+        let analogs = enumerate_rgroup_library(&core, "OBn, ???INVALID, CO2Et, OTf", "", 14.4);
+        assert_eq!(analogs.len(), 3, "invalid substituent token must be skipped");
+        assert!(analogs.iter().all(|a| !a.r1_label.contains("INVALID")));
+
+        // Scaffold whose atom 0 is a fully substituted CF3 carbon (0 implicit H); auto-R1 must pick an aromatic CH.
+        let cf3_benzene = smiles_to_molecule("C(F)(F)(F)c1ccccc1").unwrap();
+        let auto_analogs = enumerate_rgroup_library(&cf3_benzene, "Me", "", 14.4);
+        assert_eq!(auto_analogs.len(), 1);
+        let val = CcVal::compute(&auto_analogs[0].molecule);
+        assert_eq!(val.sbo[0], 4, "auto-R1 must not attach to saturated CF3 carbon atom 0");
+        assert!(
+            (0..auto_analogs[0].molecule.atoms.len()).all(|i| val.sbo[i] <= val.expected_valence[i]),
+            "auto-R1 must not create any overvalent atom"
+        );
+    }
+
+    #[test]
+    fn test_disconnection_guards_nitro_quaternary_and_ester_sulfonate() {
+        let nitrobenzene = smiles_to_molecule("[O-][N+](=O)c1ccccc1").unwrap();
+        assert!(
+            !suggest_disconnections(&nitrobenzene, 14.4)
+                .iter()
+                .any(|h| h.reaction_name.contains("Buchwald")),
+            "nitrobenzene must not match Buchwald-Hartwig"
+        );
+        let nitromethane = smiles_to_molecule("C[N+](=O)[O-]").unwrap();
+        assert!(
+            !suggest_disconnections(&nitromethane, 14.4)
+                .iter()
+                .any(|h| h.reaction_name.contains("Reductive")),
+            "nitromethane must not match Reductive Amination"
+        );
+        let quat = smiles_to_molecule("C[N+](C)(C)C").unwrap();
+        assert!(
+            !suggest_disconnections(&quat, 14.4)
+                .iter()
+                .any(|h| h.reaction_name.contains("Reductive")),
+            "quaternary ammonium must not match Reductive Amination"
+        );
+        let ethyl_acetate = smiles_to_molecule("CC(=O)OCC").unwrap();
+        assert!(
+            !suggest_disconnections(&ethyl_acetate, 14.4)
+                .iter()
+                .any(|h| h.reaction_name.contains("Williamson")),
+            "ester C-O must not match Williamson Ether Synthesis"
+        );
+        let ethyl_mesylate = smiles_to_molecule("CS(=O)(=O)OCC").unwrap();
+        assert!(
+            !suggest_disconnections(&ethyl_mesylate, 14.4)
+                .iter()
+                .any(|h| h.reaction_name.contains("Williamson")),
+            "sulfonate ester C-O must not match Williamson Ether Synthesis"
+        );
+    }
+
+    #[test]
+    fn test_retrosynthesis_salt_exclusion_and_unique_stamped_ids() {
+        let salt = smiles_to_molecule("CC(=O)Nc1ccccc1.[Na+]").unwrap();
+        let hits = suggest_disconnections(&salt, 14.4);
+        let amide = hits
+            .iter()
+            .find(|h| h.reaction_name.contains("Amide"))
+            .expect("amide hit on salt");
+        assert!(
+            !amide.synthon_a.atoms.iter().any(|a| a.z == 11)
+                && !amide.synthon_b.atoms.iter().any(|a| a.z == 11),
+            "disconnected Na+ counterion must not be dumped into either synthon"
+        );
+
+        let mut scene = DocumentScene::default();
+        let mut nid = 1000u32;
+        stamp_retrosynthesis_scheme(&mut scene, &mut nid, &salt, amide, 100.0, 100.0);
+        let mut ids = std::collections::HashSet::new();
+        for m in &scene.molecules {
+            for a in &m.atoms {
+                assert!(ids.insert(a.id), "duplicate atom id {}", a.id);
+            }
+            for b in &m.bonds {
+                assert!(ids.insert(b.id), "duplicate bond id {}", b.id);
+            }
+        }
+        for arr in &scene.arrows {
+            assert!(ids.insert(arr.id), "duplicate arrow id {}", arr.id);
+        }
+        for cap in &scene.captions {
+            assert!(ids.insert(cap.id), "duplicate caption id {}", cap.id);
+        }
     }
 }

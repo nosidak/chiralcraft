@@ -50,6 +50,16 @@ pub struct MedChemReport {
     pub alerts: Vec<StructuralAlert>,
 }
 
+#[inline]
+fn is_h_atom(z: i32) -> bool {
+    matches!(z, 1 | 225 | 226)
+}
+
+#[inline]
+fn is_heavy_atom(z: i32) -> bool {
+    z > 0 && !is_h_atom(z)
+}
+
 /// Counts heavy-atom adjacency and simple ring membership via DFS.
 fn build_adj(mol: &ChemMolecule) -> Vec<Vec<(usize, i32)>> {
     let n = mol.atoms.len();
@@ -93,13 +103,21 @@ pub fn detect_structural_alerts(mol: &ChemMolecule) -> Vec<StructuralAlert> {
     let val = CcVal::compute(mol);
     let arom = CcAromaticityInfo::perceive(mol);
     let mut alerts = Vec::new();
+    let tot_h = |idx: usize| -> usize {
+        val.implicit_h_counts.get(idx).copied().unwrap_or(0) as usize
+            + adj[idx].iter().filter(|&&(nb, _)| is_h_atom(mol.atoms[nb].z)).count()
+    };
 
     // 1. Nitro / Nitroaromatic (-NO2)
     for i in 0..n {
         if mol.atoms[i].z == 7 {
             let oxy_nbrs: Vec<usize> = adj[i]
                 .iter()
-                .filter(|&&(nb, _)| mol.atoms[nb].z == 8 && adj[nb].len() == 1)
+                .filter(|&&(nb, _)| {
+                    mol.atoms[nb].z == 8
+                        && adj[nb].iter().filter(|&&(k, _)| is_heavy_atom(mol.atoms[k].z)).count() == 1
+                        && tot_h(nb) == 0
+                })
                 .map(|&(nb, _)| nb)
                 .collect();
             if oxy_nbrs.len() >= 2 {
@@ -235,11 +253,13 @@ pub fn detect_structural_alerts(mol: &ChemMolecule) -> Vec<StructuralAlert> {
     let mut arom_oh_carbons: Vec<(usize, usize)> = Vec::new();
     for i in 0..n {
         let z = mol.atoms[i].z;
-        let heavy_deg = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
-        let total_h = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize
-            + adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
-        if z == 7 && heavy_deg == 1 {
-            if let Some(&(nb, _)) = adj[i].iter().find(|&&(k, _)| mol.atoms[k].z == 6 && arom.is_atom_aromatic(k)) {
+        let heavy_deg = adj[i].iter().filter(|&&(nb, _)| is_heavy_atom(mol.atoms[nb].z)).count();
+        let total_h = tot_h(i);
+        if z == 7 && heavy_deg == 1 && total_h >= 2 {
+            if let Some(&(nb, _)) = adj[i]
+                .iter()
+                .find(|&&(k, ord)| ord == 1 && mol.atoms[k].z == 6 && arom.is_atom_aromatic(k))
+            {
                 alerts.push(StructuralAlert {
                     name: "Primary Aniline (metabolic aniline alert)",
                     category: "Brenk",
@@ -247,8 +267,11 @@ pub fn detect_structural_alerts(mol: &ChemMolecule) -> Vec<StructuralAlert> {
                     atom_indices: vec![i, nb],
                 });
             }
-        } else if z == 8 && heavy_deg == 1 {
-            if let Some(&(nb, _)) = adj[i].iter().find(|&&(k, _)| mol.atoms[k].z == 6 && arom.is_atom_aromatic(k)) {
+        } else if z == 8 && heavy_deg == 1 && total_h >= 1 {
+            if let Some(&(nb, _)) = adj[i]
+                .iter()
+                .find(|&&(k, ord)| ord == 1 && mol.atoms[k].z == 6 && arom.is_atom_aromatic(k))
+            {
                 arom_oh_carbons.push((nb, i));
             }
         } else if z == 16 && heavy_deg == 1 && total_h >= 1 {
@@ -297,6 +320,134 @@ pub fn detect_structural_alerts(mol: &ChemMolecule) -> Vec<StructuralAlert> {
     alerts
 }
 
+/// Estimates the strongest basic nitrogen pKa in `mol` for Pfizer Wager CNS MPO (`d_pka`).
+/// Distinguishes guanidines/amidines (~12.5), aliphatic amines (~9.8–10.5), imidazoles (~7.0),
+/// pyridines (~5.2), and anilines (~4.6), while excluding amides, sulfonamides, nitro,
+/// nitriles, pyrrole-like aromatic nitrogens, and permanently charged quaternary ammoniums.
+fn most_basic_pka(
+    mol: &ChemMolecule,
+    adj: &[Vec<(usize, i32)>],
+    val: &CcVal,
+    arom: &CcAromaticityInfo,
+) -> Option<f64> {
+    let n = mol.atoms.len();
+    let mut best: Option<f64> = None;
+    for i in 0..n {
+        let atom = &mol.atoms[i];
+        if atom.z != 7 {
+            continue;
+        }
+        let heavy_deg = adj[i].iter().filter(|&&(nb, _)| is_heavy_atom(mol.atoms[nb].z)).count();
+        let th = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize
+            + adj[i].iter().filter(|&&(nb, _)| is_h_atom(mol.atoms[nb].z)).count();
+        let is_arom = arom.is_atom_aromatic(i);
+        let has_double = adj[i].iter().any(|&(_, o)| o == 2);
+        let has_triple = adj[i].iter().any(|&(_, o)| o == 3);
+
+        // Exclude nitriles, isonitriles, and permanently quaternized nitrogens
+        if has_triple || (atom.charge > 0 && th == 0) || (!is_arom && !has_double && heavy_deg >= 4) {
+            continue;
+        }
+        // Exclude nitro, nitroso, and N-oxide nitrogens
+        let is_nitro_like = adj[i].iter().any(|&(nb, ord)| {
+            mol.atoms[nb].z == 8
+                && (ord >= 2
+                    || (mol.atoms[nb].charge < 0
+                        && adj[nb]
+                            .iter()
+                            .filter(|&&(k, _)| is_heavy_atom(mol.atoms[k].z))
+                            .count()
+                            == 1))
+        });
+        if is_nitro_like {
+            continue;
+        }
+        // Exclude sulfonamide nitrogens (bonded to S(=O)(=O))
+        let is_sulfonamide = adj[i].iter().any(|&(nb, _)| {
+            mol.atoms[nb].z == 16
+                && adj[nb]
+                    .iter()
+                    .filter(|&&(o, o_ord)| mol.atoms[o].z == 8 && o_ord == 2)
+                    .count()
+                    >= 2
+        });
+        if is_sulfonamide {
+            continue;
+        }
+
+        let pk: Option<f64> = if is_arom {
+            // Pyridine/imidazole-type imine N (:n: or protonated :[nH+]:); exclude pyrrole/indole [nH] & :n(-):
+            if heavy_deg == 2 && ((th == 0 && atom.charge == 0) || (th == 1 && atom.charge > 0)) {
+                let is_imidazole = adj[i].iter().any(|&(c, _)| {
+                    mol.atoms[c].z == 6
+                        && arom.is_atom_aromatic(c)
+                        && adj[c].iter().any(|&(n2, _)| {
+                            n2 != i
+                                && mol.atoms[n2].z == 7
+                                && arom.is_atom_aromatic(n2)
+                                && adj[n2].iter().any(|&(x, _)| {
+                                    x != c
+                                        && arom.is_atom_aromatic(x)
+                                        && adj[x].iter().any(|&(y, _)| {
+                                            y != n2
+                                                && y != c
+                                                && arom.is_atom_aromatic(y)
+                                                && adj[y].iter().any(|&(z, _)| z == i)
+                                        })
+                                })
+                        })
+                });
+                Some(if is_imidazole { 7.0 } else { 5.2 })
+            } else {
+                None
+            }
+        } else {
+            // Exclude amides / ureas / carbamates / imides (single-bonded to C=O or C=S)
+            let is_amide = adj[i].iter().any(|&(nb, ord)| {
+                ord == 1
+                    && mol.atoms[nb].z == 6
+                    && adj[nb]
+                        .iter()
+                        .any(|&(o, o_ord)| o_ord == 2 && matches!(mol.atoms[o].z, 8 | 16))
+            });
+            if is_amide {
+                None
+            } else {
+                // Guanidine / amidine: non-aromatic C(=N)-N without C=O/C=S
+                let is_guanidine_or_amidine = adj[i].iter().any(|&(c, ord)| {
+                    (ord == 1 || ord == 2)
+                        && mol.atoms[c].z == 6
+                        && !arom.is_atom_aromatic(c)
+                        && !adj[c]
+                            .iter()
+                            .any(|&(o, o_ord)| o_ord == 2 && matches!(mol.atoms[o].z, 8 | 16))
+                        && adj[c].iter().any(|&(k, k_ord)| k_ord == 2 && mol.atoms[k].z == 7)
+                        && adj[c].iter().filter(|&&(k, _)| mol.atoms[k].z == 7).count() >= 2
+                });
+                if is_guanidine_or_amidine {
+                    Some(12.5)
+                } else if has_double {
+                    // Simple imine (C=N, excluding oximes =N-OH)
+                    let is_imine = adj[i].iter().any(|&(c, ord)| ord == 2 && mol.atoms[c].z == 6)
+                        && !adj[i].iter().any(|&(k, _)| mol.atoms[k].z == 8);
+                    if is_imine { Some(7.0) } else { None }
+                } else if adj[i].iter().any(|&(nb, _)| arom.is_atom_aromatic(nb)) {
+                    // Aniline (Ar-NH2 / Ar-NHR / Ar-NR2)
+                    Some(4.6)
+                } else {
+                    // Aliphatic amine: primary/secondary ~10.5, tertiary ~9.8
+                    Some(if heavy_deg == 3 { 9.8 } else { 10.5 })
+                }
+            }
+        };
+
+        if let Some(v) = pk {
+            best = Some(best.map_or(v, |prev| prev.max(v)));
+        }
+    }
+    best
+}
+
 /// Computes full Medicinal Chemistry & ADMET Scorecard (Lipinski, Veber, Ghose, CNS MPO, QED, Fsp³, SA, PAINS).
 pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
     let rep = compute_analysis_report(mol);
@@ -306,7 +457,7 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
     let adj = build_adj(mol);
     let n = mol.atoms.len();
 
-    let heavy_atoms = mol.atoms.iter().filter(|a| a.z > 1).count();
+    let heavy_atoms = mol.atoms.iter().filter(|a| is_heavy_atom(a.z)).count();
     let mut hbd = 0usize;
     let mut hba = 0usize;
     let mut total_c = 0usize;
@@ -421,7 +572,9 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
         ramp_down(tpsa, 90.0, 120.0)
     };
     let d_hbd = ramp_down(hbd as f64, 0.5, 3.5);
-    let d_pka = props.pka.map(|p| ramp_down(p, 8.0, 10.0)).unwrap_or(1.0);
+    let d_pka = most_basic_pka(mol, &adj, &val, &arom)
+        .map(|p| ramp_down(p, 8.0, 10.0))
+        .unwrap_or(1.0);
     let cns_mpo = (d_logp + d_logd + d_mw + d_tpsa + d_hbd + d_pka).clamp(0.0, 6.0);
 
     let alerts = detect_structural_alerts(mol);
@@ -465,9 +618,33 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
     let heavy_bonds = mol
         .bonds
         .iter()
-        .filter(|b| b.begin_atom < n && b.end_atom < n && mol.atoms[b.begin_atom].z > 1 && mol.atoms[b.end_atom].z > 1)
+        .filter(|b| {
+            b.begin_atom < n
+                && b.end_atom < n
+                && b.begin_atom != b.end_atom
+                && is_heavy_atom(mol.atoms[b.begin_atom].z)
+                && is_heavy_atom(mol.atoms[b.end_atom].z)
+        })
         .count();
-    let ring_complexity = (heavy_bonds as isize - heavy_atoms as isize + 1).max(0) as f64;
+    let mut vis_h = vec![false; n];
+    let mut c_heavy = 0usize;
+    for i in 0..n {
+        if !is_heavy_atom(mol.atoms[i].z) || vis_h[i] {
+            continue;
+        }
+        c_heavy += 1;
+        let mut st = vec![i];
+        vis_h[i] = true;
+        while let Some(u) = st.pop() {
+            for &(v, _) in &adj[u] {
+                if is_heavy_atom(mol.atoms[v].z) && !vis_h[v] {
+                    vis_h[v] = true;
+                    st.push(v);
+                }
+            }
+        }
+    }
+    let ring_complexity = (heavy_bonds as isize - heavy_atoms as isize + c_heavy as isize).max(0) as f64;
     // Heavy-atom degree only: explicit H must not inflate complexity vs the implicit-H drawing.
     let bridgehead_like = (0..n)
         .filter(|&i| adj[i].iter().filter(|&&(k, _)| mol.atoms[k].z > 1).count() >= 4)
@@ -838,5 +1015,130 @@ mod tests {
         let a = compute_medchem_report(&ch4).sa_score;
         let b = compute_medchem_report(&ch4h).sa_score;
         assert!((a - b).abs() < 1e-9, "SA {a} vs {b}");
+    }
+
+    #[test]
+    fn test_most_basic_pka_and_cns_mpo_excludes_acids_and_nonbasic_n() {
+        let make = |atoms: &[i32], bonds: &[(usize, usize, i32)]| {
+            let mut m = ChemMolecule::new();
+            for (i, &z) in atoms.iter().enumerate() {
+                m.add_atom(ChemAtom::new(i as u32 + 1, z));
+            }
+            for (i, &(a, b, o)) in bonds.iter().enumerate() {
+                m.add_bond(i as u32 + 1, a, b, o, BondDisplay::Solid);
+            }
+            m
+        };
+        let basic_pka = |m: &ChemMolecule| {
+            let adj = build_adj(m);
+            let val = CcVal::compute(m);
+            let arom = CcAromaticityInfo::perceive(m);
+            most_basic_pka(m, &adj, &val, &arom)
+        };
+
+        // Phenol (acidic pKa ~9.95, no basic N): most_basic_pka is None -> CNS MPO gets full d_pka = 1.0
+        let phenol = make(
+            &[6, 6, 6, 6, 6, 6, 8],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (0, 6, 1)],
+        );
+        assert_eq!(basic_pka(&phenol), None);
+        assert!(compute_medchem_report(&phenol).cns_mpo > 4.5);
+
+        // Glycine (H2N-CH2-COOH): basic amine pKa ~10.5 must NOT be masked by -COOH
+        let glycine = make(
+            &[7, 6, 6, 8, 8],
+            &[(0, 1, 1), (1, 2, 1), (2, 3, 2), (2, 4, 1)],
+        );
+        assert_eq!(basic_pka(&glycine), Some(10.5));
+
+        // Guanidine (~12.5), pyridine (~5.2), imidazole (~7.0), aniline (~4.6), triethylamine (~9.8)
+        let guanidine = make(&[7, 6, 7, 7], &[(0, 1, 1), (1, 2, 2), (1, 3, 1)]);
+        assert_eq!(basic_pka(&guanidine), Some(12.5));
+
+        let pyridine = make(
+            &[6, 6, 6, 6, 6, 7],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1)],
+        );
+        assert_eq!(basic_pka(&pyridine), Some(5.2));
+
+        let imidazole = make(
+            &[6, 6, 7, 6, 7],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 0, 1)],
+        );
+        assert_eq!(basic_pka(&imidazole), Some(7.0));
+
+        let aniline = make(
+            &[6, 6, 6, 6, 6, 6, 7],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (0, 6, 1)],
+        );
+        assert_eq!(basic_pka(&aniline), Some(4.6));
+
+        let triethylamine = make(&[7, 6, 6, 6], &[(0, 1, 1), (0, 2, 1), (0, 3, 1)]);
+        assert_eq!(basic_pka(&triethylamine), Some(9.8));
+
+        // Non-basic N excluded: acetamide, sulfonamide, nitrile, nitro, quaternary ammonium
+        let acetamide = make(&[6, 6, 8, 7], &[(0, 1, 1), (1, 2, 2), (1, 3, 1)]);
+        assert_eq!(basic_pka(&acetamide), None);
+
+        let sulfonamide = make(&[6, 16, 8, 8, 7], &[(0, 1, 1), (1, 2, 2), (1, 3, 2), (1, 4, 1)]);
+        assert_eq!(basic_pka(&sulfonamide), None);
+
+        let nitrile = make(&[6, 6, 7], &[(0, 1, 1), (1, 2, 3)]);
+        assert_eq!(basic_pka(&nitrile), None);
+
+        let mut quat = make(&[7, 6, 6, 6, 6], &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]);
+        quat.atoms[0].charge = 1;
+        assert_eq!(basic_pka(&quat), None);
+    }
+
+    #[test]
+    fn test_alerts_nitrous_acid_catechol_and_disconnected_sa_ring_complexity() {
+        let make = |atoms: &[i32], bonds: &[(usize, usize, i32)]| {
+            let mut m = ChemMolecule::new();
+            for (i, &z) in atoms.iter().enumerate() {
+                m.add_atom(ChemAtom::new(i as u32 + 1, z));
+            }
+            for (i, &(a, b, o)) in bonds.iter().enumerate() {
+                m.add_bond(i as u32 + 1, a, b, o, BondDisplay::Solid);
+            }
+            m
+        };
+
+        // Nitrous acid (HO-N=O) must NOT fire Aliphatic Nitro Group
+        let hno2 = make(&[8, 7, 8], &[(0, 1, 1), (1, 2, 2)]);
+        assert!(
+            !detect_structural_alerts(&hno2).iter().any(|a| a.name.contains("Nitro")),
+            "HO-N=O must not trigger nitro alert"
+        );
+
+        // True catechol (ortho-dihydroxybenzene) fires Catechol; ortho-carbonyl C=O does not
+        let catechol = make(
+            &[6, 6, 6, 6, 6, 6, 8, 8],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (0, 6, 1), (1, 7, 1)],
+        );
+        assert!(detect_structural_alerts(&catechol).iter().any(|a| a.name.contains("Catechol")));
+
+        let mut dione = make(
+            &[6, 6, 6, 6, 6, 6, 8, 8],
+            &[(0, 1, 1), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (0, 6, 2), (1, 7, 2)],
+        );
+        // Even if the ring bonds were marked aromatic (order 6), C=O (order 2, 0 H) must not fire Catechol
+        for b in &mut dione.bonds[..6] {
+            b.order = 6;
+        }
+        assert!(!detect_structural_alerts(&dione).iter().any(|a| a.name.contains("Catechol")));
+
+        // Disconnected counterion (benzene + Na+) must preserve benzene's ring_complexity = 1
+        let benzene = make(
+            &[6, 6, 6, 6, 6, 6],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1)],
+        );
+        let mut benzene_salt = benzene.clone();
+        let mut na = ChemAtom::new(7, 11);
+        na.charge = 1;
+        benzene_salt.add_atom(na);
+        let sa_benz = compute_medchem_report(&benzene).sa_score;
+        let sa_salt = compute_medchem_report(&benzene_salt).sa_score;
+        assert!(sa_salt > sa_benz, "adding Na+ must not wipe out benzene ring complexity ({sa_salt} vs {sa_benz})");
     }
 }

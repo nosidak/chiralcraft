@@ -52,11 +52,23 @@ pub fn compute_analysis_report(mol: &ChemMolecule) -> AnalysisReport {
     // Elemental analysis (% by atomic weight, isotope/D/T-aware via CsFormulaProperties)
     let elem_analysis = fp.format_elemental_analysis();
 
+    if mol.atoms.is_empty() {
+        return AnalysisReport {
+            formula,
+            exact_mass,
+            mol_weight,
+            mz_peaks: Vec::new(),
+            elem_analysis,
+        };
+    }
+
     let val = CcVal::compute(mol);
     let mut counts: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
     for (i, a) in mol.atoms.iter().enumerate() {
         if a.z > 0 {
-            *counts.entry(a.z).or_default() += 1;
+            if a.isotope == 0 && (1..=118).contains(&a.z) {
+                *counts.entry(a.z).or_default() += 1;
+            }
             let ih = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize;
             if ih > 0 {
                 *counts.entry(1).or_default() += ih;
@@ -75,13 +87,21 @@ pub fn compute_analysis_report(mol: &ChemMolecule) -> AnalysisReport {
     let p2 = (0.5 * nc * (nc - 1.0).max(0.0) * 0.0108_f64.powi(2) + no * 0.00205 + ns * 0.044 + ncl * 0.320 + nbr * 0.973) * 100.0;
     let max_p = 100.0_f64.max(p1).max(p2);
     let scale = 100.0 / max_p;
-    let mut mz_peaks = vec![(exact_mass, ((100.0 * scale) * 10.0).round() / 10.0)];
+    let q = fp.total_charge().abs().max(1.0);
+    let base_mz = exact_mass / q;
+    let mut mz_peaks = vec![(base_mz, ((100.0 * scale) * 10.0).round() / 10.0)];
     if p1 * scale >= 0.1 {
-        mz_peaks.push((exact_mass + 1.00335, ((p1 * scale) * 10.0).round() / 10.0));
+        mz_peaks.push((base_mz + 1.00335 / q, ((p1 * scale) * 10.0).round() / 10.0));
     }
     if p2 * scale >= 0.1 {
-        let dm2 = if ncl > 0.0 || nbr > 0.0 { 1.99705 } else { 2.0042 };
-        mz_peaks.push((exact_mass + dm2, ((p2 * scale) * 10.0).round() / 10.0));
+        let dm2 = if ncl > 0.0 || nbr > 0.0 {
+            1.99705
+        } else if ns > 0.0 {
+            1.99580
+        } else {
+            2.0042
+        };
+        mz_peaks.push((base_mz + dm2 / q, ((p2 * scale) * 10.0).round() / 10.0));
     }
 
     AnalysisReport {
@@ -141,8 +161,10 @@ fn bond_in_ring(n: usize, adj: &[Vec<(usize, i32)>], u: usize, v: usize) -> bool
 /// Estimate ChiralCraft Chemical Properties using Ertl tPSA, Wildman-Crippen LogP/MR,
 /// Joback-Reid BP/MP, Delaney ESOL LogS, Meylan-Howard Henry, and Hammett-corrected pKa.
 pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
+    let is_h = |z: i32| matches!(z, 1 | 225 | 226);
+    let is_heavy = |z: i32| z > 0 && !is_h(z);
     let n = mol.atoms.len();
-    if n == 0 || !mol.atoms.iter().any(|a| a.z > 1) {
+    if n == 0 || !mol.atoms.iter().any(|a| is_heavy(a.z)) {
         return ChemicalProperties {
             boiling_point_k: 0.0,
             melting_point_k: 0.0,
@@ -175,7 +197,7 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
 
     let total_h_of = |i: usize| -> usize {
         let imp = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize;
-        let exp = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
+        let exp = adj[i].iter().filter(|&&(nb, _)| is_h(mol.atoms[nb].z)).count();
         imp + exp
     };
     let is_carbonyl_c = |i: usize| -> bool {
@@ -187,12 +209,37 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
                 .iter()
                 .any(|&(nb, o)| o == 1 && mol.atoms[nb].z == 8 && total_h_of(nb) >= 1)
     };
-    let is_ester_c = |i: usize| -> bool {
-        is_carbonyl_c(i)
-            && adj[i].iter().any(|&(nb, o)| {
-                o == 1 && mol.atoms[nb].z == 8 && total_h_of(nb) == 0 && adj[nb].len() >= 2
-            })
-    };
+    // Exact 1-to-1 Joback-Reid oxygen ownership for -COOH, -COO-, >C=O, carbonates, and anhydrides:
+    // each carbonyl claims its =O and at most one unconsumed single-bonded O so carbonate's second
+    // -O- is still counted and anhydride's bridging -O- is never double-counted.
+    let mut oxy_consumed = vec![false; n];
+    let mut c_is_cooh = vec![false; n];
+    let mut c_is_ester = vec![false; n];
+    for i in 0..n {
+        if !is_carbonyl_c(i) {
+            continue;
+        }
+        for &(nb, o) in &adj[i] {
+            if o == 2 && mol.atoms[nb].z == 8 {
+                oxy_consumed[nb] = true;
+            }
+        }
+        if let Some(&(oh_nb, _)) = adj[i].iter().find(|&&(nb, o)| {
+            o == 1 && mol.atoms[nb].z == 8 && total_h_of(nb) >= 1 && !oxy_consumed[nb]
+        }) {
+            c_is_cooh[i] = true;
+            oxy_consumed[oh_nb] = true;
+        } else if let Some(&(o_nb, _)) = adj[i].iter().find(|&&(nb, o)| {
+            o == 1
+                && mol.atoms[nb].z == 8
+                && total_h_of(nb) == 0
+                && adj[nb].len() >= 2
+                && !oxy_consumed[nb]
+        }) {
+            c_is_ester[i] = true;
+            oxy_consumed[o_nb] = true;
+        }
+    }
 
     let mut tpsa = 0.0_f64;
     let mut log_p = 0.0_f64;
@@ -210,12 +257,12 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
 
     for i in 0..n {
         let atom = &mol.atoms[i];
-        if atom.z == 1 || atom.z <= 0 {
+        if !is_heavy(atom.z) {
             continue;
         }
         heavy_atoms += 1;
         let th = total_h_of(i);
-        let heavy_deg = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
+        let heavy_deg = adj[i].iter().filter(|&&(nb, _)| is_heavy(mol.atoms[nb].z)).count();
         let n_double = adj[i].iter().filter(|&&(_, o)| o == 2).count();
         let has_double = n_double > 0;
         let has_triple = adj[i].iter().any(|&(_, o)| o == 3);
@@ -223,7 +270,7 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
         let ring = in_ring[i];
         let hetero_nbs = adj[i]
             .iter()
-            .filter(|&&(nb, _)| mol.atoms[nb].z != 6 && mol.atoms[nb].z != 1)
+            .filter(|&&(nb, _)| is_heavy(mol.atoms[nb].z) && mol.atoms[nb].z != 6)
             .count();
         let carbonyl_nbs = adj[i].iter().filter(|&&(nb, _)| is_carbonyl_c(nb)).count();
         if is_arom {
@@ -391,19 +438,24 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
             53 => (0.8857, 14.020, 0.1230, 1.0570),
             _ => (0.0, 2.5, 0.1230, 1.0570),
         };
-        log_p += c_lp + (th as f64) * h_lp;
+        let ionic_lp = if matches!(atom.z, 7 | 8) && atom.charge != 0 {
+            -1.0 * (atom.charge.abs() as f64)
+        } else {
+            0.0
+        };
+        log_p += c_lp + ionic_lp + (th as f64) * h_lp;
         mr += c_mr + (th as f64) * h_mr;
 
         // ---- 3. Joback-Reid (1987) Group Contributions for BP (Tb) & MP (Tm) ----
         // Official published Joback-Reid ΔTb / ΔTm increments:
         match atom.z {
             6 => {
-                if is_carboxylic_c(i) {
-                    // -COOH group (accounts for C, =O, and -OH together)
+                if c_is_cooh[i] {
+                    // -COOH group (accounts for C, =O, and one -OH together)
                     bp_sum += 169.09;
                     mp_sum += 155.50;
-                } else if is_ester_c(i) {
-                    // -COO- ester group (accounts for C, =O, and -O- together)
+                } else if c_is_ester[i] {
+                    // -COO- ester group (accounts for C, =O, and one -O- together)
                     bp_sum += 81.10;
                     mp_sum += 53.60;
                 } else if is_carbonyl_c(i) {
@@ -447,9 +499,8 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
                 }
             }
             8 => {
-                // Skip oxygens already counted inside -COOH or -COO- or >C=O
-                let part_of_carbonyl = adj[i].iter().any(|&(nb, _)| is_carbonyl_c(nb));
-                if !part_of_carbonyl {
+                // Skip oxygens already counted inside -COOH, -COO-, or >C=O
+                if !oxy_consumed[i] {
                     if th >= 1 {
                         if adj[i].iter().any(|&(nb, _)| arom.is_atom_aromatic(nb)) {
                             bp_sum += 76.34; // phenol -OH
@@ -534,8 +585,30 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
             if adj[i].iter().any(|&(nb, _)| arom.is_atom_aromatic(nb)) {
                 pka_phenol = Some(9.95);
             }
-        } else if atom.z == 7 && !is_arom && !has_double && !has_triple && carbonyl_nbs == 0 {
-            pka_amine = Some(10.5);
+        } else if atom.z == 7
+            && !is_arom
+            && !has_double
+            && !has_triple
+            && carbonyl_nbs == 0
+            && heavy_deg <= 3
+            && (atom.charge <= 0 || th >= 1)
+        {
+            let is_sulfonamide = adj[i].iter().any(|&(nb, _)| {
+                mol.atoms[nb].z == 16
+                    && adj[nb]
+                        .iter()
+                        .filter(|&&(o, ord)| mol.atoms[o].z == 8 && ord == 2)
+                        .count()
+                        >= 2
+            });
+            if !is_sulfonamide {
+                let pk = if adj[i].iter().any(|&(nb, _)| arom.is_atom_aromatic(nb)) {
+                    4.6
+                } else {
+                    10.5
+                };
+                pka_amine = Some(pka_amine.map_or(pk, |prev| prev.max(pk)));
+            }
         }
     }
 
@@ -543,10 +616,10 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
         if b.order == 1 && b.begin_atom < n && b.end_atom < n && b.begin_atom != b.end_atom {
             let a1 = &mol.atoms[b.begin_atom];
             let a2 = &mol.atoms[b.end_atom];
-            let hdeg1 = adj[b.begin_atom].iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
-            let hdeg2 = adj[b.end_atom].iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
-            if a1.z > 1
-                && a2.z > 1
+            let hdeg1 = adj[b.begin_atom].iter().filter(|&&(nb, _)| is_heavy(mol.atoms[nb].z)).count();
+            let hdeg2 = adj[b.end_atom].iter().filter(|&&(nb, _)| is_heavy(mol.atoms[nb].z)).count();
+            if is_heavy(a1.z)
+                && is_heavy(a2.z)
                 && hdeg1 > 1
                 && hdeg2 > 1
                 && !bond_in_ring(n, &adj, b.begin_atom, b.end_atom)
@@ -566,7 +639,11 @@ pub fn estimate_chemical_properties(mol: &ChemMolecule) -> ChemicalProperties {
     let boiling_point_k = 198.2 + bp_sum;
     let melting_point_k = 122.5 + mp_sum;
     // Joback-Reid critical & thermochemical estimates calibrated to Aspirin (Tc 797.6 K, Pc 35.8 Bar, Vc 481.5, G -526.6, Hf -671.6)
-    let n_atoms_total = heavy_atoms + (0..n).map(&total_h_of).sum::<usize>();
+    let n_atoms_total = heavy_atoms
+        + (0..n)
+            .filter(|&i| is_heavy(mol.atoms[i].z))
+            .map(&total_h_of)
+            .sum::<usize>();
     let tc_ratio = (0.584 + 0.011 * (heavy_atoms as f64)).min(0.84);
     let critical_temp_k = boiling_point_k / tc_ratio.max(0.58);
     let critical_pres_bar = (0.113 + 0.0032 * (n_atoms_total as f64) - 0.0012 * (heavy_atoms as f64))
@@ -620,5 +697,99 @@ mod tests {
         // Dimethyl sulfone: 8.38 + 2*17.07
         let dms = mol(&[6, 16, 6, 8, 8], &[(0, 1, 1), (1, 2, 1), (1, 3, 2), (1, 4, 2)]);
         assert!((estimate_chemical_properties(&dms).tpsa - 42.52).abs() < 0.01);
+    }
+
+    #[test]
+    fn analysis_report_handles_empty_charge_isotopes_and_sulfur_dm2() {
+        // 1. Empty molecule -> empty mz_peaks
+        let empty = ChemMolecule::new();
+        assert!(compute_analysis_report(&empty).mz_peaks.is_empty());
+
+        // 2. Doubly-charged ion (q = 2) divides base m/z and dm1 by 2
+        let mut dication = mol(&[6, 6, 7, 7], &[(0, 1, 1), (0, 2, 1), (1, 3, 1)]);
+        dication.atoms[2].charge = 1;
+        dication.atoms[3].charge = 1;
+        let rep2 = compute_analysis_report(&dication);
+        assert!((rep2.mz_peaks[0].0 - rep2.exact_mass / 2.0).abs() < 1e-6);
+        assert!(rep2.mz_peaks.len() >= 2);
+        assert!((rep2.mz_peaks[1].0 - rep2.mz_peaks[0].0 - 1.00335 / 2.0).abs() < 1e-5);
+
+        // 3. Explicit 13C atom is skipped from natural-abundance M+1 counts
+        let mut c13 = ChemMolecule::new();
+        let mut a = ChemAtom::new(1, 6);
+        a.isotope = 13;
+        c13.add_atom(a);
+        let rep13 = compute_analysis_report(&c13);
+        assert_eq!(rep13.mz_peaks.len(), 1);
+
+        // 4. Sulfur uses 1.99580 Da for M+2 whereas oxygen uses 2.0042 Da
+        let h2s = mol(&[16], &[]);
+        let rep_s = compute_analysis_report(&h2s);
+        assert!(rep_s.mz_peaks.len() >= 2);
+        assert!((rep_s.mz_peaks[1].0 - rep_s.mz_peaks[0].0 - 1.99580).abs() < 1e-5);
+
+        let h2o = mol(&[8], &[]);
+        let rep_o = compute_analysis_report(&h2o);
+        assert!(rep_o.mz_peaks.len() >= 2);
+        assert!((rep_o.mz_peaks[1].0 - rep_o.mz_peaks[0].0 - 2.0042).abs() < 1e-5);
+    }
+
+    #[test]
+    fn properties_deuterium_pka_ionic_logp_and_carbonate_anhydride_bp() {
+        // 1. Deuterated ethane CD3-CH3 matches CH3-CH3 for heavy-atom properties (MR, Vc, LogP)
+        let ethane = mol(&[6, 6], &[(0, 1, 1)]);
+        let mut ethane_d3 = mol(&[6, 6, 225, 225, 225], &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]);
+        // Ensure D is treated as H, not a heavy atom
+        let p_h = estimate_chemical_properties(&ethane);
+        let p_d = estimate_chemical_properties(&ethane_d3);
+        assert!((p_h.molar_refractivity - p_d.molar_refractivity).abs() < 0.15);
+        assert!((p_h.critical_vol - p_d.critical_vol).abs() < 0.1);
+        assert!((p_h.log_p - p_d.log_p).abs() < 0.05);
+        // Pure D2 has no heavy atoms
+        ethane_d3.atoms.clear();
+        ethane_d3.bonds.clear();
+        ethane_d3.add_atom(ChemAtom::new(1, 225));
+        ethane_d3.add_atom(ChemAtom::new(2, 225));
+        ethane_d3.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        assert_eq!(estimate_chemical_properties(&ethane_d3).critical_vol, 0.0);
+
+        // 2. Quaternary ammonium and sulfonamide have no amine pKa; aniline is ~4.6
+        let mut quat = mol(&[7, 6, 6, 6, 6], &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]);
+        quat.atoms[0].charge = 1;
+        assert_eq!(estimate_chemical_properties(&quat).pka, None);
+
+        let sulfonamide = mol(
+            &[6, 16, 8, 8, 7],
+            &[(0, 1, 1), (1, 2, 2), (1, 3, 2), (1, 4, 1)],
+        );
+        assert_eq!(estimate_chemical_properties(&sulfonamide).pka, None);
+
+        let aniline = mol(
+            &[6, 6, 6, 6, 6, 6, 7],
+            &[(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1), (0, 6, 1)],
+        );
+        assert_eq!(estimate_chemical_properties(&aniline).pka, Some(4.6));
+
+        // 3. Protonated methylamine retains basic pKa and has lower LogP than neutral methylamine
+        let me_nh2 = mol(&[6, 7], &[(0, 1, 1)]);
+        let mut me_nh3_pos = me_nh2.clone();
+        me_nh3_pos.atoms[1].charge = 1;
+        let p_neut = estimate_chemical_properties(&me_nh2);
+        let p_prot = estimate_chemical_properties(&me_nh3_pos);
+        assert_eq!(p_prot.pka, Some(10.5));
+        assert!(p_prot.log_p < p_neut.log_p, "protonated {} should be < neutral {}", p_prot.log_p, p_neut.log_p);
+
+        // 4. Dimethyl carbonate counts second -O- (348.88 K) and acetic anhydride does not double-count bridging -O- (403.21 K)
+        let dmc = mol(
+            &[6, 8, 6, 8, 8, 6],
+            &[(0, 1, 1), (1, 2, 1), (2, 3, 2), (2, 4, 1), (4, 5, 1)],
+        );
+        assert!((estimate_chemical_properties(&dmc).boiling_point_k - 348.88).abs() < 0.05);
+
+        let ac2o = mol(
+            &[6, 6, 8, 8, 6, 8, 6],
+            &[(0, 1, 1), (1, 2, 2), (1, 3, 1), (3, 4, 1), (4, 5, 2), (4, 6, 1)],
+        );
+        assert!((estimate_chemical_properties(&ac2o).boiling_point_k - 403.21).abs() < 0.05);
     }
 }

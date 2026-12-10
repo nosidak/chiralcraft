@@ -12,15 +12,16 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use chiralcraft_chem::ChemMolecule;
 use chiralcraft_doc::{
     clean_up_structure_preserving_stereo, svg_contains_chiralcraft_document, CopyBackground,
-    DocumentSettings, ExportOptions, InteractiveDocument,
+    DocumentSettings, ExportOptions, InteractiveDocument, SceneArrow,
 };
 use chiralcraft_formats::{
     cif_to_molecule_with_cell, cml_to_molecules, ct_to_molecule, inchi_to_inchikey,
-    molecule_to_cml, molecule_to_ct, molecule_to_emf, molecule_to_eps, molecule_to_inchi,
-    molecule_to_molfile_v3000, molecule_to_skc, molecule_to_sln, molecule_to_smiles,
-    molecule_to_tgf, molecules_to_sdf, molfile_to_molecule,
+    molecule_to_ct, molecule_to_emf, molecule_to_eps, molecule_to_inchi,
+    molecule_to_molfile_v3000, molecule_to_sln, molecule_to_smiles,
+    molecule_to_tgf, molecules_to_cml, molecules_to_sdf, molecules_to_skc, molfile_to_molecule,
     molfile_v3000_to_molecule, pdb_to_molecule, poscar_to_molecule_with_cell,
     quantum_file_to_molecule, reaction_to_rxn_v2000, rxn_to_reaction, sdf_to_molecules,
     skc_to_molecules, smiles_to_molecule, tgf_to_molecules, xyz_to_molecule, CdxmlDocument,
@@ -90,7 +91,8 @@ pub fn copy_svg_to_os_clipboard(svg: &str) -> Result<&'static str, String> {
                 .take()
                 .map(|mut stdin| stdin.write_all(svg.as_bytes()).is_ok())
                 .unwrap_or(false);
-            if write_ok && child.wait().map(|s| s.success()).unwrap_or(false) {
+            let status = child.wait();
+            if write_ok && status.map(|s| s.success()).unwrap_or(false) {
                 return Ok("Wayland image/svg+xml");
             }
         }
@@ -108,7 +110,8 @@ pub fn copy_svg_to_os_clipboard(svg: &str) -> Result<&'static str, String> {
                 .take()
                 .map(|mut stdin| stdin.write_all(svg.as_bytes()).is_ok())
                 .unwrap_or(false);
-            if write_ok && child.wait().map(|s| s.success()).unwrap_or(false) {
+            let status = child.wait();
+            if write_ok && status.map(|s| s.success()).unwrap_or(false) {
                 return Ok("X11 image/svg+xml");
             }
         }
@@ -193,6 +196,7 @@ fn load_document_raw(path: &str) -> Result<(InteractiveDocument, Option<CrystalU
         let mut doc =
             InteractiveDocument::new_saved_seed(path, DocumentSettings::acs_document_1996());
         let mut cell_opt = None;
+        let mut rxn_split: Option<usize> = None;
         let mols = if low.ends_with(".sdf") || low.ends_with(".sd") {
             sdf_to_molecules(&fs::read_to_string(path).map_err(|e| e.to_string())?)?
                 .into_iter()
@@ -200,6 +204,7 @@ fn load_document_raw(path: &str) -> Result<(InteractiveDocument, Option<CrystalU
                 .collect()
         } else if low.ends_with(".rxn") {
             let rxn = rxn_to_reaction(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+            rxn_split = Some(rxn.reactants.len());
             let mut all = rxn.reactants;
             all.extend(rxn.products);
             all
@@ -269,9 +274,53 @@ fn load_document_raw(path: &str) -> Result<(InteractiveDocument, Option<CrystalU
             return Err("Unsupported input format".to_string());
         };
         let mut mols = mols;
-        chiralcraft_doc::rescale_angstrom_molecules(&mut mols, doc.settings.bond_length_pt);
-        // Crystal cells keep their fractional frame aligned with the atoms; don't move those.
+        // Crystal cells keep their fractional frame aligned with the atoms; don't rescale or move those.
         if cell_opt.is_none() {
+            chiralcraft_doc::rescale_angstrom_molecules(&mut mols, doc.settings.bond_length_pt);
+            if let Some(n_reactants) = rxn_split {
+                let gap = 24.0;
+                let arrow_len = 48.0;
+                let mid_y = 200.0;
+                let mut cursor_x = 60.0;
+                let place_mol = |m: &mut ChemMolecule, x_cur: &mut f64| {
+                    if m.atoms.is_empty() {
+                        return;
+                    }
+                    let min_x = m.atoms.iter().map(|a| a.x).fold(f64::INFINITY, f64::min);
+                    let max_x = m.atoms.iter().map(|a| a.x).fold(f64::NEG_INFINITY, f64::max);
+                    let min_y = m.atoms.iter().map(|a| a.y).fold(f64::INFINITY, f64::min);
+                    let max_y = m.atoms.iter().map(|a| a.y).fold(f64::NEG_INFINITY, f64::max);
+                    let dx = *x_cur - min_x;
+                    let dy = mid_y - 0.5 * (min_y + max_y);
+                    for a in &mut m.atoms {
+                        a.x += dx;
+                        a.y += dy;
+                    }
+                    *x_cur += (max_x - min_x) + gap;
+                };
+                for m in mols.iter_mut().take(n_reactants) {
+                    place_mol(m, &mut cursor_x);
+                }
+                let arrow_tail_x = if n_reactants > 0 { cursor_x } else { cursor_x + gap };
+                let arrow_head_x = arrow_tail_x + arrow_len;
+                cursor_x = arrow_head_x + gap;
+                for m in mols.iter_mut().skip(n_reactants) {
+                    place_mol(m, &mut cursor_x);
+                }
+                let arrow_id = chiralcraft_doc::renumber_molecule_ids(&mut mols, 1);
+                doc.scene.molecules.extend(mols);
+                doc.scene.arrows.push(SceneArrow {
+                    id: arrow_id,
+                    tail: (arrow_tail_x, mid_y),
+                    head: (arrow_head_x, mid_y),
+                    arrowhead_head: "Full".to_string(),
+                    arrowhead_tail: None,
+                    no_go: None,
+                    dipole: false,
+                });
+                mark_loaded(&mut doc);
+                return Ok((doc, cell_opt));
+            }
             chiralcraft_doc::layout_imported_molecules(&mut mols, 540.0, 719.75);
         }
         chiralcraft_doc::renumber_molecule_ids(&mut mols, 1);
@@ -348,7 +397,13 @@ pub fn save_document_any_styled(
         let transparent = matches!(opts.copy_bg, CopyBackground::Transparent);
         return atomic_write_text(
             out_path,
-            &doc.to_svg_styled(transparent, dark_ink, rear_opacity, crossing_clearance_pt),
+            &doc.to_svg_styled_padded(
+                transparent,
+                dark_ink,
+                rear_opacity,
+                crossing_clearance_pt,
+                opts.svg_padding_pt,
+            ),
         );
     }
     if low.ends_with(".pdf") {
@@ -396,7 +451,22 @@ pub fn save_document_any_styled(
             .arrows
             .first()
             .map(|a| 0.5 * (a.tail.0 + a.head.0))
-            .unwrap_or(240.0);
+            .unwrap_or_else(|| {
+                let mut min_cx = f64::INFINITY;
+                let mut max_cx = f64::NEG_INFINITY;
+                for m in &doc.scene.molecules {
+                    if !m.atoms.is_empty() {
+                        let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64);
+                        min_cx = min_cx.min(cx);
+                        max_cx = max_cx.max(cx);
+                    }
+                }
+                if min_cx.is_finite() && max_cx.is_finite() {
+                    0.5 * (min_cx + max_cx)
+                } else {
+                    240.0
+                }
+            });
         let mut reactants = Vec::new();
         let mut products = Vec::new();
         for m in &doc.scene.molecules {
@@ -427,29 +497,32 @@ pub fn save_document_any_styled(
         atomic_write_text(out_path, &molecule_to_molfile_v3000(mol, &doc.name))
     } else if low.ends_with(".xyz") {
         let mut out = format!("{}\n{}\n", mol.atoms.len(), doc.name.replace(['\r', '\n'], " "));
-        const PT_PER_ANG: f64 = 14.40 / 1.54;
+        let pt_per_ang = (doc.settings.bond_length_pt / 1.54).max(1e-6);
         for a in &mol.atoms {
             let sym = chiralcraft_chem::get_element(a.z).map(|e| e.symbol).unwrap_or("C");
             out.push_str(&format!(
                 "{sym:<2} {:12.6} {:12.6} {:12.6}\n",
-                a.x / PT_PER_ANG,
-                -a.y / PT_PER_ANG,
-                a.z_coord / PT_PER_ANG
+                a.x / pt_per_ang,
+                -a.y / pt_per_ang,
+                a.z_coord / pt_per_ang
             ));
         }
         atomic_write_text(out_path, &out)
     } else if low.ends_with(".ct") {
         atomic_write_text(out_path, &molecule_to_ct(mol, &doc.name))
     } else if low.ends_with(".tgf") {
-        atomic_write_text(out_path, &molecule_to_tgf(mol))
+        let merged = merge_molecules_for_export(&doc.scene.molecules);
+        atomic_write_text(out_path, &molecule_to_tgf(&merged))
     } else if low.ends_with(".cml") {
-        atomic_write_text(out_path, &molecule_to_cml(mol))
+        atomic_write_text(out_path, &molecules_to_cml(&doc.scene.molecules))
     } else if low.ends_with(".eps") {
-        atomic_write_text(out_path, &molecule_to_eps(mol))
+        let merged = merge_molecules_for_export(&doc.scene.molecules);
+        atomic_write_text(out_path, &molecule_to_eps(&merged))
     } else if low.ends_with(".emf") {
-        atomic_write_bytes(out_path, &molecule_to_emf(mol))
+        let merged = merge_molecules_for_export(&doc.scene.molecules);
+        atomic_write_bytes(out_path, &molecule_to_emf(&merged))
     } else if low.ends_with(".skc") {
-        atomic_write_bytes(out_path, &molecule_to_skc(mol))
+        atomic_write_bytes(out_path, &molecules_to_skc(&doc.scene.molecules))
     } else if low.ends_with(".sln") {
         atomic_write_text(out_path, &molecule_to_sln(mol))
     } else if low.ends_with(".inchi") {
@@ -459,6 +532,34 @@ pub fn save_document_any_styled(
     } else {
         Err(format!("Unsupported output format for '{out_path}'"))
     }
+}
+
+fn merge_molecules_for_export(mols: &[ChemMolecule]) -> ChemMolecule {
+    if mols.len() == 1 {
+        return mols[0].clone();
+    }
+    let mut merged = ChemMolecule::default();
+    let mut next_id = 1u32;
+    for m in mols {
+        let base = merged.atoms.len();
+        for a in &m.atoms {
+            let mut na = a.clone();
+            na.id = next_id;
+            next_id += 1;
+            merged.atoms.push(na);
+        }
+        for b in &m.bonds {
+            if b.begin_atom < m.atoms.len() && b.end_atom < m.atoms.len() {
+                let mut nb = b.clone();
+                nb.id = next_id;
+                next_id += 1;
+                nb.begin_atom += base;
+                nb.end_atom += base;
+                merged.bonds.push(nb);
+            }
+        }
+    }
+    merged
 }
 
 pub fn save_document_any(doc: &InteractiveDocument, out_path: &str) -> Result<(), String> {
@@ -509,5 +610,46 @@ mod audit_b_io_tests {
         });
         assert!(doc.revert());
         assert_eq!(doc.scene.molecules.len(), 3, "Revert must restore the opened file, not a blank page");
+    }
+
+    #[test]
+    fn test_rxn_roundtrip_preserves_arrow_and_reactant_product_split() {
+        let dir = std::env::temp_dir().join(format!("cc_rxn_rt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let rxn_path = dir.join("test.rxn");
+        let rxn_path2 = dir.join("test2.rxn");
+
+        let mut r1 = smiles_to_molecule("CCO").unwrap();
+        clean_up_structure_preserving_stereo(&mut r1, &[], 14.4);
+        let mut r2 = smiles_to_molecule("CC(=O)O").unwrap();
+        clean_up_structure_preserving_stereo(&mut r2, &[], 14.4);
+        let mut p1 = smiles_to_molecule("CC(=O)OCC").unwrap();
+        clean_up_structure_preserving_stereo(&mut p1, &[], 14.4);
+
+        let rxn = MdlRxnFile {
+            title: "esterification".to_string(),
+            reactants: vec![r1, r2],
+            products: vec![p1],
+        };
+        fs::write(&rxn_path, reaction_to_rxn_v2000(&rxn)).unwrap();
+
+        let doc = load_document_any(&rxn_path.to_string_lossy()).unwrap();
+        assert_eq!(doc.scene.molecules.len(), 3);
+        assert_eq!(doc.scene.arrows.len(), 1, "loaded .rxn must include a reaction arrow");
+        let arrow_mid = 0.5 * (doc.scene.arrows[0].tail.0 + doc.scene.arrows[0].head.0);
+        let cxs: Vec<f64> = doc
+            .scene
+            .molecules
+            .iter()
+            .map(|m| m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64))
+            .collect();
+        assert!(cxs[0] < arrow_mid && cxs[1] < arrow_mid, "reactants must lie left of arrow");
+        assert!(cxs[2] > arrow_mid, "product must lie right of arrow");
+
+        save_document_any(&doc, &rxn_path2.to_string_lossy()).unwrap();
+        let parsed = rxn_to_reaction(&fs::read_to_string(&rxn_path2).unwrap()).unwrap();
+        assert_eq!(parsed.reactants.len(), 2);
+        assert_eq!(parsed.products.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

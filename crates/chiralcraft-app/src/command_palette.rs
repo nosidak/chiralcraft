@@ -220,6 +220,7 @@ pub fn parse_direct_palette_command(input: &str) -> Option<PaletteCommandAction>
 pub struct CommandPaletteState {
     pub open: bool,
     pub query: String,
+    pub last_query: String,
     pub selected_idx: usize,
     pub just_opened: bool,
 }
@@ -229,6 +230,7 @@ impl Default for CommandPaletteState {
         Self {
             open: false,
             query: String::new(),
+            last_query: String::new(),
             selected_idx: 0,
             just_opened: false,
         }
@@ -239,6 +241,7 @@ impl CommandPaletteState {
     pub fn open_fresh(&mut self) {
         self.open = true;
         self.query.clear();
+        self.last_query.clear();
         self.selected_idx = 0;
         self.just_opened = true;
     }
@@ -260,34 +263,6 @@ pub fn show_command_palette(
     }
 
     let entries = builtin_palette_entries();
-    let q_low = state.query.trim().trim_start_matches(':').to_ascii_lowercase();
-    let direct = parse_direct_palette_command(&state.query);
-    let filtered: Vec<&PaletteEntry> = entries
-        .iter()
-        .filter(|e| {
-            q_low.is_empty()
-                || e.label.to_ascii_lowercase().contains(&q_low)
-                || e.hint.to_ascii_lowercase().contains(&q_low)
-                || e.shortcut.to_ascii_lowercase().contains(&q_low)
-        })
-        .collect();
-
-    if !filtered.is_empty() {
-        state.selected_idx = state.selected_idx.min(filtered.len() - 1);
-    } else {
-        state.selected_idx = 0;
-    }
-
-    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
-        state.selected_idx = (state.selected_idx + 1) % filtered.len();
-    }
-    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
-        state.selected_idx = if state.selected_idx == 0 {
-            filtered.len() - 1
-        } else {
-            state.selected_idx - 1
-        };
-    }
 
     egui::Window::new("Command Palette (:  or  F4)")
         .collapsible(false)
@@ -305,16 +280,52 @@ pub fn show_command_palette(
                 te.request_focus();
                 state.just_opened = false;
             }
+            if state.query != state.last_query {
+                state.selected_idx = 0;
+                state.last_query = state.query.clone();
+            }
+
+            let q_low = state.query.trim().trim_start_matches(':').to_ascii_lowercase();
+            let direct = parse_direct_palette_command(&state.query);
+            let filtered: Vec<&PaletteEntry> = entries
+                .iter()
+                .filter(|e| {
+                    q_low.is_empty()
+                        || e.label.to_ascii_lowercase().contains(&q_low)
+                        || e.hint.to_ascii_lowercase().contains(&q_low)
+                        || e.shortcut.to_ascii_lowercase().contains(&q_low)
+                })
+                .collect();
+
+            let direct_offset = usize::from(direct.is_some());
+            let total_rows = direct_offset + filtered.len();
+            if total_rows > 0 {
+                state.selected_idx = state.selected_idx.min(total_rows - 1);
+                if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                    state.selected_idx = (state.selected_idx + 1) % total_rows;
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    state.selected_idx = if state.selected_idx == 0 {
+                        total_rows - 1
+                    } else {
+                        state.selected_idx - 1
+                    };
+                }
+            } else {
+                state.selected_idx = 0;
+            }
+
             let enter = ctx.input(|i| i.key_pressed(Key::Enter));
             if let Some(ref direct_act) = direct {
+                let is_sel = state.selected_idx == 0;
                 ui.add_space(4.0);
                 if ui
                     .selectable_label(
-                        true,
+                        is_sel,
                         RichText::new(format!("Run command: {}", state.query.trim())).strong(),
                     )
                     .clicked()
-                    || enter
+                    || (enter && is_sel)
                 {
                     chosen = direct_act.clone();
                     close_now = true;
@@ -323,7 +334,7 @@ pub fn show_command_palette(
             ui.separator();
             egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
                 for (i, entry) in filtered.iter().enumerate() {
-                    let is_sel = direct.is_none() && i == state.selected_idx;
+                    let is_sel = direct_offset + i == state.selected_idx;
                     let resp = ui.horizontal(|ui| {
                         let btn = ui.selectable_label(is_sel, RichText::new(entry.label).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

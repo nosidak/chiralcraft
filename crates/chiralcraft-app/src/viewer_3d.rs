@@ -48,6 +48,7 @@ pub struct Viewer3dState {
     pub measure_atoms: Vec<usize>,
     pub last_opt_summary: String,
     pub vib_anim: Option<VibrationalAnimState>,
+    pub last_mol_sig: String,
 }
 
 impl Default for Viewer3dState {
@@ -65,6 +66,7 @@ impl Default for Viewer3dState {
             measure_atoms: Vec::new(),
             last_opt_summary: String::new(),
             vib_anim: None,
+            last_mol_sig: String::new(),
         }
     }
 }
@@ -130,6 +132,59 @@ pub fn rotate_point_3d(x: f64, y: f64, z: f64, yaw: f64, pitch: f64) -> (f64, f6
     (x1, y2, z2)
 }
 
+/// Computes `(yaw, pitch)` to look along vector `v` in ChiralCraft's Y-down 3D frame,
+/// rotating `v` onto the viewer's `+z` axis with `pitch` clamped to the orbit limit.
+fn axis_view_angles(v: (f64, f64, f64)) -> Option<(f64, f64)> {
+    let (vx, vy, vz) = v;
+    let len = (vx * vx + vy * vy + vz * vz).sqrt();
+    if !len.is_finite() || len < 1e-9 {
+        return None;
+    }
+    let r_xz = vx.hypot(vz);
+    let yaw = if r_xz < 1e-12 { 0.0 } else { (-vx).atan2(vz) };
+    let pitch = vy.atan2(r_xz).clamp(-1.55, 1.55);
+    Some((yaw, pitch))
+}
+
+/// Measures the 3D dihedral angle in degrees corrected for ChiralCraft's Y-down
+/// left-handed coordinate frame (normalizing `-0.0` to `0.0` and `-180.0` to `180.0`).
+pub fn measure_dihedral_y_down_deg(
+    mol: &ChemMolecule,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+) -> Option<f64> {
+    measure_dihedral_deg(mol, a, b, c, d).map(|raw| {
+        let mut dih = -raw;
+        if dih.abs() < 1e-9 {
+            dih = 0.0;
+        } else if (dih + 180.0).abs() < 1e-9 {
+            dih = 180.0;
+        }
+        dih
+    })
+}
+
+fn molecule_signature(mol: &ChemMolecule) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    for a in &mol.atoms {
+        mix(&mut h, a.id as u64);
+        mix(&mut h, a.z as u64);
+    }
+    for b in &mol.bonds {
+        mix(&mut h, b.begin_atom as u64);
+        mix(&mut h, b.end_atom as u64);
+        mix(&mut h, b.order as u64);
+    }
+    let formula = mol.compute_formula_properties().get_formula();
+    format!("{}:{}:{}:{:016x}", mol.atoms.len(), mol.bonds.len(), formula, h)
+}
+
 /// Produces a rotated 3D `ChemMolecule` snapshot centered at `(220, 170)` ready to stamp onto the 2D canvas.
 pub fn snapshot_rotated_molecule(mol: &ChemMolecule, yaw: f64, pitch: f64) -> ChemMolecule {
     let lifted = lift_molecule_2d_to_3d(mol);
@@ -159,6 +214,14 @@ pub fn show_3d_viewer_window(
     if !state.open {
         return Viewer3dAction::None;
     }
+    let mol_sig = active_mol.map(molecule_signature).unwrap_or_default();
+    if state.last_mol_sig != mol_sig {
+        if !state.last_mol_sig.is_empty() {
+            state.measure_atoms.clear();
+            state.vib_anim = None;
+        }
+        state.last_mol_sig = mol_sig;
+    }
     let mut action = Viewer3dAction::None;
     let mut open = state.open;
 
@@ -183,16 +246,22 @@ pub fn show_3d_viewer_window(
                 }
                 ui.separator();
                 if ui.small_button("a").on_hover_text("Align along a-axis").clicked() {
-                    state.yaw = std::f64::consts::FRAC_PI_2;
-                    state.pitch = 0.0;
+                    let axis = state.unit_cell.as_ref().map(|c| c.va).unwrap_or((1.0, 0.0, 0.0));
+                    let (yaw, pitch) = axis_view_angles(axis).unwrap_or((-std::f64::consts::FRAC_PI_2, 0.0));
+                    state.yaw = yaw;
+                    state.pitch = pitch;
                 }
                 if ui.small_button("b").on_hover_text("Align along b-axis").clicked() {
-                    state.yaw = 0.0;
-                    state.pitch = std::f64::consts::FRAC_PI_2;
+                    let axis = state.unit_cell.as_ref().map(|c| c.vb).unwrap_or((0.0, -1.0, 0.0));
+                    let (yaw, pitch) = axis_view_angles(axis).unwrap_or((0.0, -1.55));
+                    state.yaw = yaw;
+                    state.pitch = pitch;
                 }
                 if ui.small_button("c").on_hover_text("Align along c-axis").clicked() {
-                    state.yaw = 0.0;
-                    state.pitch = 0.0;
+                    let axis = state.unit_cell.as_ref().map(|c| c.vc).unwrap_or((0.0, 0.0, 1.0));
+                    let (yaw, pitch) = axis_view_angles(axis).unwrap_or((0.0, 0.0));
+                    state.yaw = yaw;
+                    state.pitch = pitch;
                 }
                 if ui.small_button("Iso").on_hover_text("Reset isometric view").clicked() {
                     state.yaw = 0.45;
@@ -284,16 +353,37 @@ pub fn show_3d_viewer_window(
 
             if let Some(mol) = display_mol_owned {
                 if !mol.atoms.is_empty() {
-                    let nf = mol.atoms.len() as f64;
-                    let cx = mol.atoms.iter().map(|a| a.x).sum::<f64>() / nf;
-                    let cy = mol.atoms.iter().map(|a| a.y).sum::<f64>() / nf;
-                    let cz = mol.atoms.iter().map(|a| a.z_coord).sum::<f64>() / nf;
+                    let meas_mol = state
+                        .vib_anim
+                        .as_ref()
+                        .map(|a| &a.base_mol_3d)
+                        .filter(|m| !m.atoms.is_empty())
+                        .unwrap_or(&mol);
+                    let nf = meas_mol.atoms.len() as f64;
+                    let cx = meas_mol.atoms.iter().map(|a| a.x).sum::<f64>() / nf;
+                    let cy = meas_mol.atoms.iter().map(|a| a.y).sum::<f64>() / nf;
+                    let cz = meas_mol.atoms.iter().map(|a| a.z_coord).sum::<f64>() / nf;
 
                     let mut max_r = 12.0_f64;
+                    for a in &meas_mol.atoms {
+                        let dx = a.x - cx;
+                        let dy = a.y - cy;
+                        let dz = a.z_coord - cz;
+                        max_r = max_r.max((dx * dx + dy * dy + dz * dz).sqrt());
+                    }
+                    if state.show_unit_cell {
+                        if let Some(cell) = &state.unit_cell {
+                            for &(x, y, z) in &cell.corners() {
+                                let dx = x - cx;
+                                let dy = y - cy;
+                                let dz = z - cz;
+                                max_r = max_r.max((dx * dx + dy * dy + dz * dz).sqrt());
+                            }
+                        }
+                    }
                     let mut rot_pts = Vec::with_capacity(mol.atoms.len());
                     for a in &mol.atoms {
                         let (rx, ry, rz) = rotate_point_3d(a.x - cx, a.y - cy, a.z_coord - cz, state.yaw, state.pitch);
-                        max_r = max_r.max((rx * rx + ry * ry + rz * rz).sqrt());
                         rot_pts.push((rx, ry, rz));
                     }
                     let base_scale = (rect.width().min(rect.height()) * 0.36 / (max_r as f32)) * state.zoom;
@@ -381,11 +471,22 @@ pub fn show_3d_viewer_window(
                                 }
                             }
                             DrawItem::Atom { idx, .. } => {
-                                if state.mode == RenderMode3d::Wireframe {
-                                    continue;
-                                }
                                 let atom = &mol.atoms[idx];
                                 let (pos, persp) = project(rot_pts[idx]);
+                                if state.mode == RenderMode3d::Wireframe {
+                                    if state.show_labels {
+                                        let sym = get_element(atom.z).map(|e| e.symbol).unwrap_or("?");
+                                        let lcol = if state.dark_bg { Color32::WHITE } else { Color32::BLACK };
+                                        p.text(
+                                            pos,
+                                            egui::Align2::CENTER_CENTER,
+                                            sym,
+                                            FontId::proportional((9.5 * persp * state.zoom.sqrt()).clamp(8.0, 13.0)),
+                                            lcol,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let base_col = vesta_element_color(atom.z);
                                 let rad = match state.mode {
                                     RenderMode3d::BallAndStick => 7.5 * vdw_radius_factor(atom.z) * persp * state.zoom.sqrt(),
@@ -489,17 +590,12 @@ pub fn show_3d_viewer_window(
                         }
                     }
                     // Live 3D measurement readout on equilibrium geometry (not oscillating displaced coords)
-                    let meas_mol = state
-                        .vib_anim
-                        .as_ref()
-                        .map(|a| &a.base_mol_3d)
-                        .unwrap_or(&mol);
                     let meas_txt = match state.measure_atoms.as_slice() {
                         [a, b] => measure_distance_angstrom(meas_mol, *a, *b)
                             .map(|d| format!("Distance #{}-#{}: {d:.3} Å", a + 1, b + 1)),
                         [a, b, c] => measure_angle_deg(meas_mol, *a, *b, *c)
                             .map(|ang| format!("Angle #{}-#{}-#{}: {ang:.1}°", a + 1, b + 1, c + 1)),
-                        [a, b, c, d] => measure_dihedral_deg(meas_mol, *a, *b, *c, *d)
+                        [a, b, c, d] => measure_dihedral_y_down_deg(meas_mol, *a, *b, *c, *d)
                             .map(|dih| format!("Dihedral #{}-#{}-#{}-#{}: {dih:.1}°", a + 1, b + 1, c + 1, d + 1)),
                         _ => None,
                     };
@@ -536,7 +632,14 @@ pub fn show_3d_viewer_window(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let has_mol = active_mol.map(|m| !m.atoms.is_empty()).unwrap_or(false);
+                let has_snap_mol = state
+                    .vib_anim
+                    .as_ref()
+                    .map(|a| !a.base_mol_3d.atoms.is_empty())
+                    .unwrap_or(false)
+                    || has_mol;
                 if ui.add_enabled(has_mol, egui::Button::new("Optimize 3D (UFF)")).clicked() {
+                    state.vib_anim = None;
                     if let Some(m) = active_mol {
                         let lifted = lift_molecule_2d_to_3d(m);
                         let (opt, rep) = optimize_geometry_3d(&lifted, 180);
@@ -548,12 +651,19 @@ pub fn show_3d_viewer_window(
                         action = Viewer3dAction::ApplyOptimized3d(opt, summary);
                     }
                 }
-                if ui.add_enabled(has_mol, egui::Button::new("Snapshot to 2D Canvas")).clicked() {
-                    if let Some(m) = active_mol {
+                if ui.add_enabled(has_snap_mol, egui::Button::new("Snapshot to 2D Canvas")).clicked() {
+                    if let Some(m) = state
+                        .vib_anim
+                        .as_ref()
+                        .map(|a| &a.base_mol_3d)
+                        .filter(|m| !m.atoms.is_empty())
+                        .or(active_mol)
+                    {
                         action = Viewer3dAction::SnapshotTo2d(snapshot_rotated_molecule(m, state.yaw, state.pitch));
                     }
                 }
                 if ui.add_enabled(has_mol, egui::Button::new("2D -> 3D Lift")).clicked() {
+                    state.vib_anim = None;
                     action = Viewer3dAction::LiftActiveTo3d;
                 }
                 if !state.measure_atoms.is_empty() && ui.small_button("Clear Measure").clicked() {
@@ -581,5 +691,51 @@ mod tests {
         assert_eq!(snap.atoms.len(), m.atoms.len());
         assert!(snap.has_3d_coords);
         assert!(snap.atoms.iter().any(|a| a.z_coord.abs() > 0.5));
+    }
+
+    #[test]
+    fn test_dihedral_y_down_sign_and_normalization() {
+        use chiralcraft_chem::ChemAtom;
+        let make_mol = |pts: [(f64, f64, f64); 4]| {
+            let mut m = ChemMolecule::default();
+            for (i, (x, y, z)) in pts.into_iter().enumerate() {
+                let mut a = ChemAtom::new((i + 1) as u32, 6);
+                a.x = x;
+                a.y = y;
+                a.z_coord = z;
+                m.atoms.push(a);
+            }
+            m
+        };
+        // Non-planar 90° dihedral: Y-down sign must be negated relative to raw right-handed measure_dihedral_deg
+        let m90 = make_mol([(0.0, -10.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 10.0), (10.0, 0.0, 10.0)]);
+        let raw = measure_dihedral_deg(&m90, 0, 1, 2, 3).expect("raw dihedral");
+        let corr = measure_dihedral_y_down_deg(&m90, 0, 1, 2, 3).expect("corrected dihedral");
+        assert!((corr + raw).abs() < 1e-9);
+        assert!((corr.abs() - 90.0).abs() < 1e-6);
+
+        // Eclipsed 0° must normalize -0.0 to +0.0
+        let m0 = make_mol([(10.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 10.0), (10.0, 0.0, 10.0)]);
+        let d0 = measure_dihedral_y_down_deg(&m0, 0, 1, 2, 3).expect("0 deg");
+        assert_eq!(d0, 0.0);
+        assert!(!d0.is_sign_negative());
+
+        // Anti 180° must normalize -180.0 to +180.0
+        let m180 = make_mol([(10.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 10.0), (-10.0, 0.0, 10.0)]);
+        let d180 = measure_dihedral_y_down_deg(&m180, 0, 1, 2, 3).expect("180 deg");
+        assert!((d180 - 180.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_axis_view_angles_aligns_tilted_axis_and_clamps_pitch() {
+        let v = (10.0, -5.0, 20.0);
+        let (yaw, pitch) = axis_view_angles(v).expect("tilted axis");
+        let (rx, ry, rz) = rotate_point_3d(v.0, v.1, v.2, yaw, pitch);
+        assert!(rx.abs() < 1e-9 && ry.abs() < 1e-9);
+        let len = (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt();
+        assert!((rz - len).abs() < 1e-9);
+
+        let (_, polar_pitch) = axis_view_angles((0.0, -10.0, 0.0)).expect("b axis");
+        assert!((-1.55..=1.55).contains(&polar_pitch));
     }
 }

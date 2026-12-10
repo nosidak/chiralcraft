@@ -11,10 +11,10 @@
 //! - Graph-traversal Tripos SLN (`molecule_to_sln`)
 //! - Canonical InChI + real FIPS 180-4 SHA-256 IUPAC InChIKey (`molecule_to_inchi`, `inchi_to_inchikey`)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chiralcraft_chem::{get_element, BondDisplay, CcVal, ChemAtom, ChemBond, ChemMolecule};
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
 /// Exact ChiralCraft pt-per-Angstrom scale verified across `p07-export.cml` & `p35a-out.ct`:
 /// `14.40 pt / 1.5230 Å = 9.45502298 pt/Å`.
@@ -40,11 +40,25 @@ fn mk_bond(id: u32, begin_atom: usize, end_atom: usize, order: i32) -> ChemBond 
 }
 
 fn elem_symbol(z: i32) -> &'static str {
-    get_element(z).map(|e| e.symbol).unwrap_or("C")
+    match z {
+        0 => "*",
+        225 => "D",
+        226 => "T",
+        _ => get_element(z).map(|e| e.symbol).unwrap_or("C"),
+    }
 }
 
 fn symbol_to_z(sym: &str) -> i32 {
     let s = sym.trim();
+    if s == "*" {
+        return 0;
+    }
+    if s.eq_ignore_ascii_case("D") {
+        return 225;
+    }
+    if s.eq_ignore_ascii_case("T") {
+        return 226;
+    }
     for z in 1..=118 {
         if let Some(e) = get_element(z) {
             if e.symbol == s {
@@ -85,6 +99,11 @@ fn atom_display_label(mol: &ChemMolecule, idx: usize, val: &CcVal) -> Option<Str
     if !a.visible {
         return None;
     }
+    if let Some(lbl) = a.label.as_deref() {
+        if !lbl.is_empty() {
+            return Some(lbl.to_string());
+        }
+    }
     let deg = mol
         .bonds
         .iter()
@@ -93,7 +112,11 @@ fn atom_display_label(mol: &ChemMolecule, idx: usize, val: &CcVal) -> Option<Str
     if a.z == 6 && a.charge == 0 && a.isotope == 0 && a.radical == 0 && deg > 0 {
         return None;
     }
-    let mut s = String::from(elem_symbol(a.z));
+    let mut s = String::new();
+    if a.isotope > 0 {
+        s.push_str(&a.isotope.to_string());
+    }
+    s.push_str(elem_symbol(a.z));
     let imp_h = val.implicit_h_counts.get(idx).copied().unwrap_or(0);
     if imp_h == 1 {
         s.push('H');
@@ -108,155 +131,26 @@ fn atom_display_label(mol: &ChemMolecule, idx: usize, val: &CcVal) -> Option<Str
     } else if a.charge > 1 {
         s.push_str(&format!("{}+", a.charge));
     } else if a.charge < -1 {
-        s.push_str(&format!("{}-", -a.charge));
+        s.push_str(&format!("{}-", a.charge.unsigned_abs()));
+    }
+    match a.radical {
+        1 => s.push('•'),
+        2 | 3 => s.push(':'),
+        _ => {}
     }
     Some(s)
 }
 
 // ============================================================================
-// 1. MDL Molfile V3000 (with CHG/RAD/MASS/CFG & Enhanced Stereo Collections)
+// 1. MDL Molfile V3000 (delegates to the canonical crate-root implementation)
 // ============================================================================
 
 pub fn molecule_to_molfile_v3000(mol: &ChemMolecule, title: &str) -> String {
-    let mut out = String::new();
-    out.push_str(title);
-    out.push_str("\n  ChiralCraft 2D\n\n");
-    out.push_str("  0  0  0     0  0              0 V3000\n");
-    out.push_str("M  V30 BEGIN CTAB\n");
-    out.push_str(&format!(
-        "M  V30 COUNTS {} {} 0 0 0\n",
-        mol.atoms.len(),
-        mol.bonds.len()
-    ));
-    out.push_str("M  V30 BEGIN ATOM\n");
-    let (min_x, min_y, max_x, max_y) = mol_bounds(mol);
-    let cx = 0.5 * (min_x + max_x);
-    let cy = 0.5 * (min_y + max_y);
-    for (i, a) in mol.atoms.iter().enumerate() {
-        let mut line = format!(
-            "M  V30 {} {} {:.4} {:.4} 0.0000 0",
-            i + 1,
-            elem_symbol(a.z),
-            (a.x - cx) / CHIRALCRAFT_PT_PER_ANGSTROM,
-            -(a.y - cy) / CHIRALCRAFT_PT_PER_ANGSTROM
-        );
-        if a.charge != 0 {
-            line.push_str(&format!(" CHG={}", a.charge));
-        }
-        if a.radical != 0 {
-            line.push_str(&format!(" RAD={}", a.radical));
-        }
-        if a.isotope != 0 {
-            line.push_str(&format!(" MASS={}", a.isotope));
-        }
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out.push_str("M  V30 END ATOM\n");
-    out.push_str("M  V30 BEGIN BOND\n");
-    for (i, b) in mol.bonds.iter().enumerate() {
-        // *End wedges have their narrow end at end_atom: swap so the stereo centre is atom 1.
-        let (a1, a2, cfg) = match b.display {
-            BondDisplay::WedgeBegin => (b.begin_atom, b.end_atom, " CFG=1"),
-            BondDisplay::WedgeEnd => (b.end_atom, b.begin_atom, " CFG=1"),
-            BondDisplay::Wavy => (b.begin_atom, b.end_atom, " CFG=2"),
-            BondDisplay::WedgedHashBegin => (b.begin_atom, b.end_atom, " CFG=3"),
-            BondDisplay::WedgedHashEnd => (b.end_atom, b.begin_atom, " CFG=3"),
-            _ => (b.begin_atom, b.end_atom, ""),
-        };
-        // Internal aromatic order 6 is MDL type 4 (V3000 type 6 means "single or aromatic" query).
-        let order = if b.order == 6 { 4 } else { b.order };
-        let mut line = format!("M  V30 {} {} {} {}", i + 1, order, a1 + 1, a2 + 1);
-        line.push_str(cfg);
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out.push_str("M  V30 END BOND\n");
-    out.push_str("M  V30 END CTAB\n");
-    out.push_str("M  END\n");
-    out
+    crate::molecule_to_molfile_v3000(mol, title)
 }
 
 pub fn molfile_v3000_to_molecule(src: &str) -> Result<ChemMolecule, String> {
-    let mut mol = ChemMolecule::default();
-    let mut in_atom = false;
-    let mut in_bond = false;
-    let mut idx_by_v30_id = HashMap::<u32, usize>::new();
-    for raw in src.lines() {
-        let line = raw.trim();
-        if line == "M  V30 BEGIN ATOM" {
-            in_atom = true;
-            continue;
-        }
-        if line == "M  V30 END ATOM" {
-            in_atom = false;
-            continue;
-        }
-        if line == "M  V30 BEGIN BOND" {
-            in_bond = true;
-            continue;
-        }
-        if line == "M  V30 END BOND" {
-            in_bond = false;
-            continue;
-        }
-        if !line.starts_with("M  V30 ") {
-            continue;
-        }
-        let toks: Vec<&str> = line[7..].split_whitespace().collect();
-        if in_atom && toks.len() >= 6 {
-            let id: u32 = toks[0].parse().unwrap_or((mol.atoms.len() + 1) as u32);
-            let z = symbol_to_z(toks[1]);
-            let x: f64 = toks[2].parse().unwrap_or(0.0) * CHIRALCRAFT_PT_PER_ANGSTROM;
-            let y: f64 = -toks[3].parse().unwrap_or(0.0) * CHIRALCRAFT_PT_PER_ANGSTROM;
-            let mut atom = mk_atom(id, z, x, y);
-            for kv in &toks[6..] {
-                if let Some(v) = kv.strip_prefix("CHG=") {
-                    atom.charge = v.parse().unwrap_or(0);
-                } else if let Some(v) = kv.strip_prefix("RAD=") {
-                    atom.radical = v.parse().unwrap_or(0);
-                } else if let Some(v) = kv.strip_prefix("MASS=") {
-                    atom.isotope = v.parse().unwrap_or(0);
-                }
-            }
-            idx_by_v30_id.insert(id, mol.atoms.len());
-            mol.atoms.push(atom);
-        } else if in_bond && toks.len() >= 4 {
-            let id: u32 = toks[0].parse().unwrap_or((mol.bonds.len() + 1) as u32);
-            let order: i32 = match toks[1].parse().unwrap_or(1) {
-                4 => 6,
-                o => o,
-            };
-            let b_id: u32 = toks[2].parse().unwrap_or(1);
-            let e_id: u32 = toks[3].parse().unwrap_or(1);
-            let b = idx_by_v30_id
-                .get(&b_id)
-                .copied()
-                .unwrap_or_else(|| (b_id as usize).saturating_sub(1));
-            let e = idx_by_v30_id
-                .get(&e_id)
-                .copied()
-                .unwrap_or_else(|| (e_id as usize).saturating_sub(1));
-            if b >= mol.atoms.len() || e >= mol.atoms.len() || b == e {
-                return Err(format!("V3000 bond endpoint out of range: {b_id}-{e_id}"));
-            }
-            let mut bond = mk_bond(id, b, e, order);
-            for kv in &toks[4..] {
-                if *kv == "CFG=1" {
-                    bond.display = BondDisplay::WedgeBegin;
-                } else if *kv == "CFG=2" {
-                    bond.display = BondDisplay::Wavy;
-                } else if *kv == "CFG=3" {
-                    bond.display = BondDisplay::WedgedHashBegin;
-                }
-            }
-            mol.bonds.push(bond);
-        }
-    }
-    if mol.atoms.is_empty() {
-        return Err("No V3000 atoms found".to_string());
-    }
-    Ok(mol)
+    crate::molfile_v3000_to_molecule(src)
 }
 
 // ============================================================================
@@ -268,7 +162,11 @@ pub fn molecule_to_ct(mol: &ChemMolecule, title: &str) -> String {
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
     let mut out = String::new();
-    out.push_str(title);
+    let clean_title: String = title
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    out.push_str(&clean_title);
     out.push('\n');
     out.push_str(&format!("{} {}\n", mol.atoms.len(), mol.bonds.len()));
     for a in &mol.atoms {
@@ -355,6 +253,23 @@ pub fn ct_to_molecule(src: &str) -> Result<ChemMolecule, String> {
 // 3. Chemical Markup Language (.cml) — verified 1:1 on `p07-export.cml`
 // ============================================================================
 
+fn strip_xml_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 4..];
+        if let Some(end) = rest.find("-->") {
+            rest = &rest[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn molecules_to_cml(mols: &[ChemMolecule]) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\"?>\n");
@@ -364,6 +279,15 @@ pub fn molecules_to_cml(mols: &[ChemMolecule]) -> String {
         // atomRefs2 must resolve uniquely; fall back to 1-based indices when atom ids collide.
         let ids_unique = mol.atoms.iter().map(|a| a.id).collect::<std::collections::HashSet<_>>().len() == mol.atoms.len();
         let cml_id = |i: usize| if ids_unique { mol.atoms[i].id } else { (i + 1) as u32 };
+        let bond_ids_unique = mol
+            .bonds
+            .iter()
+            .map(|b| b.id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == mol.bonds.len()
+            && mol.bonds.iter().all(|b| b.id != 0);
+        let is_3d = mol.has_3d_coords || mol.atoms.iter().any(|a| a.z_coord.abs() > 1e-9);
         out.push_str("<molecule>\n<atomArray>\n");
         for (i, a) in mol.atoms.iter().enumerate() {
             let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0);
@@ -377,35 +301,71 @@ pub fn molecules_to_cml(mols: &[ChemMolecule]) -> String {
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "<atom elementType=\"{}\"{}{} id=\"a{}\" x2=\"{:.4}\" y2=\"{:.4}\"/>\n",
-                elem_symbol(a.z),
-                chg_attr,
-                h_attr,
-                cml_id(i),
-                a.x / CHIRALCRAFT_PT_PER_ANGSTROM,
-                -a.y / CHIRALCRAFT_PT_PER_ANGSTROM
-            ));
+            let iso_attr = if a.isotope != 0 {
+                format!(" isotopeNumber=\"{}\"", a.isotope)
+            } else {
+                String::new()
+            };
+            let spin_attr = match a.radical {
+                1 => " spinMultiplicity=\"2\"",
+                2 => " spinMultiplicity=\"1\"",
+                3 => " spinMultiplicity=\"3\"",
+                _ => "",
+            };
+            if is_3d {
+                out.push_str(&format!(
+                    "<atom elementType=\"{}\"{}{}{}{} id=\"a{}\" x3=\"{:.4}\" y3=\"{:.4}\" z3=\"{:.4}\"/>\n",
+                    elem_symbol(a.z),
+                    chg_attr,
+                    iso_attr,
+                    spin_attr,
+                    h_attr,
+                    cml_id(i),
+                    a.x / CHIRALCRAFT_PT_PER_ANGSTROM,
+                    -a.y / CHIRALCRAFT_PT_PER_ANGSTROM,
+                    a.z_coord / CHIRALCRAFT_PT_PER_ANGSTROM
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<atom elementType=\"{}\"{}{}{}{} id=\"a{}\" x2=\"{:.4}\" y2=\"{:.4}\"/>\n",
+                    elem_symbol(a.z),
+                    chg_attr,
+                    iso_attr,
+                    spin_attr,
+                    h_attr,
+                    cml_id(i),
+                    a.x / CHIRALCRAFT_PT_PER_ANGSTROM,
+                    -a.y / CHIRALCRAFT_PT_PER_ANGSTROM
+                ));
+            }
         }
         out.push_str("</atomArray>\n<bondArray>\n");
-        for b in &mol.bonds {
+        for (bi, b) in mol.bonds.iter().enumerate() {
             if b.begin_atom >= mol.atoms.len() || b.end_atom >= mol.atoms.len() || b.begin_atom == b.end_atom {
                 continue;
             }
             let (i1, i2, stereo) = match b.display {
-                BondDisplay::WedgeBegin => (b.begin_atom, b.end_atom, " bondStereo=\"W\""),
-                BondDisplay::WedgeEnd => (b.end_atom, b.begin_atom, " bondStereo=\"W\""),
-                BondDisplay::WedgedHashBegin => (b.begin_atom, b.end_atom, " bondStereo=\"H\""),
+                BondDisplay::WedgeBegin | BondDisplay::HollowWedgeBegin => {
+                    (b.begin_atom, b.end_atom, " bondStereo=\"W\"")
+                }
+                BondDisplay::WedgeEnd | BondDisplay::HollowWedgeEnd => {
+                    (b.end_atom, b.begin_atom, " bondStereo=\"W\"")
+                }
+                BondDisplay::WedgedHashBegin | BondDisplay::Hash => {
+                    (b.begin_atom, b.end_atom, " bondStereo=\"H\"")
+                }
                 BondDisplay::WedgedHashEnd => (b.end_atom, b.begin_atom, " bondStereo=\"H\""),
+                BondDisplay::Wavy => (b.begin_atom, b.end_atom, " bondStereo=\"E\""),
                 _ => (b.begin_atom, b.end_atom, ""),
             };
             let a1 = cml_id(i1);
             let a2 = cml_id(i2);
+            let bid = if bond_ids_unique { b.id } else { (bi + 1) as u32 };
             // CML has no numeric order 6; internal aromatic (6) is written as "A".
             let order = if b.order == 6 { "A".to_string() } else { b.order.to_string() };
             out.push_str(&format!(
                 "<bond atomRefs2=\"a{} a{}\"{} id=\"b{}\" order=\"{}\"/>\n",
-                a1, a2, stereo, b.id, order
+                a1, a2, stereo, bid, order
             ));
         }
         out.push_str("</bondArray>\n</molecule>\n");
@@ -419,6 +379,7 @@ pub fn molecule_to_cml(mol: &ChemMolecule) -> String {
 }
 
 pub fn cml_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
+    let cleaned = strip_xml_comments(src);
     let mut mols = Vec::new();
     let mut cur: Option<ChemMolecule> = None;
     let mut id_map = HashMap::<String, usize>::new();
@@ -432,7 +393,7 @@ pub fn cml_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
     };
     // Walk XML tags rather than lines so minified/single-line CML, attributes split across lines and
     // `cml:`-prefixed element names parse too. Each tag is normalised to "<name attr=.. ...>".
-    for piece in src.split('<').skip(1) {
+    for piece in cleaned.split('<').skip(1) {
         let (tag_raw, text_after) = piece.split_once('>').unwrap_or((piece, ""));
         let mut tag_toks = tag_raw.split_whitespace();
         let raw_name = tag_toks.next().unwrap_or("");
@@ -456,6 +417,7 @@ pub fn cml_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                 match text_after.trim() {
                     "W" => bond.display = BondDisplay::WedgeBegin,
                     "H" => bond.display = BondDisplay::WedgedHashBegin,
+                    "E" | "U" | "Wavy" | "either" => bond.display = BondDisplay::Wavy,
                     _ => {}
                 }
             }
@@ -489,8 +451,25 @@ pub fn cml_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                     .unwrap_or(0.0)
                     * CHIRALCRAFT_PT_PER_ANGSTROM;
                 let mut atom = mk_atom(num_id, symbol_to_z(&sym), x, y);
+                if let Some(z3) = get_attr(l, "z3").and_then(|v| v.parse::<f64>().ok()) {
+                    atom.z_coord = z3 * CHIRALCRAFT_PT_PER_ANGSTROM;
+                    if z3.abs() > 1e-9 {
+                        m.has_3d_coords = true;
+                    }
+                }
                 if let Some(c) = get_attr(l, "formalCharge").and_then(|v| v.parse::<i32>().ok()) {
                     atom.charge = c;
+                }
+                if let Some(iso) = get_attr(l, "isotopeNumber").and_then(|v| v.parse::<i32>().ok()) {
+                    atom.isotope = iso;
+                }
+                if let Some(sm) = get_attr(l, "spinMultiplicity").and_then(|v| v.parse::<i32>().ok()) {
+                    atom.radical = match sm {
+                        2 => 1,
+                        1 => 2,
+                        3 => 3,
+                        _ => 0,
+                    };
                 }
                 id_map.insert(aid, m.atoms.len());
                 m.atoms.push(atom);
@@ -517,6 +496,7 @@ pub fn cml_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                                 match st.as_str() {
                                     "W" => bond.display = BondDisplay::WedgeBegin,
                                     "H" => bond.display = BondDisplay::WedgedHashBegin,
+                                    "E" | "U" | "Wavy" | "either" => bond.display = BondDisplay::Wavy,
                                     _ => {}
                                 }
                             }
@@ -549,6 +529,23 @@ pub fn molecule_to_tgf(mol: &ChemMolecule) -> String {
             out.push_str(&format!("$Atom_type: {}\n", a.z));
             out.push_str(&format!("$Atom_symbol: \"{}\"\n", elem_symbol(a.z)));
         }
+        if a.charge != 0 {
+            out.push_str(&format!("$Atom_charge: {}\n", a.charge));
+        }
+        if a.isotope != 0 {
+            out.push_str(&format!("$Atom_isotope: {}\n", a.isotope));
+        }
+        if a.radical != 0 {
+            let mdl_r = match a.radical {
+                1 => 2,
+                2 => 1,
+                3 => 3,
+                _ => 0,
+            };
+            if mdl_r != 0 {
+                out.push_str(&format!("$Atom_radical: {mdl_r}\n"));
+            }
+        }
         out.push_str("$Atom_dispflags: 0004\n");
         if a.z != 6 {
             out.push_str("$Atom_hshow: 3\n");
@@ -562,19 +559,26 @@ pub fn molecule_to_tgf(mol: &ChemMolecule) -> String {
     }
     for b in &mol.bonds {
         out.push_str("$Obj: bond\n");
-        out.push_str(&format!("$Bond_atoms: {} {}\n", b.begin_atom, b.end_atom));
+        let (a1, a2, stereo) = match b.display {
+            BondDisplay::WedgeBegin | BondDisplay::HollowWedgeBegin => {
+                (b.begin_atom, b.end_atom, Some("up"))
+            }
+            BondDisplay::WedgeEnd | BondDisplay::HollowWedgeEnd => {
+                (b.end_atom, b.begin_atom, Some("up"))
+            }
+            BondDisplay::WedgedHashBegin => (b.begin_atom, b.end_atom, Some("down")),
+            BondDisplay::WedgedHashEnd => (b.end_atom, b.begin_atom, Some("down")),
+            BondDisplay::Wavy => (b.begin_atom, b.end_atom, Some("either")),
+            _ => (b.begin_atom, b.end_atom, None),
+        };
+        out.push_str(&format!("$Bond_atoms: {a1} {a2}\n"));
         out.push_str("$Pen_width: 6\n");
-        if b.order != 1 {
-            out.push_str(&format!("$Bond_order: {}\n", b.order));
+        let tgf_order = if b.order == 6 { 4 } else { b.order };
+        if tgf_order != 1 {
+            out.push_str(&format!("$Bond_order: {tgf_order}\n"));
         }
-        match b.display {
-            BondDisplay::WedgeBegin | BondDisplay::WedgeEnd => {
-                out.push_str("$Bond_stereo_type: up\n$Bond_bond_spacing: 30\n");
-            }
-            BondDisplay::WedgedHashBegin | BondDisplay::WedgedHashEnd => {
-                out.push_str("$Bond_stereo_type: down\n$Bond_bond_spacing: 30\n");
-            }
-            _ => {}
+        if let Some(st) = stereo {
+            out.push_str(&format!("$Bond_stereo_type: {st}\n$Bond_bond_spacing: 30\n"));
         }
         out.push('\n');
     }
@@ -585,12 +589,16 @@ pub fn molecule_to_tgf(mol: &ChemMolecule) -> String {
 pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
     let mut mols = Vec::new();
     let mut in_mol = false;
+    let mut mol_sketch_depth: usize = 0;
     let mut cur_mol = ChemMolecule::default();
     // Map TGF child object index inside `$Obj: mol` to atom index (since `$Obj: datasgroup` consumes an object slot!)
     let mut child_idx: usize = 0;
     let mut obj_to_atom = HashMap::<usize, usize>::new();
     let mut cur_obj = "";
     let mut atom_z: i32 = 6;
+    let mut atom_charge: i32 = 0;
+    let mut atom_isotope: i32 = 0;
+    let mut atom_radical: i32 = 0;
     let mut atom_xy: (f64, f64) = (0.0, 0.0);
     let mut bond_ab: Option<(usize, usize)> = None;
     let mut bond_order: i32 = 1;
@@ -601,6 +609,9 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                      obj_to_atom: &mut HashMap<usize, usize>,
                      child_idx: usize,
                      atom_z: i32,
+                     atom_charge: i32,
+                     atom_isotope: i32,
+                     atom_radical: i32,
                      atom_xy: (f64, f64),
                      bond_ab: Option<(usize, usize)>,
                      bond_order: i32,
@@ -608,9 +619,11 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
         if cur_obj == "atom" {
             let aidx = cur_mol.atoms.len();
             obj_to_atom.insert(child_idx, aidx);
-            cur_mol
-                .atoms
-                .push(mk_atom((aidx + 1) as u32, atom_z, atom_xy.0, atom_xy.1));
+            let mut atom = mk_atom((aidx + 1) as u32, atom_z, atom_xy.0, atom_xy.1);
+            atom.charge = atom_charge;
+            atom.isotope = atom_isotope;
+            atom.radical = atom_radical;
+            cur_mol.atoms.push(atom);
         } else if cur_obj == "bond" {
             if let Some((oa, ob)) = bond_ab {
                 if let (Some(&a), Some(&b)) = (obj_to_atom.get(&oa), obj_to_atom.get(&ob)) {
@@ -627,32 +640,45 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
         if l.is_empty() {
             continue;
         }
-        if l == "$Obj: mol" {
+        if l == "$Obj: mol" && !in_mol {
             in_mol = true;
+            mol_sketch_depth = 0;
             cur_mol = ChemMolecule::default();
             obj_to_atom.clear();
             child_idx = 0;
             cur_obj = "";
+        } else if l.starts_with("$BegSketch:") {
+            if in_mol {
+                mol_sketch_depth += 1;
+            }
         } else if l.starts_with("$EndSketch:") {
             if in_mol {
-                flush_obj(
-                    cur_obj,
-                    &mut cur_mol,
-                    &mut obj_to_atom,
-                    child_idx,
-                    atom_z,
-                    atom_xy,
-                    bond_ab,
-                    bond_order,
-                    bond_disp,
-                );
-                if !cur_mol.atoms.is_empty() {
-                    mols.push(std::mem::take(&mut cur_mol));
+                if mol_sketch_depth > 1 {
+                    mol_sketch_depth -= 1;
+                } else {
+                    flush_obj(
+                        cur_obj,
+                        &mut cur_mol,
+                        &mut obj_to_atom,
+                        child_idx,
+                        atom_z,
+                        atom_charge,
+                        atom_isotope,
+                        atom_radical,
+                        atom_xy,
+                        bond_ab,
+                        bond_order,
+                        bond_disp,
+                    );
+                    if !cur_mol.atoms.is_empty() {
+                        mols.push(std::mem::take(&mut cur_mol));
+                    }
+                    in_mol = false;
+                    mol_sketch_depth = 0;
+                    cur_obj = "";
                 }
-                in_mol = false;
-                cur_obj = "";
             }
-        } else if in_mol && l.starts_with("$Obj:") {
+        } else if in_mol && mol_sketch_depth <= 1 && l.starts_with("$Obj:") {
             if !cur_obj.is_empty() {
                 flush_obj(
                     cur_obj,
@@ -660,6 +686,9 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                     &mut obj_to_atom,
                     child_idx,
                     atom_z,
+                    atom_charge,
+                    atom_isotope,
+                    atom_radical,
                     atom_xy,
                     bond_ab,
                     bond_order,
@@ -674,16 +703,30 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                 _ => "other",
             };
             atom_z = 6;
+            atom_charge = 0;
+            atom_isotope = 0;
+            atom_radical = 0;
             atom_xy = (0.0, 0.0);
             bond_ab = None;
             bond_order = 1;
             bond_disp = BondDisplay::Solid;
-        } else if in_mol {
+        } else if in_mol && mol_sketch_depth <= 1 {
             if let Some(v) = l.strip_prefix("$Atom_type:") {
                 atom_z = v.trim().parse().unwrap_or(6);
             } else if let Some(v) = l.strip_prefix("$Atom_symbol:") {
                 let sym = v.trim().trim_matches('"');
                 atom_z = symbol_to_z(sym);
+            } else if let Some(v) = l.strip_prefix("$Atom_charge:") {
+                atom_charge = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = l.strip_prefix("$Atom_isotope:") {
+                atom_isotope = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = l.strip_prefix("$Atom_radical:") {
+                atom_radical = match v.trim() {
+                    "2" | "doublet" | "Doublet" => 1,
+                    "1" | "singlet" | "Singlet" => 2,
+                    "3" | "triplet" | "Triplet" => 3,
+                    _ => 0,
+                };
             } else if let Some(v) = l.strip_prefix("$Atom_coords:") {
                 let p: Vec<f64> = v
                     .split_whitespace()
@@ -701,7 +744,10 @@ pub fn tgf_to_molecules(src: &str) -> Result<Vec<ChemMolecule>, String> {
                     bond_ab = Some((p[0], p[1]));
                 }
             } else if let Some(v) = l.strip_prefix("$Bond_order:") {
-                bond_order = v.trim().parse().unwrap_or(1);
+                bond_order = match v.trim().parse::<i32>().unwrap_or(1) {
+                    4 => 6,
+                    o => o,
+                };
             } else if let Some(v) = l.strip_prefix("$Bond_stereo_type:") {
                 bond_disp = match v.trim() {
                     "up" => BondDisplay::WedgeBegin,
@@ -759,6 +805,23 @@ pub fn molecules_to_skc(mols: &[ChemMolecule]) -> Vec<u8> {
                 sym_pl.extend_from_slice(sym);
                 push_skc_rec(&mut out, 0xe8, &sym_pl); // $Atom_symbol
             }
+            if a.charge != 0 {
+                push_skc_rec(&mut out, 0x18, &(a.charge as i16).to_le_bytes()); // $Atom_charge
+            }
+            if a.radical != 0 {
+                let mdl_r: u8 = match a.radical {
+                    1 => 2,
+                    2 => 1,
+                    3 => 3,
+                    _ => 0,
+                };
+                if mdl_r != 0 {
+                    push_skc_rec(&mut out, 0x19, &[mdl_r]); // $Atom_radical
+                }
+            }
+            if a.isotope != 0 {
+                push_skc_rec(&mut out, 0x1a, &(a.isotope as u16).to_le_bytes()); // $Atom_isotope
+            }
             push_skc_rec(&mut out, 0x25, &4u16.to_le_bytes()); // $Atom_dispflags: 0004
             let mut xy = Vec::with_capacity(8);
             xy.extend_from_slice(&((a.x * 10.0) as f32).to_le_bytes());
@@ -768,14 +831,30 @@ pub fn molecules_to_skc(mols: &[ChemMolecule]) -> Vec<u8> {
         }
         for b in &mol.bonds {
             push_skc_rec(&mut out, 0x03, &[0x20]); // $Obj: bond
+            let (a1, a2, stereo_code) = match b.display {
+                BondDisplay::WedgeBegin | BondDisplay::HollowWedgeBegin => {
+                    (b.begin_atom, b.end_atom, Some(1u8))
+                }
+                BondDisplay::WedgeEnd | BondDisplay::HollowWedgeEnd => {
+                    (b.end_atom, b.begin_atom, Some(1u8))
+                }
+                BondDisplay::WedgedHashBegin => (b.begin_atom, b.end_atom, Some(2u8)),
+                BondDisplay::WedgedHashEnd => (b.end_atom, b.begin_atom, Some(2u8)),
+                BondDisplay::Wavy => (b.begin_atom, b.end_atom, Some(3u8)),
+                _ => (b.begin_atom, b.end_atom, None),
+            };
             let mut ab = Vec::with_capacity(4);
-            ab.extend_from_slice(&(b.begin_atom as u16).to_le_bytes());
-            ab.extend_from_slice(&(b.end_atom as u16).to_le_bytes());
+            ab.extend_from_slice(&(a1 as u16).to_le_bytes());
+            ab.extend_from_slice(&(a2 as u16).to_le_bytes());
             push_skc_rec(&mut out, 0x27, &ab); // $Bond_atoms
             push_skc_rec(&mut out, 0x05, &[6]); // $Pen_width: 6
-            if b.order != 1 {
-                push_skc_rec(&mut out, 0x28, &[b.order as u8]); // $Bond_order
+            let skc_order = if b.order == 6 { 4 } else { b.order };
+            if skc_order != 1 {
+                push_skc_rec(&mut out, 0x28, &[skc_order as u8]); // $Bond_order
                 push_skc_rec(&mut out, 0xcf, &18u16.to_le_bytes()); // $Bond_spacing
+            }
+            if let Some(st) = stereo_code {
+                push_skc_rec(&mut out, 0x29, &[st]); // $Bond_stereo_type
             }
         }
         push_skc_rec(&mut out, 0x14, &[]); // $EndSketch (mol)
@@ -795,35 +874,46 @@ pub fn skc_to_molecules(bytes: &[u8]) -> Result<Vec<ChemMolecule>, String> {
     let mut pos = 0usize;
     let mut mols = Vec::new();
     let mut in_mol = false;
+    let mut mol_sketch_depth: usize = 0;
     let mut cur_mol = ChemMolecule::default();
     let mut obj_kind: u8 = 0;
     let mut child_idx: usize = 0;
     let mut obj_to_atom = HashMap::<usize, usize>::new();
     let mut atom_z: i32 = 6;
+    let mut atom_charge: i32 = 0;
+    let mut atom_isotope: i32 = 0;
+    let mut atom_radical: i32 = 0;
     let mut atom_xy = (0.0f64, 0.0f64);
     let mut bond_ab: Option<(usize, usize)> = None;
     let mut bond_order: i32 = 1;
+    let mut bond_disp = BondDisplay::Solid;
 
     let flush = |obj_kind: u8,
                  cur_mol: &mut ChemMolecule,
                  obj_to_atom: &mut HashMap<usize, usize>,
                  child_idx: usize,
                  atom_z: i32,
+                 atom_charge: i32,
+                 atom_isotope: i32,
+                 atom_radical: i32,
                  atom_xy: (f64, f64),
                  bond_ab: Option<(usize, usize)>,
-                 bond_order: i32| {
+                 bond_order: i32,
+                 bond_disp: BondDisplay| {
         if obj_kind == 0x21 {
             let aidx = cur_mol.atoms.len();
             obj_to_atom.insert(child_idx, aidx);
-            cur_mol
-                .atoms
-                .push(mk_atom((aidx + 1) as u32, atom_z, atom_xy.0, atom_xy.1));
+            let mut atom = mk_atom((aidx + 1) as u32, atom_z, atom_xy.0, atom_xy.1);
+            atom.charge = atom_charge;
+            atom.isotope = atom_isotope;
+            atom.radical = atom_radical;
+            cur_mol.atoms.push(atom);
         } else if obj_kind == 0x20 {
             if let Some((oa, ob)) = bond_ab {
                 if let (Some(&a), Some(&b)) = (obj_to_atom.get(&oa), obj_to_atom.get(&ob)) {
-                    cur_mol
-                        .bonds
-                        .push(mk_bond((cur_mol.bonds.len() + 1) as u32, a, b, bond_order));
+                    let mut bd = mk_bond((cur_mol.bonds.len() + 1) as u32, a, b, bond_order);
+                    bd.display = bond_disp;
+                    cur_mol.bonds.push(bd);
                 }
             }
         }
@@ -841,13 +931,14 @@ pub fn skc_to_molecules(bytes: &[u8]) -> Result<Vec<ChemMolecule>, String> {
         match tag {
             0x03 if !payload.is_empty() => {
                 let kind = payload[0];
-                if kind == 0x0c {
+                if kind == 0x0c && !in_mol {
                     in_mol = true;
+                    mol_sketch_depth = 0;
                     cur_mol = ChemMolecule::default();
                     obj_to_atom.clear();
                     child_idx = 0;
                     obj_kind = 0;
-                } else if in_mol {
+                } else if in_mol && mol_sketch_depth <= 1 {
                     if obj_kind != 0 {
                         flush(
                             obj_kind,
@@ -855,47 +946,87 @@ pub fn skc_to_molecules(bytes: &[u8]) -> Result<Vec<ChemMolecule>, String> {
                             &mut obj_to_atom,
                             child_idx,
                             atom_z,
+                            atom_charge,
+                            atom_isotope,
+                            atom_radical,
                             atom_xy,
                             bond_ab,
                             bond_order,
+                            bond_disp,
                         );
                         child_idx += 1;
                     }
                     obj_kind = kind;
                     atom_z = 6;
+                    atom_charge = 0;
+                    atom_isotope = 0;
+                    atom_radical = 0;
                     atom_xy = (0.0, 0.0);
                     bond_ab = None;
                     bond_order = 1;
+                    bond_disp = BondDisplay::Solid;
+                }
+            }
+            0x13 => {
+                if in_mol {
+                    mol_sketch_depth += 1;
                 }
             }
             0x14 => {
                 if in_mol {
-                    flush(
-                        obj_kind,
-                        &mut cur_mol,
-                        &mut obj_to_atom,
-                        child_idx,
-                        atom_z,
-                        atom_xy,
-                        bond_ab,
-                        bond_order,
-                    );
-                    if !cur_mol.atoms.is_empty() {
-                        mols.push(std::mem::take(&mut cur_mol));
+                    if mol_sketch_depth > 1 {
+                        mol_sketch_depth -= 1;
+                    } else {
+                        flush(
+                            obj_kind,
+                            &mut cur_mol,
+                            &mut obj_to_atom,
+                            child_idx,
+                            atom_z,
+                            atom_charge,
+                            atom_isotope,
+                            atom_radical,
+                            atom_xy,
+                            bond_ab,
+                            bond_order,
+                            bond_disp,
+                        );
+                        if !cur_mol.atoms.is_empty() {
+                            mols.push(std::mem::take(&mut cur_mol));
+                        }
+                        in_mol = false;
+                        mol_sketch_depth = 0;
+                        obj_kind = 0;
                     }
-                    in_mol = false;
-                    obj_kind = 0;
                 }
             }
-            0x16 if in_mol && payload.len() >= 8 => {
+            0x16 if in_mol && mol_sketch_depth <= 1 && payload.len() >= 8 => {
                 let x = f32::from_le_bytes(payload[0..4].try_into().unwrap()) as f64 / 10.0;
                 let y = f32::from_le_bytes(payload[4..8].try_into().unwrap()) as f64 / 10.0;
                 atom_xy = (x, y);
             }
-            0x17 if in_mol && payload.len() >= 2 => {
+            0x17 if in_mol && mol_sketch_depth <= 1 && payload.len() >= 2 => {
                 atom_z = u16::from_le_bytes([payload[0], payload[1]]) as i32;
             }
-            0xe8 if in_mol && !payload.is_empty() => {
+            0x18 if in_mol && mol_sketch_depth <= 1 && !payload.is_empty() => {
+                atom_charge = if payload.len() >= 2 {
+                    i16::from_le_bytes([payload[0], payload[1]]) as i32
+                } else {
+                    (payload[0] as i8) as i32
+                };
+            }
+            0x19 if in_mol && mol_sketch_depth <= 1 && !payload.is_empty() => {
+                atom_radical = match payload[0] {
+                    2 => 1,
+                    1 => 2,
+                    3 => 3,
+                    _ => 0,
+                };
+            }
+            0x1a if in_mol && mol_sketch_depth <= 1 && payload.len() >= 2 => {
+                atom_isotope = u16::from_le_bytes([payload[0], payload[1]]) as i32;
+            }
+            0xe8 if in_mol && mol_sketch_depth <= 1 && !payload.is_empty() => {
                 let slen = payload[0] as usize;
                 if 1 + slen <= payload.len() {
                     if let Ok(sym) = std::str::from_utf8(&payload[1..1 + slen]) {
@@ -903,13 +1034,24 @@ pub fn skc_to_molecules(bytes: &[u8]) -> Result<Vec<ChemMolecule>, String> {
                     }
                 }
             }
-            0x27 if in_mol && payload.len() >= 4 => {
+            0x27 if in_mol && mol_sketch_depth <= 1 && payload.len() >= 4 => {
                 let a = u16::from_le_bytes([payload[0], payload[1]]) as usize;
                 let b = u16::from_le_bytes([payload[2], payload[3]]) as usize;
                 bond_ab = Some((a, b));
             }
-            0x28 if in_mol && !payload.is_empty() => {
-                bond_order = payload[0] as i32;
+            0x28 if in_mol && mol_sketch_depth <= 1 && !payload.is_empty() => {
+                bond_order = match payload[0] as i32 {
+                    4 => 6,
+                    o => o,
+                };
+            }
+            0x29 if in_mol && mol_sketch_depth <= 1 && !payload.is_empty() => {
+                bond_disp = match payload[0] {
+                    1 => BondDisplay::WedgeBegin,
+                    2 => BondDisplay::WedgedHashBegin,
+                    3 => BondDisplay::Wavy,
+                    _ => BondDisplay::Solid,
+                };
             }
             _ => {}
         }
@@ -968,6 +1110,18 @@ pub fn molecule_to_eps(mol: &ChemMolecule) -> String {
                     sx, sy, ex + nx * hw, ey + ny * hw, ex - nx * hw, ey - ny * hw
                 ));
             }
+            BondDisplay::HollowWedgeBegin | BondDisplay::HollowWedgeEnd => {
+                let (sx, sy, ex, ey) = if b.display == BondDisplay::HollowWedgeBegin {
+                    (x1, y1, x2, y2)
+                } else {
+                    (x2, y2, x1, y1)
+                };
+                let hw = 1.5;
+                out.push_str(&format!(
+                    "newpath {:.2} {:.2} moveto {:.2} {:.2} lineto {:.2} {:.2} lineto closepath stroke\n",
+                    sx, sy, ex + nx * hw, ey + ny * hw, ex - nx * hw, ey - ny * hw
+                ));
+            }
             BondDisplay::WedgedHashBegin | BondDisplay::WedgedHashEnd => {
                 let (sx, sy, ex, ey) = if b.display == BondDisplay::WedgedHashBegin {
                     (x1, y1, x2, y2)
@@ -989,10 +1143,87 @@ pub fn molecule_to_eps(mol: &ChemMolecule) -> String {
                     ));
                 }
             }
+            BondDisplay::Hash => {
+                let steps = ((len / 2.49).round() as usize).clamp(4, 256);
+                let hw = 1.3;
+                for k in 1..steps {
+                    let t = k as f64 / steps as f64;
+                    let mx = x1 + dx * t;
+                    let my = y1 + dy * t;
+                    out.push_str(&format!(
+                        "newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke\n",
+                        mx + nx * hw,
+                        my + ny * hw,
+                        mx - nx * hw,
+                        my - ny * hw
+                    ));
+                }
+            }
+            BondDisplay::Dash => {
+                out.push_str(&format!(
+                    "[2.2 1.8] 0 setdash newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke [] 0 setdash\n",
+                    x1, y1, x2, y2
+                ));
+            }
+            BondDisplay::Wavy => {
+                let steps = ((len / 2.0).round() as usize).clamp(6, 128);
+                out.push_str(&format!("newpath {:.2} {:.2} moveto ", x1, y1));
+                for k in 1..=steps {
+                    let t = k as f64 / steps as f64;
+                    let wave = (t * std::f64::consts::PI * (steps as f64 * 0.5)).sin() * 1.4;
+                    let wx = x1 + dx * t + nx * wave;
+                    let wy = y1 + dy * t + ny * wave;
+                    out.push_str(&format!("{:.2} {:.2} lineto ", wx, wy));
+                }
+                out.push_str("stroke\n");
+            }
+            BondDisplay::Bold => {
+                out.push_str(&format!(
+                    "2.0 setlinewidth newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke 0.60 setlinewidth\n",
+                    x1, y1, x2, y2
+                ));
+            }
+            BondDisplay::Dative => {
+                let ux = dx / len;
+                let uy = dy / len;
+                let ah = 3.5_f64.min(len * 0.35);
+                let aw = 1.5;
+                out.push_str(&format!(
+                    "newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke\n",
+                    x1, y1, x2, y2
+                ));
+                out.push_str(&format!(
+                    "newpath {:.2} {:.2} moveto {:.2} {:.2} lineto {:.2} {:.2} lineto closepath fill\n",
+                    x2,
+                    y2,
+                    x2 - ux * ah + nx * aw,
+                    y2 - uy * ah + ny * aw,
+                    x2 - ux * ah - nx * aw,
+                    y2 - uy * ah - ny * aw
+                ));
+            }
+            _ if b.order == 6 => {
+                let off = 1.3;
+                out.push_str(&format!(
+                    "newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke\n",
+                    x1 - nx * off,
+                    y1 - ny * off,
+                    x2 - nx * off,
+                    y2 - ny * off
+                ));
+                out.push_str(&format!(
+                    "[2.2 1.8] 0 setdash newpath {:.2} {:.2} moveto {:.2} {:.2} lineto stroke [] 0 setdash\n",
+                    x1 + nx * off,
+                    y1 + ny * off,
+                    x2 + nx * off,
+                    y2 + ny * off
+                ));
+            }
             _ => {
                 let offsets: &[f64] = match b.order {
                     2 => &[-1.3, 1.3],
                     3 => &[-2.2, 0.0, 2.2],
+                    4 => &[-2.7, -0.9, 0.9, 2.7],
                     _ => &[0.0],
                 };
                 for &off in offsets {
@@ -1014,12 +1245,16 @@ pub fn molecule_to_eps(mol: &ChemMolecule) -> String {
         if let Some(lbl) = atom_display_label(mol, i, &val) {
             let x = tx(a.x);
             let y = ty(a.y);
-            let bw = (lbl.len() as f64) * 5.8 + 2.0;
+            let bw = (lbl.chars().count() as f64) * 5.8 + 2.0;
             out.push_str(&format!(
                 "1 1 1 setrgbcolor newpath {:.2} {:.2} moveto {:.2} {:.2} lineto {:.2} {:.2} lineto {:.2} {:.2} lineto closepath fill\n",
                 x - bw * 0.5, y - 4.5, x + bw * 0.5, y - 4.5, x + bw * 0.5, y + 5.5, x - bw * 0.5, y + 5.5
             ));
-            let esc_lbl = lbl.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+            let esc_lbl = lbl
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)")
+                .replace('•', "\\267");
             out.push_str(&format!(
                 "0 0 0 setrgbcolor {:.2} {:.2} moveto ({}) show\n",
                 x - bw * 0.4,
@@ -1037,7 +1272,211 @@ pub fn molecule_to_eps(mol: &ChemMolecule) -> String {
 // 7. Windows Enhanced Metafile (.emf) — full GDI pen/brush/polygon/text
 // ============================================================================
 
+struct EmfWriter {
+    body: Vec<u8>,
+    rec_count: u32,
+}
+
+impl EmfWriter {
+    fn new() -> Self {
+        Self {
+            body: Vec::new(),
+            rec_count: 2, // HEADER + EOF
+        }
+    }
+
+    fn create_pen(&mut self, handle: u32, style: u32, width: i32, colorref: u32) {
+        // EMR_CREATEPEN (38, size=28)
+        self.body.extend_from_slice(&38u32.to_le_bytes());
+        self.body.extend_from_slice(&28u32.to_le_bytes());
+        self.body.extend_from_slice(&handle.to_le_bytes());
+        self.body.extend_from_slice(&style.to_le_bytes());
+        self.body.extend_from_slice(&width.to_le_bytes());
+        self.body.extend_from_slice(&0i32.to_le_bytes());
+        self.body.extend_from_slice(&colorref.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn create_brush(&mut self, handle: u32, style: u32, colorref: u32) {
+        // EMR_CREATEBRUSHINDIRECT (39, size=24)
+        self.body.extend_from_slice(&39u32.to_le_bytes());
+        self.body.extend_from_slice(&24u32.to_le_bytes());
+        self.body.extend_from_slice(&handle.to_le_bytes());
+        self.body.extend_from_slice(&style.to_le_bytes());
+        self.body.extend_from_slice(&colorref.to_le_bytes());
+        self.body.extend_from_slice(&0u32.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn select_object(&mut self, handle: u32) {
+        // EMR_SELECTOBJECT (37, size=12)
+        self.body.extend_from_slice(&37u32.to_le_bytes());
+        self.body.extend_from_slice(&12u32.to_le_bytes());
+        self.body.extend_from_slice(&handle.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn set_u32_rec(&mut self, rec_type: u32, val: u32) {
+        self.body.extend_from_slice(&rec_type.to_le_bytes());
+        self.body.extend_from_slice(&12u32.to_le_bytes());
+        self.body.extend_from_slice(&val.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) {
+        // EMR_MOVETOEX (27, size=16)
+        self.body.extend_from_slice(&27u32.to_le_bytes());
+        self.body.extend_from_slice(&16u32.to_le_bytes());
+        self.body.extend_from_slice(&x.to_le_bytes());
+        self.body.extend_from_slice(&y.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn line_to(&mut self, x: i32, y: i32) {
+        // EMR_LINETO (54, size=16)
+        self.body.extend_from_slice(&54u32.to_le_bytes());
+        self.body.extend_from_slice(&16u32.to_le_bytes());
+        self.body.extend_from_slice(&x.to_le_bytes());
+        self.body.extend_from_slice(&y.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        self.move_to(x1, y1);
+        self.line_to(x2, y2);
+    }
+
+    fn dashed_line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, dash: f64, gap: f64) {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = dx.hypot(dy);
+        if len < 1e-4 {
+            return;
+        }
+        let step = (dash + gap).max(1.0);
+        let mut t = 0.0;
+        while t < len {
+            let t0 = t / len;
+            let t1 = (t + dash).min(len) / len;
+            self.line(
+                (x1 + dx * t0).round() as i32,
+                (y1 + dy * t0).round() as i32,
+                (x1 + dx * t1).round() as i32,
+                (y1 + dy * t1).round() as i32,
+            );
+            t += step;
+        }
+    }
+
+    fn triangle(&mut self, p0: (i32, i32), p1: (i32, i32), p2: (i32, i32)) {
+        // EMR_POLYGON (3, size=52)
+        let left = p0.0.min(p1.0).min(p2.0);
+        let top = p0.1.min(p1.1).min(p2.1);
+        let right = p0.0.max(p1.0).max(p2.0);
+        let bottom = p0.1.max(p1.1).max(p2.1);
+        self.body.extend_from_slice(&3u32.to_le_bytes());
+        self.body.extend_from_slice(&52u32.to_le_bytes());
+        self.body.extend_from_slice(&left.to_le_bytes());
+        self.body.extend_from_slice(&top.to_le_bytes());
+        self.body.extend_from_slice(&right.to_le_bytes());
+        self.body.extend_from_slice(&bottom.to_le_bytes());
+        self.body.extend_from_slice(&3u32.to_le_bytes());
+        for (px, py) in [p0, p1, p2] {
+            self.body.extend_from_slice(&px.to_le_bytes());
+            self.body.extend_from_slice(&py.to_le_bytes());
+        }
+        self.rec_count += 1;
+    }
+
+    fn rect(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+        // EMR_RECTANGLE (43, size=24)
+        self.body.extend_from_slice(&43u32.to_le_bytes());
+        self.body.extend_from_slice(&24u32.to_le_bytes());
+        self.body.extend_from_slice(&left.to_le_bytes());
+        self.body.extend_from_slice(&top.to_le_bytes());
+        self.body.extend_from_slice(&right.to_le_bytes());
+        self.body.extend_from_slice(&bottom.to_le_bytes());
+        self.rec_count += 1;
+    }
+
+    fn create_font(&mut self, handle: u32, height: i32, face_name: &str) {
+        // EMR_EXTCREATEFONTINDIRECTW (82, size=332 = 12 + 320 LogFontPanose)
+        self.body.extend_from_slice(&82u32.to_le_bytes());
+        self.body.extend_from_slice(&332u32.to_le_bytes());
+        self.body.extend_from_slice(&handle.to_le_bytes());
+        // LogFont (92 bytes)
+        self.body.extend_from_slice(&height.to_le_bytes()); // lfHeight
+        self.body.extend_from_slice(&0i32.to_le_bytes()); // lfWidth
+        self.body.extend_from_slice(&0i32.to_le_bytes()); // lfEscapement
+        self.body.extend_from_slice(&0i32.to_le_bytes()); // lfOrientation
+        self.body.extend_from_slice(&400i32.to_le_bytes()); // lfWeight (FW_NORMAL)
+        self.body.push(0); // lfItalic
+        self.body.push(0); // lfUnderline
+        self.body.push(0); // lfStrikeOut
+        self.body.push(0); // lfCharSet (ANSI_CHARSET)
+        self.body.push(0); // lfOutPrecision
+        self.body.push(0); // lfClipPrecision
+        self.body.push(4); // lfQuality (ANTIALIASED_QUALITY)
+        self.body.push(0x20); // lfPitchAndFamily (FF_SWISS)
+        let mut face = [0u16; 32];
+        for (slot, u) in face.iter_mut().zip(face_name.encode_utf16()) {
+            *slot = u;
+        }
+        for u in face {
+            self.body.extend_from_slice(&u.to_le_bytes());
+        }
+        // Remaining 228 bytes of LogFontPanose zero-initialized
+        self.body.resize(self.body.len() + 228, 0);
+        self.rec_count += 1;
+    }
+
+    fn ext_text_out_w(&mut self, x: i32, y: i32, bounds: (i32, i32, i32, i32), text: &str, char_adv: u32) {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.is_empty() {
+            return;
+        }
+        let str_bytes = utf16.len() * 2;
+        let padded_str_bytes = (str_bytes + 3) & !3;
+        let dx_bytes = utf16.len() * 4;
+        let rec_size = (76 + padded_str_bytes + dx_bytes) as u32;
+        let off_string = 76u32;
+        let off_dx = (76 + padded_str_bytes) as u32;
+        // EMR_EXTTEXTOUTW (84)
+        self.body.extend_from_slice(&84u32.to_le_bytes());
+        self.body.extend_from_slice(&rec_size.to_le_bytes());
+        self.body.extend_from_slice(&bounds.0.to_le_bytes());
+        self.body.extend_from_slice(&bounds.1.to_le_bytes());
+        self.body.extend_from_slice(&bounds.2.to_le_bytes());
+        self.body.extend_from_slice(&bounds.3.to_le_bytes());
+        self.body.extend_from_slice(&1u32.to_le_bytes()); // GM_COMPATIBLE
+        self.body.extend_from_slice(&1.0f32.to_le_bytes()); // exScale
+        self.body.extend_from_slice(&1.0f32.to_le_bytes()); // eyScale
+        // EmrText (40 bytes)
+        self.body.extend_from_slice(&x.to_le_bytes());
+        self.body.extend_from_slice(&y.to_le_bytes());
+        self.body.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        self.body.extend_from_slice(&off_string.to_le_bytes());
+        self.body.extend_from_slice(&0x0002u32.to_le_bytes()); // ETO_OPAQUE
+        self.body.extend_from_slice(&bounds.0.to_le_bytes());
+        self.body.extend_from_slice(&bounds.1.to_le_bytes());
+        self.body.extend_from_slice(&bounds.2.to_le_bytes());
+        self.body.extend_from_slice(&bounds.3.to_le_bytes());
+        self.body.extend_from_slice(&off_dx.to_le_bytes());
+        for u in &utf16 {
+            self.body.extend_from_slice(&u.to_le_bytes());
+        }
+        for _ in str_bytes..padded_str_bytes {
+            self.body.push(0);
+        }
+        for _ in 0..utf16.len() {
+            self.body.extend_from_slice(&char_adv.to_le_bytes());
+        }
+        self.rec_count += 1;
+    }
+}
+
 pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
+    let val = CcVal::compute(mol);
     let (min_x, min_y, max_x, max_y) = mol_bounds(mol);
     let pad = 16.0;
     let scale = 10.0;
@@ -1046,53 +1485,22 @@ pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
     let tx = |x: f64| ((x - min_x + pad) * scale).round() as i32;
     let ty = |y: f64| ((y - min_y + pad) * scale).round() as i32;
 
-    let mut body = Vec::new();
-    let mut rec_count: u32 = 2; // HEADER + EOF
+    let mut emf = EmfWriter::new();
+    // Handle 1: standard black pen (width 6)
+    emf.create_pen(1, 0, 6, 0x0000_0000);
+    // Handle 2: black solid brush
+    emf.create_brush(2, 0, 0x0000_0000);
+    // Handle 3: bold black pen (width 18)
+    emf.create_pen(3, 0, 18, 0x0000_0000);
+    // Handle 4: white solid brush (knockout / hollow wedge fill)
+    emf.create_brush(4, 0, 0x00FF_FFFF);
+    // Handle 5: null pen (PS_NULL = 5) for borderless knockout boxes
+    emf.create_pen(5, 5, 0, 0x00FF_FFFF);
+    // Handle 6: Arial 9.5pt font (height = -95 logical units)
+    emf.create_font(6, -95, "Arial");
 
-    // EMR_CREATEPEN (38, size=28): ihPen=1, PS_SOLID=0, width=6, RGB(0,0,0)
-    body.extend_from_slice(&38u32.to_le_bytes());
-    body.extend_from_slice(&28u32.to_le_bytes());
-    body.extend_from_slice(&1u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&6i32.to_le_bytes());
-    body.extend_from_slice(&0i32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    rec_count += 1;
-
-    // EMR_SELECTOBJECT (37, size=12): ihPen=1
-    body.extend_from_slice(&37u32.to_le_bytes());
-    body.extend_from_slice(&12u32.to_le_bytes());
-    body.extend_from_slice(&1u32.to_le_bytes());
-    rec_count += 1;
-
-    // EMR_CREATEBRUSHINDIRECT (39, size=24): ihBrush=2, BS_SOLID=0, black
-    body.extend_from_slice(&39u32.to_le_bytes());
-    body.extend_from_slice(&24u32.to_le_bytes());
-    body.extend_from_slice(&2u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    rec_count += 1;
-
-    // EMR_SELECTOBJECT (37): ihBrush=2
-    body.extend_from_slice(&37u32.to_le_bytes());
-    body.extend_from_slice(&12u32.to_le_bytes());
-    body.extend_from_slice(&2u32.to_le_bytes());
-    rec_count += 1;
-
-    let mut emit_line = |x1: i32, y1: i32, x2: i32, y2: i32| {
-        // EMR_MOVETOEX (27, size=16)
-        body.extend_from_slice(&27u32.to_le_bytes());
-        body.extend_from_slice(&16u32.to_le_bytes());
-        body.extend_from_slice(&x1.to_le_bytes());
-        body.extend_from_slice(&y1.to_le_bytes());
-        // EMR_LINETO (54, size=16)
-        body.extend_from_slice(&54u32.to_le_bytes());
-        body.extend_from_slice(&16u32.to_le_bytes());
-        body.extend_from_slice(&x2.to_le_bytes());
-        body.extend_from_slice(&y2.to_le_bytes());
-        rec_count += 2;
-    };
+    emf.select_object(1);
+    emf.select_object(2);
 
     for b in &mol.bonds {
         if !b.visible || b.begin_atom >= mol.atoms.len() || b.end_atom >= mol.atoms.len() {
@@ -1107,22 +1515,168 @@ pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
         let len = dx.hypot(dy).max(1e-6);
         let nx = -dy / len;
         let ny = dx / len;
-        let offsets: &[f64] = match b.order {
-            2 => &[-13.0, 13.0],
-            3 => &[-22.0, 0.0, 22.0],
-            _ => &[0.0],
-        };
-        for &off in offsets {
-            emit_line(
-                (x1 as f64 + nx * off).round() as i32,
-                (y1 as f64 + ny * off).round() as i32,
-                (x2 as f64 + nx * off).round() as i32,
-                (y2 as f64 + ny * off).round() as i32,
-            );
+
+        match b.display {
+            BondDisplay::WedgeBegin | BondDisplay::WedgeEnd => {
+                let (sx, sy, ex, ey) = if b.display == BondDisplay::WedgeBegin {
+                    (x1, y1, x2, y2)
+                } else {
+                    (x2, y2, x1, y1)
+                };
+                let hw = 15.0;
+                emf.triangle(
+                    (sx, sy),
+                    ((ex as f64 + nx * hw).round() as i32, (ey as f64 + ny * hw).round() as i32),
+                    ((ex as f64 - nx * hw).round() as i32, (ey as f64 - ny * hw).round() as i32),
+                );
+            }
+            BondDisplay::HollowWedgeBegin | BondDisplay::HollowWedgeEnd => {
+                let (sx, sy, ex, ey) = if b.display == BondDisplay::HollowWedgeBegin {
+                    (x1, y1, x2, y2)
+                } else {
+                    (x2, y2, x1, y1)
+                };
+                let hw = 15.0;
+                emf.select_object(4); // white fill
+                emf.triangle(
+                    (sx, sy),
+                    ((ex as f64 + nx * hw).round() as i32, (ey as f64 + ny * hw).round() as i32),
+                    ((ex as f64 - nx * hw).round() as i32, (ey as f64 - ny * hw).round() as i32),
+                );
+                emf.select_object(2); // restore black brush
+            }
+            BondDisplay::WedgedHashBegin | BondDisplay::WedgedHashEnd => {
+                let (sx, sy, ex, ey) = if b.display == BondDisplay::WedgedHashBegin {
+                    (x1 as f64, y1 as f64, x2 as f64, y2 as f64)
+                } else {
+                    (x2 as f64, y2 as f64, x1 as f64, y1 as f64)
+                };
+                let steps = ((len / 24.9).round() as usize).clamp(4, 128);
+                for k in 1..=steps {
+                    let t = k as f64 / steps as f64;
+                    let mx = sx + (ex - sx) * t;
+                    let my = sy + (ey - sy) * t;
+                    let hw = 15.0 * t;
+                    emf.line(
+                        (mx + nx * hw).round() as i32,
+                        (my + ny * hw).round() as i32,
+                        (mx - nx * hw).round() as i32,
+                        (my - ny * hw).round() as i32,
+                    );
+                }
+            }
+            BondDisplay::Hash => {
+                let steps = ((len / 24.9).round() as usize).clamp(4, 128);
+                let hw = 13.0;
+                for k in 1..steps {
+                    let t = k as f64 / steps as f64;
+                    let mx = x1 as f64 + dx * t;
+                    let my = y1 as f64 + dy * t;
+                    emf.line(
+                        (mx + nx * hw).round() as i32,
+                        (my + ny * hw).round() as i32,
+                        (mx - nx * hw).round() as i32,
+                        (my - ny * hw).round() as i32,
+                    );
+                }
+            }
+            BondDisplay::Dash => {
+                emf.dashed_line(x1 as f64, y1 as f64, x2 as f64, y2 as f64, 22.0, 18.0);
+            }
+            BondDisplay::Wavy => {
+                let steps = ((len / 20.0).round() as usize).clamp(6, 128);
+                emf.move_to(x1, y1);
+                for k in 1..=steps {
+                    let t = k as f64 / steps as f64;
+                    let wave = (t * std::f64::consts::PI * (steps as f64 * 0.5)).sin() * 14.0;
+                    let wx = (x1 as f64 + dx * t + nx * wave).round() as i32;
+                    let wy = (y1 as f64 + dy * t + ny * wave).round() as i32;
+                    emf.line_to(wx, wy);
+                }
+            }
+            BondDisplay::Bold => {
+                emf.select_object(3);
+                emf.line(x1, y1, x2, y2);
+                emf.select_object(1);
+            }
+            BondDisplay::Dative => {
+                let ux = dx / len;
+                let uy = dy / len;
+                let ah = 35.0_f64.min(len * 0.35);
+                let aw = 15.0;
+                emf.line(x1, y1, x2, y2);
+                emf.triangle(
+                    (x2, y2),
+                    (
+                        (x2 as f64 - ux * ah + nx * aw).round() as i32,
+                        (y2 as f64 - uy * ah + ny * aw).round() as i32,
+                    ),
+                    (
+                        (x2 as f64 - ux * ah - nx * aw).round() as i32,
+                        (y2 as f64 - uy * ah - ny * aw).round() as i32,
+                    ),
+                );
+            }
+            _ if b.order == 6 => {
+                let off = 13.0;
+                emf.line(
+                    (x1 as f64 - nx * off).round() as i32,
+                    (y1 as f64 - ny * off).round() as i32,
+                    (x2 as f64 - nx * off).round() as i32,
+                    (y2 as f64 - ny * off).round() as i32,
+                );
+                emf.dashed_line(
+                    x1 as f64 + nx * off,
+                    y1 as f64 + ny * off,
+                    x2 as f64 + nx * off,
+                    y2 as f64 + ny * off,
+                    22.0,
+                    18.0,
+                );
+            }
+            _ => {
+                let offsets: &[f64] = match b.order {
+                    2 => &[-13.0, 13.0],
+                    3 => &[-22.0, 0.0, 22.0],
+                    4 => &[-27.0, -9.0, 9.0, 27.0],
+                    _ => &[0.0],
+                };
+                for &off in offsets {
+                    emf.line(
+                        (x1 as f64 + nx * off).round() as i32,
+                        (y1 as f64 + ny * off).round() as i32,
+                        (x2 as f64 + nx * off).round() as i32,
+                        (y2 as f64 + ny * off).round() as i32,
+                    );
+                }
+            }
         }
     }
 
-    let total_bytes: u32 = 88 + (body.len() as u32) + 20;
+    // Atom labels with white knockout box + GDI Unicode text records
+    emf.select_object(6); // Arial font
+    emf.set_u32_rec(24, 0x0000_0000); // EMR_SETTEXTCOLOR: black
+    emf.set_u32_rec(25, 0x00FF_FFFF); // EMR_SETBKCOLOR: white
+    emf.set_u32_rec(18, 2); // EMR_SETBKMODE: OPAQUE
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if let Some(lbl) = atom_display_label(mol, i, &val) {
+            let cx = tx(a.x);
+            let cy = ty(a.y);
+            let nchars = lbl.chars().count() as i32;
+            let char_adv = 56i32;
+            let bw = (nchars * char_adv + 24).max(70);
+            let bh = 100;
+            let bounds = (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2);
+            emf.select_object(5); // null pen
+            emf.select_object(4); // white brush
+            emf.rect(bounds.0, bounds.1, bounds.2, bounds.3);
+            emf.select_object(1);
+            emf.select_object(2);
+            emf.ext_text_out_w(cx - (nchars * char_adv) / 2, cy - 48, bounds, &lbl, char_adv as u32);
+        }
+    }
+
+    let total_bytes: u32 = 88 + (emf.body.len() as u32) + 20;
     let mut out = Vec::with_capacity(total_bytes as usize);
     // EMR_HEADER (type=1, size=88)
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -1138,8 +1692,8 @@ pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
     out.extend_from_slice(b" EMF");
     out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
     out.extend_from_slice(&total_bytes.to_le_bytes());
-    out.extend_from_slice(&rec_count.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes()); // nHandles (stock + pen + brush)
+    out.extend_from_slice(&emf.rec_count.to_le_bytes());
+    out.extend_from_slice(&7u16.to_le_bytes()); // nHandles (reserved + 6 objects)
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -1148,7 +1702,7 @@ pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
     out.extend_from_slice(&1080i32.to_le_bytes());
     out.extend_from_slice(&508i32.to_le_bytes());
     out.extend_from_slice(&285i32.to_le_bytes());
-    out.extend_from_slice(&body);
+    out.extend_from_slice(&emf.body);
     // EMR_EOF (14, size=20)
     out.extend_from_slice(&14u32.to_le_bytes());
     out.extend_from_slice(&20u32.to_le_bytes());
@@ -1163,31 +1717,26 @@ pub fn molecule_to_emf(mol: &ChemMolecule) -> Vec<u8> {
 // ============================================================================
 
 fn stroke_glyph(pb: &mut PathBuilder, ch: char, ox: f32, oy: f32, w: f32, h: f32) {
-    // Clean vector-stroked Hershey-style glyphs for chemical symbols & digits
+    // Clean vector-stroked Hershey-style glyphs covering A-Z, a-z, 0-9, and chemical punctuation
     let mut seg = |x1: f32, y1: f32, x2: f32, y2: f32| {
         pb.move_to(ox + x1 * w, oy + y1 * h);
         pb.line_to(ox + x2 * w, oy + y2 * h);
     };
     match ch {
-        'O' | '0' => {
-            seg(0.2, 0.0, 0.8, 0.0);
-            seg(0.8, 0.0, 1.0, 0.25);
-            seg(1.0, 0.25, 1.0, 0.75);
-            seg(1.0, 0.75, 0.8, 1.0);
-            seg(0.8, 1.0, 0.2, 1.0);
-            seg(0.2, 1.0, 0.0, 0.75);
-            seg(0.0, 0.75, 0.0, 0.25);
-            seg(0.0, 0.25, 0.2, 0.0);
+        'A' => {
+            seg(0.05, 1.0, 0.5, 0.0);
+            seg(0.5, 0.0, 0.95, 1.0);
+            seg(0.22, 0.65, 0.78, 0.65);
         }
-        'H' => {
-            seg(0.1, 0.0, 0.1, 1.0);
-            seg(0.9, 0.0, 0.9, 1.0);
-            seg(0.1, 0.5, 0.9, 0.5);
-        }
-        'N' => {
-            seg(0.1, 1.0, 0.1, 0.0);
-            seg(0.1, 0.0, 0.9, 1.0);
-            seg(0.9, 1.0, 0.9, 0.0);
+        'B' => {
+            seg(0.15, 1.0, 0.15, 0.0);
+            seg(0.15, 0.0, 0.75, 0.0);
+            seg(0.75, 0.0, 0.88, 0.22);
+            seg(0.88, 0.22, 0.75, 0.48);
+            seg(0.75, 0.48, 0.15, 0.48);
+            seg(0.75, 0.48, 0.92, 0.72);
+            seg(0.92, 0.72, 0.75, 1.0);
+            seg(0.75, 1.0, 0.15, 1.0);
         }
         'C' => {
             seg(0.9, 0.2, 0.7, 0.0);
@@ -1198,10 +1747,108 @@ fn stroke_glyph(pb: &mut PathBuilder, ch: char, ox: f32, oy: f32, w: f32, h: f32
             seg(0.25, 1.0, 0.7, 1.0);
             seg(0.7, 1.0, 0.9, 0.8);
         }
+        'D' => {
+            seg(0.15, 1.0, 0.15, 0.0);
+            seg(0.15, 0.0, 0.65, 0.0);
+            seg(0.65, 0.0, 0.92, 0.25);
+            seg(0.92, 0.25, 0.92, 0.75);
+            seg(0.92, 0.75, 0.65, 1.0);
+            seg(0.65, 1.0, 0.15, 1.0);
+        }
+        'E' => {
+            seg(0.15, 1.0, 0.15, 0.0);
+            seg(0.15, 0.0, 0.9, 0.0);
+            seg(0.15, 0.5, 0.75, 0.5);
+            seg(0.15, 1.0, 0.9, 1.0);
+        }
         'F' => {
             seg(0.15, 1.0, 0.15, 0.0);
             seg(0.15, 0.0, 0.9, 0.0);
             seg(0.15, 0.5, 0.75, 0.5);
+        }
+        'G' => {
+            seg(0.9, 0.2, 0.7, 0.0);
+            seg(0.7, 0.0, 0.25, 0.0);
+            seg(0.25, 0.0, 0.05, 0.25);
+            seg(0.05, 0.25, 0.05, 0.75);
+            seg(0.05, 0.75, 0.25, 1.0);
+            seg(0.25, 1.0, 0.75, 1.0);
+            seg(0.75, 1.0, 0.92, 0.8);
+            seg(0.92, 0.8, 0.92, 0.55);
+            seg(0.92, 0.55, 0.55, 0.55);
+        }
+        'H' => {
+            seg(0.1, 0.0, 0.1, 1.0);
+            seg(0.9, 0.0, 0.9, 1.0);
+            seg(0.1, 0.5, 0.9, 0.5);
+        }
+        'I' => {
+            seg(0.25, 0.0, 0.75, 0.0);
+            seg(0.5, 0.0, 0.5, 1.0);
+            seg(0.25, 1.0, 0.75, 1.0);
+        }
+        'J' => {
+            seg(0.25, 0.0, 0.85, 0.0);
+            seg(0.7, 0.0, 0.7, 0.78);
+            seg(0.7, 0.78, 0.45, 1.0);
+            seg(0.45, 1.0, 0.2, 0.95);
+            seg(0.2, 0.95, 0.1, 0.75);
+        }
+        'K' => {
+            seg(0.15, 0.0, 0.15, 1.0);
+            seg(0.88, 0.0, 0.15, 0.55);
+            seg(0.35, 0.4, 0.9, 1.0);
+        }
+        'L' => {
+            seg(0.15, 0.0, 0.15, 1.0);
+            seg(0.15, 1.0, 0.9, 1.0);
+        }
+        'M' => {
+            seg(0.08, 1.0, 0.08, 0.0);
+            seg(0.08, 0.0, 0.5, 0.55);
+            seg(0.5, 0.55, 0.92, 0.0);
+            seg(0.92, 0.0, 0.92, 1.0);
+        }
+        'N' => {
+            seg(0.1, 1.0, 0.1, 0.0);
+            seg(0.1, 0.0, 0.9, 1.0);
+            seg(0.9, 1.0, 0.9, 0.0);
+        }
+        'O' => {
+            seg(0.2, 0.0, 0.8, 0.0);
+            seg(0.8, 0.0, 1.0, 0.25);
+            seg(1.0, 0.25, 1.0, 0.75);
+            seg(1.0, 0.75, 0.8, 1.0);
+            seg(0.8, 1.0, 0.2, 1.0);
+            seg(0.2, 1.0, 0.0, 0.75);
+            seg(0.0, 0.75, 0.0, 0.25);
+            seg(0.0, 0.25, 0.2, 0.0);
+        }
+        'P' => {
+            seg(0.15, 1.0, 0.15, 0.0);
+            seg(0.15, 0.0, 0.75, 0.0);
+            seg(0.75, 0.0, 0.9, 0.2);
+            seg(0.9, 0.2, 0.75, 0.5);
+            seg(0.75, 0.5, 0.15, 0.5);
+        }
+        'Q' => {
+            seg(0.2, 0.0, 0.8, 0.0);
+            seg(0.8, 0.0, 0.95, 0.25);
+            seg(0.95, 0.25, 0.95, 0.75);
+            seg(0.95, 0.75, 0.75, 1.0);
+            seg(0.75, 1.0, 0.2, 1.0);
+            seg(0.2, 1.0, 0.05, 0.75);
+            seg(0.05, 0.75, 0.05, 0.25);
+            seg(0.05, 0.25, 0.2, 0.0);
+            seg(0.6, 0.7, 0.98, 1.05);
+        }
+        'R' => {
+            seg(0.15, 1.0, 0.15, 0.0);
+            seg(0.15, 0.0, 0.75, 0.0);
+            seg(0.75, 0.0, 0.9, 0.22);
+            seg(0.9, 0.22, 0.75, 0.5);
+            seg(0.75, 0.5, 0.15, 0.5);
+            seg(0.55, 0.5, 0.92, 1.0);
         }
         'S' => {
             seg(0.9, 0.15, 0.7, 0.0);
@@ -1214,28 +1861,233 @@ fn stroke_glyph(pb: &mut PathBuilder, ch: char, ox: f32, oy: f32, w: f32, h: f32
             seg(0.7, 1.0, 0.2, 1.0);
             seg(0.2, 1.0, 0.05, 0.85);
         }
-        'P' => {
-            seg(0.15, 1.0, 0.15, 0.0);
-            seg(0.15, 0.0, 0.75, 0.0);
-            seg(0.75, 0.0, 0.9, 0.2);
-            seg(0.9, 0.2, 0.75, 0.5);
-            seg(0.75, 0.5, 0.15, 0.5);
+        'T' => {
+            seg(0.05, 0.0, 0.95, 0.0);
+            seg(0.5, 0.0, 0.5, 1.0);
         }
-        'B' => {
-            seg(0.15, 1.0, 0.15, 0.0);
-            seg(0.15, 0.0, 0.75, 0.0);
-            seg(0.75, 0.0, 0.88, 0.22);
-            seg(0.88, 0.22, 0.75, 0.48);
-            seg(0.75, 0.48, 0.15, 0.48);
-            seg(0.75, 0.48, 0.92, 0.72);
-            seg(0.92, 0.72, 0.75, 1.0);
-            seg(0.75, 1.0, 0.15, 1.0);
+        'U' => {
+            seg(0.1, 0.0, 0.1, 0.75);
+            seg(0.1, 0.75, 0.3, 1.0);
+            seg(0.3, 1.0, 0.7, 1.0);
+            seg(0.7, 1.0, 0.9, 0.75);
+            seg(0.9, 0.75, 0.9, 0.0);
         }
-        'I' | 'l' => seg(0.5, 0.0, 0.5, 1.0),
+        'V' => {
+            seg(0.08, 0.0, 0.5, 1.0);
+            seg(0.5, 1.0, 0.92, 0.0);
+        }
+        'W' => {
+            seg(0.05, 0.0, 0.25, 1.0);
+            seg(0.25, 1.0, 0.5, 0.45);
+            seg(0.5, 0.45, 0.75, 1.0);
+            seg(0.75, 1.0, 0.95, 0.0);
+        }
+        'X' => {
+            seg(0.1, 0.0, 0.9, 1.0);
+            seg(0.9, 0.0, 0.1, 1.0);
+        }
+        'Y' => {
+            seg(0.1, 0.0, 0.5, 0.5);
+            seg(0.9, 0.0, 0.5, 0.5);
+            seg(0.5, 0.5, 0.5, 1.0);
+        }
+        'Z' => {
+            seg(0.1, 0.0, 0.9, 0.0);
+            seg(0.9, 0.0, 0.1, 1.0);
+            seg(0.1, 1.0, 0.9, 1.0);
+        }
+        'a' => {
+            seg(0.2, 0.42, 0.65, 0.35);
+            seg(0.65, 0.35, 0.85, 0.5);
+            seg(0.85, 0.5, 0.85, 1.0);
+            seg(0.85, 0.65, 0.3, 0.65);
+            seg(0.3, 0.65, 0.12, 0.8);
+            seg(0.12, 0.8, 0.3, 1.0);
+            seg(0.3, 1.0, 0.85, 0.92);
+        }
+        'b' => {
+            seg(0.18, 0.0, 0.18, 1.0);
+            seg(0.18, 0.45, 0.65, 0.38);
+            seg(0.65, 0.38, 0.88, 0.58);
+            seg(0.88, 0.58, 0.88, 0.82);
+            seg(0.88, 0.82, 0.65, 1.0);
+            seg(0.65, 1.0, 0.18, 0.92);
+        }
+        'c' => {
+            seg(0.85, 0.48, 0.65, 0.38);
+            seg(0.65, 0.38, 0.3, 0.38);
+            seg(0.3, 0.38, 0.12, 0.58);
+            seg(0.12, 0.58, 0.12, 0.82);
+            seg(0.12, 0.82, 0.3, 1.0);
+            seg(0.3, 1.0, 0.65, 1.0);
+            seg(0.65, 1.0, 0.85, 0.88);
+        }
+        'd' => {
+            seg(0.85, 0.0, 0.85, 1.0);
+            seg(0.85, 0.45, 0.38, 0.38);
+            seg(0.38, 0.38, 0.15, 0.58);
+            seg(0.15, 0.58, 0.15, 0.82);
+            seg(0.15, 0.82, 0.38, 1.0);
+            seg(0.38, 1.0, 0.85, 0.92);
+        }
+        'e' => {
+            seg(0.12, 0.68, 0.88, 0.68);
+            seg(0.88, 0.68, 0.85, 0.48);
+            seg(0.85, 0.48, 0.65, 0.38);
+            seg(0.65, 0.38, 0.32, 0.38);
+            seg(0.32, 0.38, 0.12, 0.58);
+            seg(0.12, 0.58, 0.12, 0.82);
+            seg(0.12, 0.82, 0.32, 1.0);
+            seg(0.32, 1.0, 0.78, 1.0);
+        }
+        'f' => {
+            seg(0.82, 0.08, 0.6, 0.0);
+            seg(0.6, 0.0, 0.4, 0.15);
+            seg(0.4, 0.15, 0.4, 1.0);
+            seg(0.18, 0.42, 0.72, 0.42);
+        }
+        'g' => {
+            seg(0.85, 0.38, 0.85, 1.05);
+            seg(0.85, 1.05, 0.62, 1.2);
+            seg(0.62, 1.2, 0.25, 1.18);
+            seg(0.85, 0.45, 0.38, 0.38);
+            seg(0.38, 0.38, 0.15, 0.55);
+            seg(0.15, 0.55, 0.15, 0.78);
+            seg(0.15, 0.78, 0.38, 0.92);
+            seg(0.38, 0.92, 0.85, 0.85);
+        }
+        'h' => {
+            seg(0.18, 0.0, 0.18, 1.0);
+            seg(0.18, 0.52, 0.45, 0.38);
+            seg(0.45, 0.38, 0.75, 0.42);
+            seg(0.75, 0.42, 0.85, 0.58);
+            seg(0.85, 0.58, 0.85, 1.0);
+        }
+        'i' => {
+            seg(0.5, 0.12, 0.5, 0.18);
+            seg(0.5, 0.38, 0.5, 1.0);
+        }
+        'j' => {
+            seg(0.6, 0.12, 0.6, 0.18);
+            seg(0.6, 0.38, 0.6, 1.05);
+            seg(0.6, 1.05, 0.4, 1.2);
+            seg(0.4, 1.2, 0.2, 1.12);
+        }
+        'k' => {
+            seg(0.2, 0.0, 0.2, 1.0);
+            seg(0.82, 0.38, 0.2, 0.72);
+            seg(0.42, 0.6, 0.85, 1.0);
+        }
+        'l' => seg(0.5, 0.0, 0.5, 1.0),
+        'm' => {
+            seg(0.08, 0.38, 0.08, 1.0);
+            seg(0.08, 0.52, 0.28, 0.38);
+            seg(0.28, 0.38, 0.48, 0.5);
+            seg(0.48, 0.5, 0.48, 1.0);
+            seg(0.48, 0.52, 0.68, 0.38);
+            seg(0.68, 0.38, 0.9, 0.5);
+            seg(0.9, 0.5, 0.9, 1.0);
+        }
+        'n' => {
+            seg(0.18, 0.38, 0.18, 1.0);
+            seg(0.18, 0.52, 0.45, 0.38);
+            seg(0.45, 0.38, 0.75, 0.42);
+            seg(0.75, 0.42, 0.85, 0.58);
+            seg(0.85, 0.58, 0.85, 1.0);
+        }
+        'o' => {
+            seg(0.32, 0.38, 0.68, 0.38);
+            seg(0.68, 0.38, 0.88, 0.56);
+            seg(0.88, 0.56, 0.88, 0.82);
+            seg(0.88, 0.82, 0.68, 1.0);
+            seg(0.68, 1.0, 0.32, 1.0);
+            seg(0.32, 1.0, 0.12, 0.82);
+            seg(0.12, 0.82, 0.12, 0.56);
+            seg(0.12, 0.56, 0.32, 0.38);
+        }
+        'p' => {
+            seg(0.18, 0.38, 0.18, 1.2);
+            seg(0.18, 0.48, 0.65, 0.38);
+            seg(0.65, 0.38, 0.88, 0.56);
+            seg(0.88, 0.56, 0.88, 0.82);
+            seg(0.88, 0.82, 0.65, 0.98);
+            seg(0.65, 0.98, 0.18, 0.92);
+        }
+        'q' => {
+            seg(0.85, 0.38, 0.85, 1.2);
+            seg(0.85, 0.48, 0.38, 0.38);
+            seg(0.38, 0.38, 0.15, 0.56);
+            seg(0.15, 0.56, 0.15, 0.82);
+            seg(0.15, 0.82, 0.38, 0.98);
+            seg(0.38, 0.98, 0.85, 0.92);
+        }
         'r' => {
             seg(0.2, 1.0, 0.2, 0.35);
             seg(0.2, 0.5, 0.5, 0.35);
             seg(0.5, 0.35, 0.8, 0.4);
+        }
+        's' => {
+            seg(0.82, 0.46, 0.62, 0.38);
+            seg(0.62, 0.38, 0.28, 0.38);
+            seg(0.28, 0.38, 0.15, 0.52);
+            seg(0.15, 0.52, 0.3, 0.66);
+            seg(0.3, 0.66, 0.72, 0.72);
+            seg(0.72, 0.72, 0.85, 0.86);
+            seg(0.85, 0.86, 0.68, 1.0);
+            seg(0.68, 1.0, 0.25, 1.0);
+            seg(0.25, 1.0, 0.12, 0.9);
+        }
+        't' => {
+            seg(0.45, 0.12, 0.45, 0.9);
+            seg(0.45, 0.9, 0.62, 1.0);
+            seg(0.62, 1.0, 0.82, 0.95);
+            seg(0.2, 0.4, 0.75, 0.4);
+        }
+        'u' => {
+            seg(0.18, 0.38, 0.18, 0.82);
+            seg(0.18, 0.82, 0.35, 1.0);
+            seg(0.35, 1.0, 0.68, 0.98);
+            seg(0.68, 0.98, 0.85, 0.82);
+            seg(0.85, 0.38, 0.85, 1.0);
+        }
+        'v' => {
+            seg(0.15, 0.38, 0.5, 1.0);
+            seg(0.5, 1.0, 0.85, 0.38);
+        }
+        'w' => {
+            seg(0.08, 0.38, 0.26, 1.0);
+            seg(0.26, 1.0, 0.5, 0.58);
+            seg(0.5, 0.58, 0.74, 1.0);
+            seg(0.74, 1.0, 0.92, 0.38);
+        }
+        'x' => {
+            seg(0.15, 0.38, 0.85, 1.0);
+            seg(0.85, 0.38, 0.15, 1.0);
+        }
+        'y' => {
+            seg(0.15, 0.38, 0.5, 0.92);
+            seg(0.85, 0.38, 0.32, 1.2);
+        }
+        'z' => {
+            seg(0.15, 0.38, 0.85, 0.38);
+            seg(0.85, 0.38, 0.15, 1.0);
+            seg(0.15, 1.0, 0.85, 1.0);
+        }
+        '0' => {
+            seg(0.25, 0.0, 0.75, 0.0);
+            seg(0.75, 0.0, 0.92, 0.22);
+            seg(0.92, 0.22, 0.92, 0.78);
+            seg(0.92, 0.78, 0.75, 1.0);
+            seg(0.75, 1.0, 0.25, 1.0);
+            seg(0.25, 1.0, 0.08, 0.78);
+            seg(0.08, 0.78, 0.08, 0.22);
+            seg(0.08, 0.22, 0.25, 0.0);
+            seg(0.2, 0.82, 0.8, 0.18);
+        }
+        '1' => {
+            seg(0.25, 0.2, 0.52, 0.0);
+            seg(0.52, 0.0, 0.52, 1.0);
+            seg(0.22, 1.0, 0.82, 1.0);
         }
         '2' => {
             seg(0.1, 0.2, 0.5, 0.0);
@@ -1250,11 +2102,99 @@ fn stroke_glyph(pb: &mut PathBuilder, ch: char, ox: f32, oy: f32, w: f32, h: f32
             seg(0.88, 0.75, 0.5, 1.0);
             seg(0.5, 1.0, 0.1, 0.9);
         }
+        '4' => {
+            seg(0.72, 1.0, 0.72, 0.0);
+            seg(0.72, 0.0, 0.1, 0.68);
+            seg(0.1, 0.68, 0.92, 0.68);
+        }
+        '5' => {
+            seg(0.85, 0.0, 0.18, 0.0);
+            seg(0.18, 0.0, 0.15, 0.45);
+            seg(0.15, 0.45, 0.65, 0.42);
+            seg(0.65, 0.42, 0.9, 0.62);
+            seg(0.9, 0.62, 0.85, 0.88);
+            seg(0.85, 0.88, 0.55, 1.0);
+            seg(0.55, 1.0, 0.15, 0.92);
+        }
+        '6' => {
+            seg(0.82, 0.1, 0.55, 0.0);
+            seg(0.55, 0.0, 0.22, 0.18);
+            seg(0.22, 0.18, 0.12, 0.55);
+            seg(0.12, 0.55, 0.12, 0.82);
+            seg(0.12, 0.82, 0.35, 1.0);
+            seg(0.35, 1.0, 0.72, 1.0);
+            seg(0.72, 1.0, 0.9, 0.78);
+            seg(0.9, 0.78, 0.75, 0.52);
+            seg(0.75, 0.52, 0.32, 0.5);
+            seg(0.32, 0.5, 0.12, 0.62);
+        }
+        '7' => {
+            seg(0.1, 0.0, 0.9, 0.0);
+            seg(0.9, 0.0, 0.35, 1.0);
+        }
+        '8' => {
+            seg(0.3, 0.0, 0.7, 0.0);
+            seg(0.7, 0.0, 0.86, 0.2);
+            seg(0.86, 0.2, 0.7, 0.45);
+            seg(0.7, 0.45, 0.3, 0.45);
+            seg(0.3, 0.45, 0.14, 0.2);
+            seg(0.14, 0.2, 0.3, 0.0);
+            seg(0.3, 0.45, 0.1, 0.72);
+            seg(0.1, 0.72, 0.3, 1.0);
+            seg(0.3, 1.0, 0.7, 1.0);
+            seg(0.7, 1.0, 0.9, 0.72);
+            seg(0.9, 0.72, 0.7, 0.45);
+        }
+        '9' => {
+            seg(0.88, 0.38, 0.68, 0.52);
+            seg(0.68, 0.52, 0.28, 0.52);
+            seg(0.28, 0.52, 0.12, 0.32);
+            seg(0.12, 0.32, 0.28, 0.0);
+            seg(0.28, 0.0, 0.7, 0.0);
+            seg(0.7, 0.0, 0.88, 0.22);
+            seg(0.88, 0.22, 0.88, 0.72);
+            seg(0.88, 0.72, 0.65, 1.0);
+            seg(0.65, 1.0, 0.25, 0.95);
+        }
         '+' => {
             seg(0.5, 0.2, 0.5, 0.8);
             seg(0.2, 0.5, 0.8, 0.5);
         }
         '-' => seg(0.2, 0.5, 0.8, 0.5),
+        '*' => {
+            seg(0.5, 0.15, 0.5, 0.85);
+            seg(0.18, 0.32, 0.82, 0.68);
+            seg(0.82, 0.32, 0.18, 0.68);
+        }
+        '(' => {
+            seg(0.72, 0.0, 0.42, 0.25);
+            seg(0.42, 0.25, 0.35, 0.5);
+            seg(0.35, 0.5, 0.42, 0.75);
+            seg(0.42, 0.75, 0.72, 1.0);
+        }
+        ')' => {
+            seg(0.28, 0.0, 0.58, 0.25);
+            seg(0.58, 0.25, 0.65, 0.5);
+            seg(0.65, 0.5, 0.58, 0.75);
+            seg(0.58, 0.75, 0.28, 1.0);
+        }
+        '•' | '·' => {
+            seg(0.42, 0.42, 0.58, 0.42);
+            seg(0.58, 0.42, 0.58, 0.58);
+            seg(0.58, 0.58, 0.42, 0.58);
+            seg(0.42, 0.58, 0.42, 0.42);
+        }
+        ':' => {
+            seg(0.45, 0.28, 0.55, 0.28);
+            seg(0.55, 0.28, 0.55, 0.38);
+            seg(0.55, 0.38, 0.45, 0.38);
+            seg(0.45, 0.38, 0.45, 0.28);
+            seg(0.45, 0.68, 0.55, 0.68);
+            seg(0.55, 0.68, 0.55, 0.78);
+            seg(0.55, 0.78, 0.45, 0.78);
+            seg(0.45, 0.78, 0.45, 0.68);
+        }
+        ' ' => {}
         _ => {
             seg(0.2, 0.2, 0.8, 0.8);
             seg(0.8, 0.2, 0.2, 0.8);
@@ -1266,11 +2206,28 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
     let val = CcVal::compute(mol);
     let (min_x, min_y, max_x, max_y) = mol_bounds(mol);
     let pad = 16.0;
-    let sc = scale.clamp(1.0, 16.0) as f32;
-    let raw_w = ((max_x - min_x) + 2.0 * pad) * (sc as f64);
-    let raw_h = ((max_y - min_y) + 2.0 * pad) * (sc as f64);
-    let w = if raw_w.is_finite() { raw_w.ceil().clamp(48.0, 4096.0) as u32 } else { 48 };
-    let h = if raw_h.is_finite() { raw_h.ceil().clamp(48.0, 4096.0) as u32 } else { 48 };
+    let raw_w = ((max_x - min_x) + 2.0 * pad).max(1.0);
+    let raw_h = ((max_y - min_y) + 2.0 * pad).max(1.0);
+    let mut sc_f64 = scale.clamp(1.0, 16.0);
+    if raw_w.is_finite() && raw_h.is_finite() {
+        let max_dim = (raw_w * sc_f64).max(raw_h * sc_f64);
+        if max_dim > 4096.0 {
+            sc_f64 *= 4096.0 / max_dim;
+        }
+    }
+    let sc = sc_f64.max(1e-3) as f32;
+    let scaled_w = raw_w * sc_f64;
+    let scaled_h = raw_h * sc_f64;
+    let w = if scaled_w.is_finite() {
+        scaled_w.ceil().clamp(48.0, 4096.0) as u32
+    } else {
+        48
+    };
+    let h = if scaled_h.is_finite() {
+        scaled_h.ceil().clamp(48.0, 4096.0) as u32
+    } else {
+        48
+    };
     let Some(mut pixmap) = Pixmap::new(w, h) else {
         return Vec::new();
     };
@@ -1286,6 +2243,12 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
     let mut stroke = Stroke::default();
     stroke.width = (0.75 * sc).max(1.2);
     stroke.line_cap = LineCap::Round;
+
+    let mut bold_stroke = stroke.clone();
+    bold_stroke.width = (2.0 * sc).max(2.4);
+
+    let mut dash_stroke = stroke.clone();
+    dash_stroke.dash = StrokeDash::new(vec![(2.2 * sc).max(2.0), (1.8 * sc).max(1.6)], 0.0);
 
     let tx = |x: f64| ((x - min_x + pad) as f32) * sc;
     let ty = |y: f64| ((y - min_y + pad) as f32) * sc;
@@ -1321,13 +2284,30 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
                     pixmap.fill_path(&path, &black, FillRule::Winding, Transform::identity(), None);
                 }
             }
+            BondDisplay::HollowWedgeBegin | BondDisplay::HollowWedgeEnd => {
+                let (sx, sy, ex, ey) = if b.display == BondDisplay::HollowWedgeBegin {
+                    (x1, y1, x2, y2)
+                } else {
+                    (x2, y2, x1, y1)
+                };
+                let hw = 1.5 * sc;
+                let mut pb = PathBuilder::new();
+                pb.move_to(sx, sy);
+                pb.line_to(ex + nx * hw, ey + ny * hw);
+                pb.line_to(ex - nx * hw, ey - ny * hw);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    pixmap.fill_path(&path, &white, FillRule::Winding, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
+                }
+            }
             BondDisplay::WedgedHashBegin | BondDisplay::WedgedHashEnd => {
                 let (sx, sy, ex, ey) = if b.display == BondDisplay::WedgedHashBegin {
                     (x1, y1, x2, y2)
                 } else {
                     (x2, y2, x1, y1)
                 };
-                let steps = ((len / (2.49 * sc)).round() as usize).clamp(4, 256);
+                let steps = ((len / (2.49 * sc).max(1.5)).round() as usize).clamp(4, 256);
                 let mut pb = PathBuilder::new();
                 for k in 1..=steps {
                     let t = k as f32 / steps as f32;
@@ -1341,10 +2321,90 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
                     pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
                 }
             }
+            BondDisplay::Hash => {
+                let steps = ((len / (2.49 * sc).max(1.5)).round() as usize).clamp(4, 256);
+                let hw = 1.3 * sc;
+                let mut pb = PathBuilder::new();
+                for k in 1..steps {
+                    let t = k as f32 / steps as f32;
+                    let mx = x1 + dx * t;
+                    let my = y1 + dy * t;
+                    pb.move_to(mx + nx * hw, my + ny * hw);
+                    pb.line_to(mx - nx * hw, my - ny * hw);
+                }
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
+                }
+            }
+            BondDisplay::Dash => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(x1, y1);
+                pb.line_to(x2, y2);
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &black, &dash_stroke, Transform::identity(), None);
+                }
+            }
+            BondDisplay::Wavy => {
+                let steps = ((len / (2.0 * sc).max(1.5)).round() as usize).clamp(6, 128);
+                let mut pb = PathBuilder::new();
+                pb.move_to(x1, y1);
+                for k in 1..=steps {
+                    let t = k as f32 / steps as f32;
+                    let wave = (t * std::f32::consts::PI * (steps as f32 * 0.5)).sin() * 1.4 * sc;
+                    pb.line_to(x1 + dx * t + nx * wave, y1 + dy * t + ny * wave);
+                }
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
+                }
+            }
+            BondDisplay::Bold => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(x1, y1);
+                pb.line_to(x2, y2);
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &black, &bold_stroke, Transform::identity(), None);
+                }
+            }
+            BondDisplay::Dative => {
+                let ux = dx / len;
+                let uy = dy / len;
+                let ah = (3.5 * sc).min(len * 0.35);
+                let aw = 1.5 * sc;
+                let mut pb = PathBuilder::new();
+                pb.move_to(x1, y1);
+                pb.line_to(x2, y2);
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
+                }
+                let mut head = PathBuilder::new();
+                head.move_to(x2, y2);
+                head.line_to(x2 - ux * ah + nx * aw, y2 - uy * ah + ny * aw);
+                head.line_to(x2 - ux * ah - nx * aw, y2 - uy * ah - ny * aw);
+                head.close();
+                if let Some(path) = head.finish() {
+                    pixmap.fill_path(&path, &black, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            _ if b.order == 6 => {
+                let off = 1.3 * sc;
+                let mut pb_solid = PathBuilder::new();
+                pb_solid.move_to(x1 - nx * off, y1 - ny * off);
+                pb_solid.line_to(x2 - nx * off, y2 - ny * off);
+                if let Some(path) = pb_solid.finish() {
+                    pixmap.stroke_path(&path, &black, &stroke, Transform::identity(), None);
+                }
+                let mut pb_dash = PathBuilder::new();
+                pb_dash.move_to(x1 + nx * off, y1 + ny * off);
+                pb_dash.line_to(x2 + nx * off, y2 + ny * off);
+                if let Some(path) = pb_dash.finish() {
+                    pixmap.stroke_path(&path, &black, &dash_stroke, Transform::identity(), None);
+                }
+            }
             _ => {
                 let offsets: &[f32] = match b.order {
                     2 => &[-1.3 * sc, 1.3 * sc],
                     3 => &[-2.2 * sc, 0.0, 2.2 * sc],
+                    4 => &[-2.7 * sc, -0.9 * sc, 0.9 * sc, 2.7 * sc],
                     _ => &[0.0],
                 };
                 let mut pb = PathBuilder::new();
@@ -1370,7 +2430,7 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
         if let Some(lbl) = atom_display_label(mol, i, &val) {
             let cx = tx(a.x);
             let cy = ty(a.y);
-            let tw = (lbl.len() as f32) * (gw + gap);
+            let tw = (lbl.chars().count() as f32) * (gw + gap);
             let mut box_pb = PathBuilder::new();
             box_pb.move_to(cx - tw * 0.55, cy - gh * 0.65);
             box_pb.line_to(cx + tw * 0.55, cy - gh * 0.65);
@@ -1408,52 +2468,65 @@ pub fn molecule_to_png(mol: &ChemMolecule, scale: f64) -> Vec<u8> {
 // ============================================================================
 
 pub fn molecule_to_sln(mol: &ChemMolecule) -> String {
-    if mol.atoms.is_empty() {
+    let n = mol.atoms.len();
+    if n == 0 {
         return String::new();
     }
     let val = CcVal::compute(mol);
-    let mut adj: Vec<Vec<(usize, i32)>> = vec![Vec::new(); mol.atoms.len()];
-    for b in &mol.bonds {
-        if b.begin_atom < mol.atoms.len() && b.end_atom < mol.atoms.len() {
-            adj[b.begin_atom].push((b.end_atom, b.order));
-            adj[b.end_atom].push((b.begin_atom, b.order));
+    let mut adj: Vec<Vec<(usize, i32, usize)>> = vec![Vec::new(); n];
+    for (bidx, b) in mol.bonds.iter().enumerate() {
+        if b.begin_atom < n && b.end_atom < n && b.begin_atom != b.end_atom {
+            adj[b.begin_atom].push((b.end_atom, b.order, bidx));
+            adj[b.end_atom].push((b.begin_atom, b.order, bidx));
         }
     }
 
-    let mut visited = vec![false; mol.atoms.len()];
-    let mut ring_id = vec![0usize; mol.atoms.len()];
+    // Pass 1: iterative DFS using discovery timestamps to classify tree edges vs back-edges.
+    // Ensures `[id]` is always on the earlier-discovered ancestor and `@id` on the descendant,
+    // prevents dangling ring branches, and handles arbitrarily long chains without recursion.
+    let mut disc = vec![0usize; n];
+    let mut timer = 0usize;
+    let mut used_bond = vec![false; mol.bonds.len()];
+    let mut tree_children: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
+    let mut ring_id = vec![0usize; n];
     let mut next_ring = 1usize;
-    let mut back_edges: BTreeMap<usize, Vec<(usize, i32)>> = BTreeMap::new();
+    let mut closures_at: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
+    let mut roots: Vec<usize> = Vec::new();
 
-    fn find_back(
-        u: usize,
-        parent: Option<usize>,
-        adj: &[Vec<(usize, i32)>],
-        vis: &mut [bool],
-        ring_id: &mut [usize],
-        next_ring: &mut usize,
-        back: &mut BTreeMap<usize, Vec<(usize, i32)>>,
-    ) {
-        vis[u] = true;
-        for &(v, o) in &adj[u] {
-            if Some(v) == parent {
-                continue;
-            }
-            if !vis[v] {
-                find_back(v, Some(u), adj, vis, ring_id, next_ring, back);
-            } else if u > v {
-                if ring_id[v] == 0 {
-                    ring_id[v] = *next_ring;
-                    *next_ring += 1;
-                }
-                back.entry(u).or_default().push((ring_id[v], o));
-            }
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if disc[start] != 0 {
+            continue;
         }
-    }
-
-    for i in 0..mol.atoms.len() {
-        if !visited[i] {
-            find_back(i, None, &adj, &mut visited, &mut ring_id, &mut next_ring, &mut back_edges);
+        roots.push(start);
+        timer += 1;
+        disc[start] = timer;
+        dfs_stack.push((start, 0));
+        while let Some((u, cur_idx)) = dfs_stack.last_mut() {
+            let u = *u;
+            if *cur_idx < adj[u].len() {
+                let (v, order, bidx) = adj[u][*cur_idx];
+                *cur_idx += 1;
+                if used_bond[bidx] {
+                    continue;
+                }
+                used_bond[bidx] = true;
+                if disc[v] == 0 {
+                    tree_children[u].push((v, order));
+                    timer += 1;
+                    disc[v] = timer;
+                    dfs_stack.push((v, 0));
+                } else {
+                    let (anc, desc) = if disc[v] < disc[u] { (v, u) } else { (u, v) };
+                    if ring_id[anc] == 0 {
+                        ring_id[anc] = next_ring;
+                        next_ring += 1;
+                    }
+                    closures_at[desc].push((ring_id[anc], order));
+                }
+            } else {
+                dfs_stack.pop();
+            }
         }
     }
 
@@ -1461,68 +2534,81 @@ pub fn molecule_to_sln(mol: &ChemMolecule) -> String {
         match order {
             2 => "=",
             3 => "#",
+            6 => ":",
             _ => "-",
         }
     }
 
-    fn emit_dfs(
-        u: usize,
-        parent: Option<usize>,
-        mol: &ChemMolecule,
-        val: &CcVal,
-        adj: &[Vec<(usize, i32)>],
-        vis: &mut [bool],
-        ring_id: &[usize],
-        back: &BTreeMap<usize, Vec<(usize, i32)>>,
-        out: &mut String,
-    ) {
-        vis[u] = true;
-        let a = &mol.atoms[u];
-        out.push_str(elem_symbol(a.z));
-        if ring_id[u] > 0 {
-            out.push_str(&format!("[{}]", ring_id[u]));
-        }
-        let imp_h = val.implicit_h_counts.get(u).copied().unwrap_or(0);
-        if imp_h == 1 {
-            out.push('H');
-        } else if imp_h > 1 {
-            out.push_str(&format!("H{}", imp_h));
-        }
-        if let Some(closures) = back.get(&u) {
-            for &(rid, o) in closures {
-                out.push_str(&format!("{}@{}", bond_sym(o), rid));
-            }
-        }
-        let mut children: Vec<(usize, i32)> = Vec::new();
-        for &(v, o) in &adj[u] {
-            if Some(v) != parent && !vis[v] {
-                children.push((v, o));
-            }
-        }
-        for (idx, &(v, o)) in children.iter().enumerate() {
-            if vis[v] {
-                continue;
-            }
-            let is_branch = idx + 1 < children.len();
-            if is_branch {
-                out.push('(');
-            }
-            out.push_str(bond_sym(o));
-            emit_dfs(v, Some(u), mol, val, adj, vis, ring_id, back, out);
-            if is_branch {
-                out.push(')');
-            }
-        }
+    enum EmitStep {
+        Node(usize),
+        Edge(&'static str),
+        Literal(char),
     }
 
-    let mut vis2 = vec![false; mol.atoms.len()];
-    let mut comps = Vec::new();
-    for i in 0..mol.atoms.len() {
-        if !vis2[i] {
-            let mut s = String::new();
-            emit_dfs(i, None, mol, &val, &adj, &mut vis2, &ring_id, &back_edges, &mut s);
-            comps.push(s);
+    // Pass 2: iterative pre-order emission over the spanning tree.
+    let mut comps = Vec::with_capacity(roots.len());
+    let mut emit_stack: Vec<EmitStep> = Vec::new();
+    for root in roots {
+        let mut out = String::new();
+        emit_stack.push(EmitStep::Node(root));
+        while let Some(step) = emit_stack.pop() {
+            match step {
+                EmitStep::Literal(ch) => out.push(ch),
+                EmitStep::Edge(sym) => out.push_str(sym),
+                EmitStep::Node(u) => {
+                    let a = &mol.atoms[u];
+                    out.push_str(elem_symbol(a.z));
+                    let mut attrs: Vec<String> = Vec::new();
+                    if a.isotope > 0 {
+                        attrs.push(format!("I={}", a.isotope));
+                    }
+                    if a.charge == 1 {
+                        attrs.push("+".to_string());
+                    } else if a.charge == -1 {
+                        attrs.push("-".to_string());
+                    } else if a.charge > 1 {
+                        attrs.push(format!("+{}", a.charge));
+                    } else if a.charge < -1 {
+                        attrs.push(format!("{}", a.charge));
+                    }
+                    match a.radical {
+                        1 => attrs.push("*".to_string()),
+                        2 => attrs.push("spin=s".to_string()),
+                        3 => attrs.push("spin=t".to_string()),
+                        _ => {}
+                    }
+                    if ring_id[u] > 0 && !attrs.is_empty() {
+                        out.push_str(&format!("[{}:{}]", ring_id[u], attrs.join(";")));
+                    } else if ring_id[u] > 0 {
+                        out.push_str(&format!("[{}]", ring_id[u]));
+                    } else if !attrs.is_empty() {
+                        out.push_str(&format!("[{}]", attrs.join(";")));
+                    }
+                    let imp_h = val.implicit_h_counts.get(u).copied().unwrap_or(0);
+                    if imp_h == 1 {
+                        out.push('H');
+                    } else if imp_h > 1 {
+                        out.push_str(&format!("H{}", imp_h));
+                    }
+                    for &(rid, o) in &closures_at[u] {
+                        out.push_str(&format!("{}@{}", bond_sym(o), rid));
+                    }
+                    let children = &tree_children[u];
+                    for (idx, &(v, o)) in children.iter().enumerate().rev() {
+                        let is_branch = idx + 1 < children.len();
+                        if is_branch {
+                            emit_stack.push(EmitStep::Literal(')'));
+                        }
+                        emit_stack.push(EmitStep::Node(v));
+                        emit_stack.push(EmitStep::Edge(bond_sym(o)));
+                        if is_branch {
+                            emit_stack.push(EmitStep::Literal('('));
+                        }
+                    }
+                }
+            }
         }
+        comps.push(out);
     }
     comps.join(".")
 }
@@ -1623,7 +2709,7 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
         .or_else(|| inchi.strip_prefix("InChI=1/"))
         .unwrap_or(inchi);
     let is_std = inchi.starts_with("InChI=1S/");
-    // Split major (formula + main-layer /c + main-layer /h only) vs minor (all layers from /q, /p, /b, /t, /i, /f, /r onward)
+    // Split major (formula + main-layer /c, /h, /q per IUPAC ikey_dll.c) vs minor (stereo/isotopic/fixed-H/reconnected layers)
     let mut major = String::new();
     let mut minor = String::new();
     let mut proton_delta: i32 = 0;
@@ -1631,7 +2717,9 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
     for (idx, part) in body.split('/').enumerate() {
         if idx == 0 {
             major.push_str(part);
-        } else if in_main_layer && (part.starts_with('c') || part.starts_with('h')) {
+        } else if in_main_layer
+            && (part.starts_with('c') || part.starts_with('h') || part.starts_with('q'))
+        {
             major.push('/');
             major.push_str(part);
         } else {
@@ -1657,7 +2745,15 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
     for ch in base26_triplet(b3) { block1.push(ch); }
     for ch in base26_dublet(b4) { block1.push(ch); }
 
-    let d2 = sha256(minor.as_bytes());
+    // IUPAC short-string doubling rule for block 2 (ikey_dll.c): if 0 < len < 255, hash minor+minor.
+    let minor_doubled;
+    let minor_bytes = if !minor.is_empty() && minor.len() < 255 {
+        minor_doubled = format!("{minor}{minor}");
+        minor_doubled.as_bytes()
+    } else {
+        minor.as_bytes()
+    };
+    let d2 = sha256(minor_bytes);
     let m0 = (d2[0] as u32) | ((d2[1] as u32 & 0x3F) << 8);
     let m1 = ((d2[1] as u32) >> 6) | ((d2[2] as u32) << 2) | ((d2[3] as u32 & 0x0F) << 10);
     let m2 = ((d2[3] as u32) >> 4) | ((d2[4] as u32 & 0x1F) << 4);
@@ -1679,8 +2775,13 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
 pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
     let formula = mol.compute_formula_properties().get_formula();
     let val = CcVal::compute(mol);
-    // Hill-ordered heavy atoms (C first, then alphabetical by symbol, then degree)
-    let mut heavy: Vec<usize> = (0..mol.atoms.len()).filter(|&i| mol.atoms[i].z > 1).collect();
+    // Hill-ordered heavy atoms (C first, then alphabetical by symbol, then degree); exclude H/D/T.
+    let mut heavy: Vec<usize> = (0..mol.atoms.len())
+        .filter(|&i| {
+            let z = mol.atoms[i].z;
+            z > 1 && z != 225 && z != 226
+        })
+        .collect();
     let mut deg = vec![0usize; mol.atoms.len()];
     for b in &mol.bonds {
         if b.begin_atom < mol.atoms.len() && b.end_atom < mol.atoms.len() {
@@ -1745,15 +2846,43 @@ pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
 
 /// Decodes a PNG byte slice into `(rgba_pixels, width, height)` using the workspace `png` crate.
 pub fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    const MAX_PNG_DIM: u32 = 16384;
+    const MAX_PNG_RGBA_BYTES: usize = 256 * 1024 * 1024;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut limits = png::Limits::default();
+    limits.bytes = 64 * 1024 * 1024;
+    decoder.set_limits(limits);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.width > 16384 || info.height > 16384 {
+    let hdr = reader.info();
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > MAX_PNG_DIM || hdr.height > MAX_PNG_DIM {
         return None;
     }
-    let rgba_cap = (info.width as usize).checked_mul(info.height as usize)?.checked_mul(4)?;
+    let hdr_rgba_cap = (hdr.width as usize)
+        .checked_mul(hdr.height as usize)?
+        .checked_mul(4)?;
+    if hdr_rgba_cap > MAX_PNG_RGBA_BYTES {
+        return None;
+    }
+    let out_size = reader.output_buffer_size()?;
+    if out_size > MAX_PNG_RGBA_BYTES {
+        return None;
+    }
+    let mut buf = vec![0; out_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_PNG_DIM
+        || info.height > MAX_PNG_DIM
+    {
+        return None;
+    }
+    let rgba_cap = (info.width as usize)
+        .checked_mul(info.height as usize)?
+        .checked_mul(4)?;
+    if rgba_cap > MAX_PNG_RGBA_BYTES || info.buffer_size() > buf.len() {
+        return None;
+    }
     let raw = &buf[..info.buffer_size()];
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
@@ -1828,5 +2957,259 @@ mod tests {
         assert!(m[0].atoms[0].x > 0.0);
         assert_eq!(m[0].bonds[0].order, 2);
         assert_eq!(m[0].bonds[0].display, BondDisplay::WedgeBegin);
+    }
+
+    #[test]
+    fn test_inchikey_charge_and_short_minor_doubling() {
+        assert_eq!(
+            inchi_to_inchikey("InChI=1S/Na/q+1"),
+            "FKNQFGJONOIPTF-UHFFFAOYSA-N"
+        );
+        assert_eq!(
+            inchi_to_inchikey("InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1"),
+            "QNAYBMKLOCPYGJ-REOHCLBHSA-N"
+        );
+        assert_eq!(
+            inchi_to_inchikey("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"),
+            "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"
+        );
+        // D (z=225) and T (z=226) must not be treated as heavy carbon atoms in molecule_to_inchi.
+        let mut cd = ChemMolecule::default();
+        cd.atoms.push(mk_atom(1, 6, 0.0, 0.0));
+        cd.atoms.push(mk_atom(2, 225, 14.0, 0.0));
+        cd.bonds.push(mk_bond(1, 0, 1, 1));
+        let inchi = molecule_to_inchi(&cd);
+        assert!(!inchi.contains("/c1-2"), "D should not appear as heavy atom edge: {inchi}");
+        assert_eq!(elem_symbol(225), "D");
+        assert_eq!(elem_symbol(226), "T");
+        assert_eq!(elem_symbol(0), "*");
+        assert_eq!(symbol_to_z("D"), 225);
+        assert_eq!(symbol_to_z("T"), 226);
+        assert_eq!(symbol_to_z("*"), 0);
+    }
+
+    fn forged_png_with_ihdr(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn test_decode_png_rgba_rejects_oversized_ihdr() {
+        assert!(decode_png_rgba(&forged_png_with_ihdr(20_000, 20_000)).is_none());
+        assert!(decode_png_rgba(&forged_png_with_ihdr(12_000, 12_000)).is_none());
+        assert!(decode_png_rgba(&forged_png_with_ihdr(0, 10)).is_none());
+    }
+
+    #[test]
+    fn test_sln_ring_closure_order_attributes_and_long_chain() {
+        // Atom 0 is a substituent on atom 5; ring 5-4-3-2-1-5 has descendant index 1 < ancestor 5.
+        let mut m = ChemMolecule::default();
+        let mut a0 = mk_atom(1, 7, 0.0, 0.0);
+        a0.charge = 1;
+        a0.isotope = 15;
+        a0.radical = 1;
+        m.atoms.push(a0);
+        for i in 1..=5 {
+            m.atoms.push(mk_atom((i + 1) as u32, 6, i as f64 * 14.0, 0.0));
+        }
+        m.bonds.push(mk_bond(1, 0, 5, 1));
+        m.bonds.push(mk_bond(2, 5, 4, 6));
+        m.bonds.push(mk_bond(3, 4, 3, 6));
+        m.bonds.push(mk_bond(4, 3, 2, 6));
+        m.bonds.push(mk_bond(5, 2, 1, 6));
+        m.bonds.push(mk_bond(6, 1, 5, 6));
+
+        let sln = molecule_to_sln(&m);
+        let open_pos = sln.find("[1]").expect("ring opening [1] missing");
+        let close_pos = sln.find("@1").expect("ring closure @1 missing");
+        assert!(open_pos < close_pos, "[1] must precede @1: {sln}");
+        assert!(!sln.contains('('), "ring should not wrap in dangling branch: {sln}");
+        assert!(sln.contains(':'), "aromatic bonds must emit ':': {sln}");
+        assert!(sln.contains("I=15;+;*"), "isotope/charge/radical missing: {sln}");
+
+        // Iterative DFS must handle long chains without stack overflow.
+        let mut chain = ChemMolecule::default();
+        for i in 0..2000usize {
+            chain.atoms.push(mk_atom((i + 1) as u32, 6, i as f64 * 14.0, 0.0));
+            if i > 0 {
+                chain.bonds.push(mk_bond(i as u32, i - 1, i, 1));
+            }
+        }
+        let chain_sln = molecule_to_sln(&chain);
+        assert!(chain_sln.starts_with("CH3-CH2"));
+        assert!(chain_sln.ends_with("-CH3"));
+    }
+
+    #[test]
+    fn test_emf_stereo_and_text_records() {
+        let m = wedge_mol();
+        let emf = molecule_to_emf(&m);
+        assert!(emf.len() >= 108);
+        assert_eq!(&emf[40..44], b" EMF");
+        let total_bytes = u32::from_le_bytes(emf[48..52].try_into().unwrap()) as usize;
+        let expected_recs = u32::from_le_bytes(emf[52..56].try_into().unwrap());
+        assert_eq!(total_bytes, emf.len());
+
+        let mut pos = 0usize;
+        let mut actual_recs = 0u32;
+        let mut types = Vec::new();
+        while pos + 8 <= emf.len() {
+            let rtype = u32::from_le_bytes(emf[pos..pos + 4].try_into().unwrap());
+            let rsize = u32::from_le_bytes(emf[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            assert!(rsize >= 8 && rsize % 4 == 0 && pos + rsize <= emf.len());
+            types.push(rtype);
+            actual_recs += 1;
+            pos += rsize;
+        }
+        assert_eq!(pos, emf.len());
+        assert_eq!(actual_recs, expected_recs);
+        assert!(types.contains(&3), "missing EMR_POLYGON for wedge");
+        assert!(types.contains(&43), "missing EMR_RECTANGLE knockout");
+        assert!(types.contains(&82), "missing EMR_EXTCREATEFONTINDIRECTW");
+        assert!(types.contains(&84), "missing EMR_EXTTEXTOUTW");
+        assert_eq!(types.last(), Some(&14));
+    }
+
+    #[test]
+    fn test_tgf_skc_cml_ct_eps_roundtrip_and_fixes() {
+        let mut m = ChemMolecule::default();
+        let mut a0 = mk_atom(1, 6, 0.0, 0.0);
+        a0.isotope = 13;
+        let mut a1 = mk_atom(2, 7, 14.0, 0.0);
+        a1.charge = 1;
+        let mut a2 = mk_atom(3, 8, 28.0, 0.0);
+        a2.radical = 1;
+        let a3 = mk_atom(4, 6, 14.0, 14.0);
+        m.atoms.extend([a0, a1, a2, a3]);
+        let mut b0 = mk_bond(0, 0, 1, 1);
+        b0.display = BondDisplay::WedgeEnd;
+        let mut b1 = mk_bond(0, 1, 2, 1);
+        b1.display = BondDisplay::Wavy;
+        let b2 = mk_bond(0, 0, 3, 6);
+        m.bonds.extend([b0, b1, b2]);
+
+        // TGF round-trip (including swapped WedgeEnd, Wavy, aromatic 6<->4, charge/isotope/radical, nested sketch)
+        let tgf = molecule_to_tgf(&m);
+        assert!(tgf.contains("$Bond_atoms: 1 0"), "{tgf}");
+        assert!(tgf.contains("$Bond_stereo_type: either"), "{tgf}");
+        assert!(tgf.contains("$Bond_order: 4"), "{tgf}");
+        let tgf_nested = tgf.replacen(
+            "$Obj: bond",
+            "$Obj: datasgroup\n$BegSketch: \n$Obj: text\n$EndSketch: \n\n$Obj: bond",
+            1,
+        );
+        let tgf_back = tgf_to_molecules(&tgf_nested).unwrap();
+        assert_eq!(tgf_back.len(), 1);
+        assert_eq!(tgf_back[0].atoms.len(), 4);
+        assert_eq!(tgf_back[0].bonds.len(), 3);
+        assert_eq!(tgf_back[0].atoms[0].isotope, 13);
+        assert_eq!(tgf_back[0].atoms[1].charge, 1);
+        assert_eq!(tgf_back[0].atoms[2].radical, 1);
+        assert_eq!((tgf_back[0].bonds[0].begin_atom, tgf_back[0].bonds[0].end_atom), (1, 0));
+        assert_eq!(tgf_back[0].bonds[0].display, BondDisplay::WedgeBegin);
+        assert_eq!(tgf_back[0].bonds[1].display, BondDisplay::Wavy);
+        assert_eq!(tgf_back[0].bonds[2].order, 6);
+
+        // SKC round-trip
+        let skc = molecule_to_skc(&m);
+        let skc_back = skc_to_molecules(&skc).unwrap();
+        assert_eq!(skc_back.len(), 1);
+        assert_eq!(skc_back[0].atoms[0].isotope, 13);
+        assert_eq!(skc_back[0].atoms[1].charge, 1);
+        assert_eq!(skc_back[0].atoms[2].radical, 1);
+        assert_eq!((skc_back[0].bonds[0].begin_atom, skc_back[0].bonds[0].end_atom), (1, 0));
+        assert_eq!(skc_back[0].bonds[0].display, BondDisplay::WedgeBegin);
+        assert_eq!(skc_back[0].bonds[1].display, BondDisplay::Wavy);
+        assert_eq!(skc_back[0].bonds[2].order, 6);
+
+        // CML: unique bond IDs, isotope/radical/wavy/z3, and XML comment stripping
+        m.atoms[0].z_coord = 9.455;
+        m.has_3d_coords = true;
+        let cml = molecule_to_cml(&m);
+        assert!(cml.contains("id=\"b1\"") && cml.contains("id=\"b2\""), "{cml}");
+        assert!(cml.contains("isotopeNumber=\"13\""), "{cml}");
+        assert!(cml.contains("spinMultiplicity=\"2\""), "{cml}");
+        let cml_commented = cml.replacen(
+            "<atomArray>",
+            "<atomArray><!-- <atom id=\"fake\" elementType=\"U\" x2=\"0\" y2=\"0\"/> -->",
+            1,
+        );
+        let cml_back = cml_to_molecules(&cml_commented).unwrap();
+        assert_eq!(cml_back[0].atoms.len(), 4);
+        assert!(cml_back[0].has_3d_coords);
+        assert!((cml_back[0].atoms[0].z_coord - 9.455).abs() < 0.05);
+        assert_eq!(cml_back[0].atoms[0].isotope, 13);
+        assert_eq!(cml_back[0].atoms[2].radical, 1);
+        assert_eq!(cml_back[0].bonds[1].display, BondDisplay::Wavy);
+
+        // CT newline sanitization
+        let ct = molecule_to_ct(&m, "Line1\nLine2\rLine3");
+        assert!(ct.starts_with("Line1 Line2 Line3\n"));
+        assert_eq!(ct_to_molecule(&ct).unwrap().atoms.len(), 4);
+
+        // EPS stereo + aromatic + radical bullet
+        let eps = molecule_to_eps(&m);
+        assert!(eps.contains("setdash"), "aromatic bond should emit dashed component");
+        assert!(eps.contains("\\267"), "monoradical bullet should emit PostScript octal");
+    }
+
+    #[test]
+    fn test_png_glyphs_and_proportional_scale_cap() {
+        let mut m = ChemMolecule::default();
+        m.atoms.push(mk_atom(1, 11, 0.0, 0.0)); // Na
+        m.atoms.push(mk_atom(2, 12, 1000.0, 0.0)); // Mg
+        let mut p = mk_atom(3, 15, 2500.0, 0.0); // P-
+        p.charge = -1;
+        m.atoms.push(p);
+        let mut b0 = mk_bond(1, 0, 1, 1);
+        b0.display = BondDisplay::Dative;
+        let mut b1 = mk_bond(2, 1, 2, 6);
+        b1.display = BondDisplay::Solid;
+        m.bonds.extend([b0, b1]);
+
+        let png = molecule_to_png(&m, 4.0);
+        let (rgba, w, h) = decode_png_rgba(&png).expect("valid scaled PNG");
+        assert!(w <= 4096 && h <= 4096);
+        // Verify pixels near the right side are drawn (proportionally scaled, not cropped off).
+        let mut has_right_ink = false;
+        let x_start = (w as usize * 3) / 4;
+        for y in 0..h as usize {
+            for x in x_start..w as usize {
+                let off = (y * w as usize + x) * 4;
+                if rgba[off] < 200 || rgba[off + 1] < 200 || rgba[off + 2] < 200 {
+                    has_right_ink = true;
+                    break;
+                }
+            }
+            if has_right_ink {
+                break;
+            }
+        }
+        assert!(has_right_ink, "right side of wide molecule was cropped instead of scaled");
     }
 }

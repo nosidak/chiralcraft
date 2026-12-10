@@ -8,6 +8,13 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogOutcome {
+    Selected(String),
+    Cancelled,
+    Unavailable,
+}
+
 /// Returns a cross-platform default directory for saving exported files (`~/Documents`, `~/Desktop`,
 /// `$HOME` / `%USERPROFILE%`, or `std::env::temp_dir()` as last resort — never hardcoded `/tmp`).
 pub fn default_export_dir() -> PathBuf {
@@ -52,6 +59,8 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let filter_pats: Vec<String> = extensions
             .iter()
             .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -66,17 +75,20 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
         // UTF-8 stdout: the default OEM code page mangles non-ASCII paths.
         const PS_OPEN: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
             Add-Type -AssemblyName System.Windows.Forms; \
+            $owner = New-Object System.Windows.Forms.Form; \
+            $owner.TopMost = $true; \
             $d = New-Object System.Windows.Forms.OpenFileDialog; \
             $d.Title = $env:CC_DLG_TITLE; \
             $d.Filter = $env:CC_DLG_FILTER; \
-            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", PS_OPEN])
+            if ($d.ShowDialog($owner) -eq 'OK') { Write-Output $d.FileName }; \
+            $owner.Dispose()";
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", PS_OPEN])
             .env("CC_DLG_TITLE", title)
             .env("CC_DLG_FILTER", &filter)
             .stdin(Stdio::null())
-            .output()
-        {
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
@@ -89,12 +101,27 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
 
     #[cfg(target_os = "macos")]
     {
-        const OSA_OPEN: &str = "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv))\nend run";
-        if let Ok(out) = Command::new("osascript")
-            .args(["-e", OSA_OPEN, "--", title])
-            .stdin(Stdio::null())
-            .output()
-        {
+        let clean_exts: Vec<&str> = extensions
+            .iter()
+            .copied()
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .collect();
+        let out = if clean_exts.is_empty() {
+            const OSA_OPEN: &str = "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv))\nend run";
+            Command::new("osascript")
+                .args(["-e", OSA_OPEN, "--", title])
+                .stdin(Stdio::null())
+                .output()
+        } else {
+            const OSA_OPEN_TYPED: &str = "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv) of type (items 2 thru -1 of argv))\nend run";
+            let mut cmd = Command::new("osascript");
+            cmd.args(["-e", OSA_OPEN_TYPED, "--", title]);
+            for ext in &clean_exts {
+                cmd.arg(ext);
+            }
+            cmd.stdin(Stdio::null()).output()
+        };
+        if let Ok(out) = out {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
@@ -102,7 +129,6 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
                 }
             }
         }
-        let _ = extensions;
         return None;
     }
 
@@ -161,11 +187,11 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
     }
 }
 
-/// Opens a native OS "Save File" dialog with `suggested_name`, returning the chosen path.
-/// Returns `None` if cancelled or in headless/test environments.
-pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
+/// Opens a native OS "Save File" dialog with `suggested_name`, distinguishing user cancel from
+/// an unavailable dialog backend.
+pub fn pick_save_file_outcome(title: &str, suggested_name: &str) -> DialogOutcome {
     if cfg!(test) {
-        return None;
+        return DialogOutcome::Unavailable;
     }
     let safe_name = std::path::Path::new(suggested_name)
         .file_name()
@@ -173,55 +199,82 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("chiralcraft-export");
     let default_path = fallback_export_path(safe_name);
-    let default_str = default_path.to_string_lossy().to_string();
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let initial_dir = default_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         const PS_SAVE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
             Add-Type -AssemblyName System.Windows.Forms; \
+            $owner = New-Object System.Windows.Forms.Form; \
+            $owner.TopMost = $true; \
             $d = New-Object System.Windows.Forms.SaveFileDialog; \
             $d.Title = $env:CC_DLG_TITLE; \
             $d.FileName = $env:CC_DLG_FILENAME; \
-            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", PS_SAVE])
+            if ($env:CC_DLG_DIR) { $d.InitialDirectory = $env:CC_DLG_DIR }; \
+            if ($d.ShowDialog($owner) -eq 'OK') { Write-Output $d.FileName }; \
+            $owner.Dispose()";
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", PS_SAVE])
             .env("CC_DLG_TITLE", title)
             .env("CC_DLG_FILENAME", safe_name)
+            .env("CC_DLG_DIR", &initial_dir)
             .stdin(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let s = dialog_stdout_path(&out.stdout);
-                if !s.is_empty() {
-                    return Some(s);
+            .creation_flags(CREATE_NO_WINDOW);
+        return match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = dialog_stdout_path(&out.stdout);
+                    if !s.is_empty() {
+                        return DialogOutcome::Selected(s);
+                    }
                 }
+                DialogOutcome::Cancelled
             }
-        }
-        let _ = default_str;
-        return None;
+            Err(_) => DialogOutcome::Unavailable,
+        };
     }
 
     #[cfg(target_os = "macos")]
     {
-        const OSA_SAVE: &str = "on run argv\nPOSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))\nend run";
-        if let Ok(out) = Command::new("osascript")
-            .args(["-e", OSA_SAVE, "--", title, safe_name])
-            .stdin(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let s = dialog_stdout_path(&out.stdout);
-                if !s.is_empty() {
-                    return Some(s);
+        let default_dir = default_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let res = if default_dir.is_empty() {
+            const OSA_SAVE: &str = "on run argv\nPOSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))\nend run";
+            Command::new("osascript")
+                .args(["-e", OSA_SAVE, "--", title, safe_name])
+                .stdin(Stdio::null())
+                .output()
+        } else {
+            const OSA_SAVE_DIR: &str = "on run argv\nPOSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv) default location (POSIX file (item 3 of argv)))\nend run";
+            Command::new("osascript")
+                .args(["-e", OSA_SAVE_DIR, "--", title, safe_name, &default_dir])
+                .stdin(Stdio::null())
+                .output()
+        };
+        return match res {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = dialog_stdout_path(&out.stdout);
+                    if !s.is_empty() {
+                        return DialogOutcome::Selected(s);
+                    }
                 }
+                DialogOutcome::Cancelled
             }
-        }
-        let _ = default_str;
-        return None;
+            Err(_) => DialogOutcome::Unavailable,
+        };
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let default_str = default_path.to_string_lossy().to_string();
         if let Ok(out) = Command::new("zenity")
             .args([
                 "--file-selection",
@@ -238,12 +291,10 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
-                    return Some(s);
+                    return DialogOutcome::Selected(s);
                 }
             }
-            if out.status.code() == Some(1) {
-                return None; // User cancelled zenity
-            }
+            return DialogOutcome::Cancelled;
         }
         if let Ok(out) = Command::new("kdialog")
             .args(["--title", title, "--getsavefilename", &default_str])
@@ -253,11 +304,21 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
-                    return Some(s);
+                    return DialogOutcome::Selected(s);
                 }
             }
+            return DialogOutcome::Cancelled;
         }
-        None
+        DialogOutcome::Unavailable
+    }
+}
+
+/// Opens a native OS "Save File" dialog with `suggested_name`, returning the chosen path.
+/// Returns `None` if cancelled or in headless/test environments.
+pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
+    match pick_save_file_outcome(title, suggested_name) {
+        DialogOutcome::Selected(p) => Some(p),
+        DialogOutcome::Cancelled | DialogOutcome::Unavailable => None,
     }
 }
 
@@ -274,11 +335,18 @@ pub fn save_text_with_dialog(title: &str, suggested_name: &str, content: &str) -
         crate::io_bridge::atomic_write_text(&ps, content)?;
         return Ok(Some(ps));
     }
-    if let Some(chosen) = pick_save_file(title, suggested_name) {
-        crate::io_bridge::atomic_write_text(&chosen, content)?;
-        Ok(Some(chosen))
-    } else {
-        Ok(None)
+    match pick_save_file_outcome(title, suggested_name) {
+        DialogOutcome::Selected(chosen) => {
+            crate::io_bridge::atomic_write_text(&chosen, content)?;
+            Ok(Some(chosen))
+        }
+        DialogOutcome::Cancelled => Ok(None),
+        DialogOutcome::Unavailable => {
+            let fallback = fallback_export_path(suggested_name);
+            let ps = fallback.to_string_lossy().to_string();
+            crate::io_bridge::atomic_write_text(&ps, content)?;
+            Ok(Some(ps))
+        }
     }
 }
 
@@ -307,5 +375,16 @@ mod tests {
         let pb = std::path::PathBuf::from(&p);
         assert_eq!(pb.parent(), Some(std::env::temp_dir().as_path()));
         let _ = std::fs::remove_file(pb);
+    }
+
+    #[test]
+    fn test_dialog_outcome_variants_and_test_mode() {
+        assert_eq!(
+            pick_save_file_outcome("Save", "demo.cdxml"),
+            DialogOutcome::Unavailable
+        );
+        assert!(pick_save_file("Save", "demo.cdxml").is_none());
+        assert_ne!(DialogOutcome::Selected("a.mol".to_string()), DialogOutcome::Cancelled);
+        assert_ne!(DialogOutcome::Cancelled, DialogOutcome::Unavailable);
     }
 }
