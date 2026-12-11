@@ -10,7 +10,7 @@ Every chemistry subcommand accepts **either a file path** (any supported format)
 
 ```bash
 chiralcraft --help                      # Full usage help
-chiralcraft --version                   # Print version (chiralcraft 1.1.1)
+chiralcraft --version                   # Print version (chiralcraft 1.1.2)
 chiralcraft [FILE]                      # Launch GUI (optionally opening FILE)
 chiralcraft --edit-svg <FILE.svg>       # Round-trip edit an embedded ChiralCraft SVG
 chiralcraft --screenshot <PRESET> <OUT> # Capture deterministic GPU screenshot (hero, medchem, spectroscopy, 3d-quantum, synthesis, organometallic, dark-slide)

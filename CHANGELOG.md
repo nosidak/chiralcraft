@@ -2,6 +2,23 @@
 
 All notable changes to **ChiralCraft** are documented in this file.
 
+## [1.1.2] - 2026-12-11
+
+### Fixed
+- **Full GUI Interactability, Navigation & Dark-Theme Polish**:
+  - Added full-screen `Order::Foreground` modal backdrops and `Escape` dismissal across all 42 modal dialogs, active canvas drags, and flyouts, plus `Enter` submission on single-line dialogs and menu/popup shortcut guards so canvas hotkeys never bleed through open menus or dialogs.
+  - Enabled `Marquee`/`Lasso` dragging (with Undo/Redo) and `Eraser` sweep across all non-molecule canvas objects (arrows, curves, graphics, tables, TLC plates, energy profiles, gel plates, and aromatic circles), aligned caption hit-testing with text alignment, added double-click caption editing, fixed click-outside commit on inline atom editing, and fixed `Hover + Enter` inline editor framing.
+  - Fixed MDI navigation (minimized strips remain reachable above maximized tabs, clipped titlebars, scrollbar track clicks, anchored un-maximize dragging, and unified tab switching) and cached right-click OS clipboard probing.
+  - Removed hardcoded light `CD_WINDOW_BG` overrides across toolbars, status bar, and 18+ floating palettes/studios so `DarkChrome` and `DarkSlide` themes are crisp and readable throughout; added scroll areas and responsive layouts across all constrained floating studios, tables, NMR/HRMS/UV-Vis plots, Command Palette, and PubChem/ChEMBL Search.
+  - Fixed 3D Viewer dihedral angle sign, crystallographic axis snaps, CPK picking radius, Light-Stage contrast, per-tab unit cells, and `Play 3D` vibrational animation persistence; exposed live QC job spinner & `Cancel` across ORCA/Gaussian/DFT-Dock xTB runs and enabled empty-canvas Quantum/Exp IR plotting.
+- **Chemistry, Spectroscopy & Cheminformatics Accuracy**:
+  - Fixed Radical / Lone-Pair `1 ↔ 2` GUI encoding alignment, benzene/aromatic alternate Kekulé resonance (`kekulize_aromatic_bonds_excluding`), dekekulized (`order == 6`) 5-ring heterocycle/Cp⁻/tropylium aromaticity, UFF-lite aromatic/dative bond orders and flat-ring puckering, CIP `spheres()` parent grouping / 3D / Rule-2 stereochemistry, isotope formula formatting, radioactive exact masses, and pH/tautomer/stereoisomer/resonance edge cases.
+  - Hardened IUPAC naming & Name→SMILES (`tetra`, multipliers, `o-/m-/p-`, bond-order substituents, amine/amide/ester/enone/isomer/disconnected guards, alphabetical tie-breaking), ¹H/¹³C/2D NMR (WL aromatic symmetry & ring-restricted shifts), FT-IR, UV-Vis, MedChem CNS MPO basic-pKa & D/T handling, 18e⁻ Green CBC ligand classification, polymer BigSMILES, ELN monoisotopic `[M+H]+` SI text, and molarity/assay reagent volume calculations (`n-BuLi`, `NaH`, `m-CPBA`).
+  - Cleaned 19 scraped sample-document titles from shipped nicknames and fixed `Moz`, `DNP`, `Dmt`, `Histidine` SMILES, reversed/prefixed nickname expansion, and moved-molecule contraction.
+- **File Interchange, Security & MCP Reliability**:
+  - Added pre-allocation PNG dimension/memory guards in `decode_png_rgba`, O(`n`) mobile-H clamping in InChI parsing, HTTPS-only `curl` redirects, and `zenity`/`kdialog` fallback separation on Linux/Windows/macOS.
+  - Fixed IUPAC InChIKey `/q` & short-`minor` doubling, isotope-neutral InChI main formula, InChI `/h`/`/q`/bond-order perception & `.inchi` loading, binary CDX `CDXPoint3D` `(z, y, x)` byte order & CDX↔CDXML round-trip fidelity, lossy `Save As` detection for `.cdx`/`.cds`/`.xyz`/`.smi`, physical 3D distance scaling (`1.50 Å`) & PDB `CONECT` preservation, Gaussian `Def2TZVP` & local xTB spin-multiplicity parity, 5-column G98/xTB & Molden parsing, JCAMP-DX `(XYM..XYM)`/`$$`/DIFDUP parsing, `.rxn` arrow round-trip, SVG/PNG/PDF/EMF/EPS/SLN/TGF/SKC/CML rendering & round-trips (including `gel_plates` inside `DocumentScene`), and MCP JSON-RPC 2.0 validation + SMILES search mode.
+
 ## [1.1.1] - 2026-11-27
 
 ### Added
