@@ -5,6 +5,7 @@
 //! - `rotate 30` / `rot -45`
 //! - `scale 150`
 //! - `smiles c1ccccc1O`
+//! - `substruct c1ccccc1` / `sub C(=O)O`
 //! - `name ibuprofen`
 //! - `style nature` / `style acs` / `style rsc` / `style wiley`
 //! - `theme light` / `theme dark` / `theme slide`
@@ -60,6 +61,7 @@ pub enum PaletteCommandAction {
     Optimize3dNow,
     OpenQuantumBridge,
     ToggleStudioDock,
+    FindSubstructure(String),
 }
 
 pub struct PaletteEntry {
@@ -94,6 +96,7 @@ pub fn builtin_palette_entries() -> Vec<PaletteEntry> {
         PaletteEntry { label: "ELN Supporting Info & Lab Safety / GHS Handbook", shortcut: "", hint: "60+ solvent/reagent hazards, liquid mL & ACS SI generator", action: PaletteCommandAction::OpenElnSafety },
         PaletteEntry { label: "Export LaTeX (\\chemfig / \\schemestart / TikZ)", shortcut: "", hint: "Compilable LaTeX & TikZ vector code", action: PaletteCommandAction::OpenLatexExport },
         PaletteEntry { label: "Multi-Compound SDF / SMILES Screening Browser", shortcut: "", hint: "Filter compound libraries by MW, LogP, MPO & PAINS", action: PaletteCommandAction::OpenScreening },
+        PaletteEntry { label: "Find Substructure on Canvas...", shortcut: "", hint: "Search SMILES motif / substructure (:substruct)", action: PaletteCommandAction::FindSubstructure(String::new()) },
         PaletteEntry { label: "Optimize 3D Geometry (UFF Force-Field)", shortcut: "", hint: "Run molecular mechanics energy minimization", action: PaletteCommandAction::Optimize3dNow },
         PaletteEntry { label: "Quantum Chemistry Bridge (ORCA / Gaussian / xTB)", shortcut: "", hint: "Export DFT decks & parse .out/.log HOMO-LUMO/IR", action: PaletteCommandAction::OpenQuantumBridge },
         PaletteEntry { label: "Toggle Right-Side Studio Dock", shortcut: "", hint: "Show or hide unified tabbed chemistry sidebar", action: PaletteCommandAction::ToggleStudioDock },
@@ -149,6 +152,7 @@ pub fn parse_direct_palette_command(input: &str) -> Option<PaletteCommandAction>
             .filter(|v| v.is_finite() && (1.0..=10_000.0).contains(v))
             .map(PaletteCommandAction::ScalePct),
         "smiles" | "smi" if !arg.is_empty() => Some(PaletteCommandAction::InsertSmiles(arg.to_string())),
+        "substruct" | "sub" if !arg.is_empty() => Some(PaletteCommandAction::FindSubstructure(arg.to_string())),
         "name" | "iupac" if !arg.is_empty() => Some(PaletteCommandAction::InsertName(arg.to_string())),
         "style" | "stylesheet" if !arg.is_empty() => Some(PaletteCommandAction::ApplyStyle(arg.to_string())),
         "theme" => match arg.to_ascii_lowercase().as_str() {
@@ -436,5 +440,7 @@ mod tests {
         assert_eq!(parse_direct_palette_command("dpi 600"), Some(PaletteCommandAction::SetExportDpi(600)));
         assert_eq!(parse_direct_palette_command("3d"), Some(PaletteCommandAction::Open3dViewer));
         assert_eq!(parse_direct_palette_command("diff"), Some(PaletteCommandAction::OpenDiffCompare));
+        assert_eq!(parse_direct_palette_command(":substruct c1ccccc1"), Some(PaletteCommandAction::FindSubstructure("c1ccccc1".into())));
+        assert_eq!(parse_direct_palette_command("sub C(=O)O"), Some(PaletteCommandAction::FindSubstructure("C(=O)O".into())));
     }
 }

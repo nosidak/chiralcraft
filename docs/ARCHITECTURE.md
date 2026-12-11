@@ -23,7 +23,7 @@ ChiralCraft is engineered as a clean, layered **5-crate pure-Rust workspace** wh
                        └──────────┬─────────┘
                         ┌─────────▼──────────┐
                         │ chiralcraft-tables │  118 elements, IUPAC isotopes,
-                        │ (Reference Data)   │  valence rules, 537 nicknames
+                        │ (Reference Data)   │  valence rules, 518 nicknames
                         └────────────────────┘
 ```
 

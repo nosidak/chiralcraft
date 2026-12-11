@@ -33,10 +33,10 @@ use std::path::PathBuf;
 
 use chiralcraft_chem::{
     analyze_organometallic_complexes, compute_medchem_report, estimate_chemical_properties,
-    get_element, get_element_by_symbol, is_fallback_chemical_name, molecule_to_name,
-    optimize_geometry_3d, perceive_stereochemistry, predict_13c_nmr, predict_1h_nmr,
-    predict_ir_spectrum, predict_uv_vis, simulate_hrms, BondDisplay, CcAromaticityInfo, CcVal,
-    ChemAtom, ChemBond, ChemMolecule, NameDictionary, NmrPrediction,
+    find_substructure_matches, get_element, get_element_by_symbol, is_fallback_chemical_name,
+    molecule_to_name, optimize_geometry_3d, perceive_stereochemistry, predict_13c_nmr,
+    predict_1h_nmr, predict_ir_spectrum, predict_uv_vis, simulate_hrms, BondDisplay,
+    CcAromaticityInfo, CcVal, ChemAtom, ChemBond, ChemMolecule, NameDictionary, NmrPrediction,
 };
 use chiralcraft_doc::{
     align_molecules, arrange_catalytic_cycle, build_adamantane_2d, build_crown_ether_18_6,
@@ -168,6 +168,7 @@ enum ActiveDialog {
     AttachData,
     Annotate,
     FindElement,
+    FindSubstructure,
     EditCaption { cap_idx: usize },
     NewCaption { x_tenths: i32, y_tenths: i32 },
     HelpTopic { title: String, body: String },
@@ -232,6 +233,8 @@ struct OpenDocTab {
     page_width_pt: f64,
     page_height_pt: f64,
     selected_mols: Vec<usize>,
+    selected_scene_obj: Option<SceneObjRef>,
+    substructure_highlight_atoms: HashMap<usize, Vec<usize>>,
     groups: Vec<Vec<usize>>,
     reaction_atom_maps: HashMap<(usize, usize), u32>,
     reaction_auto_numbers: HashMap<usize, String>,
@@ -261,6 +264,8 @@ struct OpenDocTab {
     /// so Undo/Redo/Revert restore fills, maps and links together with the scene they index into.
     side_history: Vec<Option<MolSideTables>>,
     side_cursor: usize,
+    /// Last undo cursor written to crash-recovery autosave for this tab.
+    last_autosaved_cursor: Option<usize>,
 }
 
 /// Molecule/atom/bond-indexed tables kept beside the document scene (not part of `DocumentScene`).
@@ -342,6 +347,10 @@ impl OpenDocTab {
         self.doc.save();
         self.sync_side_history();
         self.saved_side_tables = self.side_tables();
+        self.last_autosaved_cursor = Some(self.doc.undo_cursor());
+        if !cfg!(test) {
+            config_dock::remove_autosave_snapshot(self.tab_id);
+        }
     }
 
     /// `File > Revert` including the side tables as they were at the last save.
@@ -502,6 +511,8 @@ impl OpenDocTab {
             page_width_pt: 540.0,
             page_height_pt: 719.75,
             selected_mols: Vec::new(),
+            selected_scene_obj: None,
+            substructure_highlight_atoms: HashMap::new(),
             groups: Vec::new(),
             reaction_atom_maps: HashMap::new(),
             reaction_auto_numbers: HashMap::new(),
@@ -528,6 +539,7 @@ impl OpenDocTab {
             saved_side_tables: initial_side_tables.clone(),
             side_history: vec![Some(initial_side_tables)],
             side_cursor: 0,
+            last_autosaved_cursor: None,
         }
     }
 
@@ -826,6 +838,7 @@ struct ChiralCraftApp {
     data_key_input: String,
     data_val_input: String,
     find_elem_input: String,
+    substruct_input: String,
     status_msg: String,
     ctp_libraries: Vec<TemplateLibrary>,
     stylesheets: Vec<(String, DocumentSettings)>,
@@ -880,6 +893,12 @@ struct ChiralCraftApp {
     /// Optional deterministic GPU screenshot capture path (`chiralcraft --screenshot <preset> <out.png>`).
     screenshot_out_path: Option<String>,
     screenshot_frames: u8,
+    /// Active non-blocking OS file dialog running on a background thread.
+    pending_file_dialog: Option<native_dialogs::PendingFileDialog>,
+    /// Crash-recovery autosave snapshots detected on startup (`(path, display_name)`).
+    recovery_snapshots: Vec<(PathBuf, String)>,
+    /// Last time dirty tabs were polled for debounced crash-safe autosave.
+    last_autosave_poll: std::time::Instant,
 }
 
 impl ChiralCraftApp {
@@ -1022,6 +1041,7 @@ impl ChiralCraftApp {
             data_key_input: String::from("Tag"),
             data_val_input: String::from("104"),
             find_elem_input: String::from("O"),
+            substruct_input: String::new(),
             status_msg: "Ready".to_string(),
             ctp_libraries,
             stylesheets,
@@ -1056,6 +1076,13 @@ impl ChiralCraftApp {
             nist_ir_fetch: NistIrFetchState::default(),
             screenshot_out_path: None,
             screenshot_frames: 0,
+            pending_file_dialog: None,
+            recovery_snapshots: if cfg!(test) {
+                Vec::new()
+            } else {
+                config_dock::list_autosave_snapshots()
+            },
+            last_autosave_poll: std::time::Instant::now(),
         }
     }
 
@@ -1512,7 +1539,7 @@ impl ChiralCraftApp {
         self.status_msg = format!("Cut {n} structure(s)");
     }
 
-    /// Selection-aware `Edit > Clear` (`Del`): removes selected molecules, or clears whole scene if none selected.
+    /// Selection-aware `Edit > Clear` (`Del`): removes selected molecules or selected canvas object, or clears whole scene if none selected.
     fn do_clear_action(&mut self) {
         if !self.tab().selected_mols.is_empty() {
             let mut sel = self.tab().selected_mols.clone();
@@ -1531,8 +1558,12 @@ impl ChiralCraftApp {
             });
             self.tab_mut().remap_after_mol_removal(&removed);
             self.tab_mut().selected_mols.clear();
+            self.tab_mut().selected_scene_obj = None;
+            self.tab_mut().substructure_highlight_atoms.clear();
             self.sanitize_state();
             self.status_msg = format!("Cleared {n} selected structure(s)");
+        } else if let Some(obj) = self.tab().selected_scene_obj {
+            self.delete_scene_obj_tx(obj);
         } else {
             self.doc_mut().apply_scene_tx("Clear", |s, _| {
                 s.molecules.clear();
@@ -1547,6 +1578,8 @@ impl ChiralCraftApp {
                 s.gel_plates.clear();
             });
             self.tab_mut().selected_mols.clear();
+            self.tab_mut().selected_scene_obj = None;
+            self.tab_mut().substructure_highlight_atoms.clear();
             self.tab_mut().reaction_atom_maps.clear();
             self.sanitize_state();
             self.status_msg = "Cleared document".to_string();
@@ -2116,6 +2149,14 @@ impl ChiralCraftApp {
             ProPanelAction::ClearStampedNmrShifts => {
                 self.clear_nmr_shift_labels();
             }
+            ProPanelAction::BrowseJcampNmr => {
+                self.spawn_async_open(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::OpenJcampNmr,
+                    "Open Experimental NMR JCAMP-DX",
+                    &["jdx", "dx", "jcamp"],
+                );
+            }
             ProPanelAction::LoadJcampOverlay(path) => {
                 match fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| parse_jcamp_dx(&s)) {
                     Ok(spec) => {
@@ -2246,21 +2287,16 @@ impl ChiralCraftApp {
             }
             ProPanelAction::ExportStoichiometryCsv(csv) => {
                 ctx.copy_text(csv.clone());
-                match native_dialogs::save_text_with_dialog(
+                self.spawn_async_save(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::SaveText {
+                        suggested_name: "chiralcraft-stoichiometry.csv".to_string(),
+                        content: csv,
+                        label: "Export Stoichiometry CSV".to_string(),
+                    },
                     "Export Stoichiometry CSV",
                     "chiralcraft-stoichiometry.csv",
-                    &csv,
-                ) {
-                    Ok(Some(path)) => {
-                        self.status_msg = format!("Exported Stoichiometry CSV to {path} & clipboard");
-                    }
-                    Ok(None) => {
-                        self.status_msg = "Copied Stoichiometry CSV to clipboard".to_string();
-                    }
-                    Err(e) => {
-                        self.status_msg = format!("CSV export error: {e} (copied to clipboard)");
-                    }
-                }
+                );
             }
         }
     }
@@ -2387,7 +2423,13 @@ impl ChiralCraftApp {
 
     /// Close the active tab, discarding any unsaved changes.
     fn force_close_active_tab(&mut self) {
+        let closing_tid = self.tabs.get(self.active_tab).map(|t| t.tab_id);
         let closing_path = self.tabs.get(self.active_tab).and_then(|t| t.file_path.clone());
+        if let Some(tid) = closing_tid {
+            if !cfg!(test) {
+                config_dock::remove_autosave_snapshot(tid);
+            }
+        }
         if closing_path.is_some() && closing_path == self.roundtrip_svg_path {
             self.roundtrip_svg_path = None;
         }
@@ -2463,6 +2505,32 @@ impl ChiralCraftApp {
         tab.mol_highlights.retain(|&mi, _| mi < nmols);
         let cap_ids: std::collections::HashSet<u32> = tab.doc.scene.captions.iter().map(|c| c.id).collect();
         tab.linked_captions.retain(|lc| lc.molecule_idx < nmols && cap_ids.contains(&lc.caption_id));
+        tab.substructure_highlight_atoms.retain(|&mi, atoms| {
+            if let Some(&n) = atom_lens.get(mi) {
+                atoms.retain(|&ai| ai < n);
+                !atoms.is_empty()
+            } else {
+                false
+            }
+        });
+        if !tab.selected_mols.is_empty() {
+            tab.selected_scene_obj = None;
+        }
+        if let Some(obj) = tab.selected_scene_obj {
+            let s = &tab.doc.scene;
+            let valid = match obj {
+                SceneObjRef::Arrow(i) => i < s.arrows.len(),
+                SceneObjRef::Curve(i) => i < s.curves.len(),
+                SceneObjRef::Graphic(i) => i < s.graphics.len(),
+                SceneObjRef::Table(i) => i < s.tables.len(),
+                SceneObjRef::Tlc(i) => i < s.tlc_plates.len(),
+                SceneObjRef::EnergyProfile(i) => i < s.energy_profiles.len(),
+                SceneObjRef::GelPlate(i) => i < s.gel_plates.len(),
+            };
+            if !valid {
+                tab.selected_scene_obj = None;
+            }
+        }
     }
 
     fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
@@ -2983,6 +3051,270 @@ impl ChiralCraftApp {
                 self.show_right_dock = !self.show_right_dock;
                 self.persist_user_config();
             }
+            PaletteCommandAction::FindSubstructure(q) => {
+                if q.trim().is_empty() {
+                    self.dialog = ActiveDialog::FindSubstructure;
+                } else {
+                    self.substruct_input = q.clone();
+                    self.do_find_substructure(&q);
+                }
+            }
+        }
+    }
+
+    fn do_find_substructure(&mut self, query_smiles: &str) {
+        let q = query_smiles.trim();
+        if q.is_empty() {
+            self.tab_mut().substructure_highlight_atoms.clear();
+            self.status_msg = "Cleared substructure highlights".to_string();
+            return;
+        }
+        let qmol = match smiles_to_molecule(q) {
+            Ok(m) if !m.atoms.is_empty() => m,
+            Ok(_) => {
+                self.status_msg = "Invalid substructure SMILES: empty query".to_string();
+                return;
+            }
+            Err(e) => {
+                self.status_msg = format!("Invalid substructure SMILES: {e}");
+                return;
+            }
+        };
+        let mut hits: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut matched_mols: Vec<usize> = Vec::new();
+        let mut total_atoms = 0usize;
+        for (mi, mol) in self.doc().scene.molecules.iter().enumerate() {
+            let matched = find_substructure_matches(mol, &qmol);
+            if !matched.is_empty() {
+                total_atoms += matched.len();
+                hits.insert(mi, matched);
+                matched_mols.push(mi);
+            }
+        }
+        let n_mols = matched_mols.len();
+        self.tab_mut().substructure_highlight_atoms = hits;
+        self.tab_mut().selected_mols = matched_mols;
+        self.tab_mut().selected_scene_obj = None;
+        if n_mols > 0 {
+            self.status_msg = format!(
+                "Substructure '{q}' matched {n_mols} structure(s) ({total_atoms} atom(s) highlighted)"
+            );
+        } else {
+            self.status_msg = format!("No structures matched substructure '{q}'");
+        }
+    }
+
+    fn spawn_async_open(
+        &mut self,
+        ctx: &egui::Context,
+        purpose: native_dialogs::AsyncDialogPurpose,
+        title: &str,
+        exts: &[&str],
+    ) {
+        if self.pending_file_dialog.is_some() {
+            self.status_msg = "A file dialog is already open".into();
+            return;
+        }
+        self.pending_file_dialog = Some(native_dialogs::PendingFileDialog::spawn_open(
+            purpose,
+            title,
+            exts,
+            ctx.clone(),
+        ));
+    }
+
+    fn spawn_async_save(
+        &mut self,
+        ctx: &egui::Context,
+        purpose: native_dialogs::AsyncDialogPurpose,
+        title: &str,
+        suggested: &str,
+    ) {
+        if self.pending_file_dialog.is_some() {
+            self.status_msg = "A file dialog is already open".into();
+            return;
+        }
+        self.pending_file_dialog = Some(native_dialogs::PendingFileDialog::spawn_save(
+            purpose,
+            title,
+            suggested,
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_pending_file_dialog(&mut self) {
+        let Some(outcome) = self.pending_file_dialog.as_ref().and_then(|d| d.try_recv()) else {
+            return;
+        };
+        let Some(pending) = self.pending_file_dialog.take() else {
+            return;
+        };
+        match pending.purpose {
+            native_dialogs::AsyncDialogPurpose::OpenFile => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.file_path_buf = p.clone();
+                    self.open_path_into_new_tab(&p);
+                    if !self.status_msg.starts_with("Open failed")
+                        && !self.status_msg.starts_with("JCAMP-DX open error")
+                    {
+                        self.dialog = ActiveDialog::None;
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::InsertFile => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.file_path_buf = p.clone();
+                    match load_document_any(&p) {
+                        Ok(d) => {
+                            let cnt = merge_scene_into_doc_tx(self.doc_mut(), d.scene, "Insert File");
+                            self.status_msg = format!("Inserted {cnt} object(s) from {p}");
+                            self.dialog = ActiveDialog::None;
+                        }
+                        Err(e) => self.status_msg = format!("Insert failed: {e}"),
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::SaveAs => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.file_path_buf = p;
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::SaveEditablePng => match outcome {
+                native_dialogs::DialogOutcome::Selected(p) => {
+                    let target = if p.to_ascii_lowercase().ends_with(".png") {
+                        p
+                    } else {
+                        format!("{p}.png")
+                    };
+                    let dark_ink = self.ui_theme == UiTheme::DarkSlide;
+                    match save_document_any_styled(
+                        self.doc(),
+                        &target,
+                        self.export_opts,
+                        dark_ink,
+                        self.rear_opacity,
+                        self.crossing_clearance_pt,
+                    ) {
+                        Ok(()) => {
+                            self.status_msg = format!(
+                                "Exported editable PNG ({} DPI) to {target}",
+                                self.export_opts.png_dpi
+                            );
+                        }
+                        Err(e) => self.status_msg = format!("PNG save failed: {e}"),
+                    }
+                }
+                native_dialogs::DialogOutcome::Cancelled
+                | native_dialogs::DialogOutcome::Unavailable => {
+                    self.status_msg = "PNG export cancelled".to_string();
+                }
+            },
+            native_dialogs::AsyncDialogPurpose::ApplyStylesheet => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.file_path_buf = p;
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::OpenJcampNmr => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.pro_suite.jcamp_path_buf = p.clone();
+                    match fs::read_to_string(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| parse_jcamp_dx(&s))
+                    {
+                        Ok(spec) => {
+                            self.status_msg = format!(
+                                "Loaded experimental JCAMP-DX overlay: {} ({} pts)",
+                                spec.title,
+                                spec.points.len()
+                            );
+                            self.jcamp_overlay = Some(spec);
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("JCAMP-DX load error: {e}");
+                        }
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::OpenJcampIr => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.omni_suite.ir_exp_path = p.clone();
+                    match fs::read_to_string(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| parse_experimental_ir_file(&p, &s))
+                    {
+                        Ok(spec) => {
+                            self.status_msg = format!(
+                                "Overlaid experimental IR: {} ({} pts)",
+                                spec.title,
+                                spec.raw_points.len()
+                            );
+                            self.omni_suite.ir_exp_overlay = Some(spec);
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Experimental IR load failed: {e}");
+                        }
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::OpenQuantumOut => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.quantum.import_path = p.clone();
+                    match fs::read_to_string(&p)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| parse_quantum_output(&s))
+                    {
+                        Ok(rep) => {
+                            self.quantum.parsed_report = Some(rep);
+                            self.quantum.parse_error.clear();
+                            self.status_msg = format!("Parsed quantum output from {p}");
+                        }
+                        Err(e) => {
+                            self.quantum.parse_error = e.clone();
+                            self.status_msg = format!("Quantum output parse error: {e}");
+                        }
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::OpenScreeningLib => {
+                if let native_dialogs::DialogOutcome::Selected(p) = outcome {
+                    self.omni_suite.screening_path = p.clone();
+                    let blen = self.doc().settings.bond_length_pt;
+                    match load_screening_library(&p, blen) {
+                        Ok(recs) => {
+                            let cnt = recs.len();
+                            self.omni_suite.screening_records = recs;
+                            self.status_msg =
+                                format!("Loaded {cnt} compounds for virtual screening");
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Library load error: {e}");
+                        }
+                    }
+                }
+            }
+            native_dialogs::AsyncDialogPurpose::SaveText {
+                suggested_name,
+                content,
+                label,
+            } => match outcome {
+                native_dialogs::DialogOutcome::Selected(p) => {
+                    match atomic_write_text(&p, &content) {
+                        Ok(()) => self.status_msg = format!("{label}: saved {p}"),
+                        Err(e) => self.status_msg = format!("{label} error: {e}"),
+                    }
+                }
+                native_dialogs::DialogOutcome::Unavailable => {
+                    let fb = native_dialogs::fallback_export_path(&suggested_name);
+                    let ps = fb.to_string_lossy().to_string();
+                    match atomic_write_text(&ps, &content) {
+                        Ok(()) => self.status_msg = format!("{label}: saved {ps}"),
+                        Err(e) => self.status_msg = format!("{label} error: {e}"),
+                    }
+                }
+                native_dialogs::DialogOutcome::Cancelled => {
+                    self.status_msg = format!("{label} cancelled");
+                }
+            },
         }
     }
 
@@ -3058,11 +3390,16 @@ impl ChiralCraftApp {
                 self.status_msg = msg;
             }
             DockQuantumAction::SaveExportFile { title, suggested_name, content } => {
-                match native_dialogs::save_text_with_dialog(title, &suggested_name, &content) {
-                    Ok(Some(path)) => self.status_msg = format!("Saved {path}"),
-                    Ok(None) => self.status_msg = "Save cancelled".into(),
-                    Err(e) => self.status_msg = format!("Save error: {e}"),
-                }
+                self.spawn_async_save(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::SaveText {
+                        suggested_name: suggested_name.clone(),
+                        content,
+                        label: title.to_string(),
+                    },
+                    title,
+                    &suggested_name,
+                );
             }
             DockQuantumAction::StampOptimized3d(m) => {
                 self.doc_mut().stamp_molecule_tx(m, "DFT Optimized 3D Geometry");
@@ -3093,6 +3430,14 @@ impl ChiralCraftApp {
             DockQuantumAction::CancelQcJob => {
                 self.qc_runner.cancel();
                 self.status_msg = "Cancelled local quantum IR calculation".to_string();
+            }
+            DockQuantumAction::BrowseQuantumOut => {
+                self.spawn_async_open(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::OpenQuantumOut,
+                    "Import Quantum Output",
+                    &["out", "log", "molden", "input", "txt"],
+                );
             }
             DockQuantumAction::RedetectQcBinaries => {
                 self.qc_runner.redetect(
@@ -3166,11 +3511,16 @@ impl ChiralCraftApp {
                 self.status_msg = msg;
             }
             OmniSuiteAction::SaveExportFile { title, suggested_name, content } => {
-                match native_dialogs::save_text_with_dialog(title, &suggested_name, &content) {
-                    Ok(Some(path)) => self.status_msg = format!("Exported {path}"),
-                    Ok(None) => self.status_msg = "Export cancelled".into(),
-                    Err(e) => self.status_msg = format!("Export error: {e}"),
-                }
+                self.spawn_async_save(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::SaveText {
+                        suggested_name: suggested_name.clone(),
+                        content,
+                        label: title.to_string(),
+                    },
+                    title,
+                    &suggested_name,
+                );
             }
             OmniSuiteAction::StatusMsg(m) => self.status_msg = m,
             OmniSuiteAction::RunQuantumIr(backend) => {
@@ -3179,6 +3529,30 @@ impl ChiralCraftApp {
             OmniSuiteAction::CancelQuantumIr => {
                 self.qc_runner.cancel();
                 self.status_msg = "Cancelled local quantum FTIR job".into();
+            }
+            OmniSuiteAction::BrowseQuantumIrFile => {
+                self.spawn_async_open(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::OpenQuantumOut,
+                    "Import Quantum Vibrational Output",
+                    &["out", "log", "molden", "input", "txt"],
+                );
+            }
+            OmniSuiteAction::BrowseExpIrFile => {
+                self.spawn_async_open(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::OpenJcampIr,
+                    "Open Experimental IR Spectrum",
+                    &["jdx", "dx", "csv", "dpt", "txt"],
+                );
+            }
+            OmniSuiteAction::BrowseScreeningLib => {
+                self.spawn_async_open(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::OpenScreeningLib,
+                    "Open Virtual Screening Library",
+                    &["sdf", "smi", "csv", "txt"],
+                );
             }
             OmniSuiteAction::ImportQuantumIrFile(path) => {
                 match fs::read_to_string(&path)
@@ -3309,7 +3683,7 @@ impl ChiralCraftApp {
         }
     }
 
-    fn handle_pro_suite_action(&mut self, act: ProSuiteAction) {
+    fn handle_pro_suite_action(&mut self, ctx: &egui::Context, act: ProSuiteAction) {
         match act {
             ProSuiteAction::None => {}
             ProSuiteAction::ReplaceActiveMolecule(m, label) => {
@@ -3442,11 +3816,16 @@ impl ChiralCraftApp {
                 self.status_msg = format!("Wrapped {count} structure(s) into serpentine reaction scheme");
             }
             ProSuiteAction::ExportTextFile { suggested_name, content } => {
-                match native_dialogs::save_text_with_dialog("Export File", &suggested_name, &content) {
-                    Ok(Some(path)) => self.status_msg = format!("Exported {path}"),
-                    Ok(None) => self.status_msg = "Export cancelled".into(),
-                    Err(e) => self.status_msg = format!("Export error: {e}"),
-                }
+                self.spawn_async_save(
+                    ctx,
+                    native_dialogs::AsyncDialogPurpose::SaveText {
+                        suggested_name: suggested_name.to_string(),
+                        content,
+                        label: "Export".to_string(),
+                    },
+                    "Export File",
+                    suggested_name,
+                );
             }
             ProSuiteAction::StatusMsg(msg) => {
                 self.status_msg = msg;
@@ -3648,6 +4027,120 @@ impl ChiralCraftApp {
                 }
             }
         });
+    }
+
+    fn delete_scene_obj_tx(&mut self, obj: SceneObjRef) {
+        let mut deleted = false;
+        self.doc_mut().apply_scene_tx("Delete Object", |scene, _| match obj {
+            SceneObjRef::Arrow(i) => {
+                if i < scene.arrows.len() {
+                    scene.arrows.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::Curve(i) => {
+                if i < scene.curves.len() {
+                    scene.curves.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::Graphic(i) => {
+                if i < scene.graphics.len() {
+                    scene.graphics.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::Table(i) => {
+                if i < scene.tables.len() {
+                    scene.tables.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::Tlc(i) => {
+                if i < scene.tlc_plates.len() {
+                    scene.tlc_plates.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::EnergyProfile(i) => {
+                if i < scene.energy_profiles.len() {
+                    scene.energy_profiles.remove(i);
+                    deleted = true;
+                }
+            }
+            SceneObjRef::GelPlate(i) => {
+                if i < scene.gel_plates.len() {
+                    scene.gel_plates.remove(i);
+                    deleted = true;
+                }
+            }
+        });
+        self.tab_mut().selected_scene_obj = None;
+        self.sanitize_state();
+        if deleted {
+            self.status_msg = "Deleted selected object".to_string();
+        }
+    }
+
+    fn scene_obj_doc_bbox(&self, obj: SceneObjRef) -> Option<(f64, f64, f64, f64)> {
+        let s = &self.doc().scene;
+        let norm = |b: (f64, f64, f64, f64)| (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3));
+        match obj {
+            SceneObjRef::Arrow(i) => s.arrows.get(i).map(|a| {
+                (
+                    a.tail.0.min(a.head.0) - 4.0,
+                    a.tail.1.min(a.head.1) - 4.0,
+                    a.tail.0.max(a.head.0) + 4.0,
+                    a.tail.1.max(a.head.1) + 4.0,
+                )
+            }),
+            SceneObjRef::Curve(i) => s.curves.get(i).and_then(|c| {
+                let first = *c.points.first()?;
+                let (mut x1, mut y1, mut x2, mut y2) = (first.0, first.1, first.0, first.1);
+                for &(x, y) in &c.points[1..] {
+                    x1 = x1.min(x);
+                    y1 = y1.min(y);
+                    x2 = x2.max(x);
+                    y2 = y2.max(y);
+                }
+                Some((x1 - 4.0, y1 - 4.0, x2 + 4.0, y2 + 4.0))
+            }),
+            SceneObjRef::Graphic(i) => s.graphics.get(i).map(|g| norm(g.bbox)),
+            SceneObjRef::Table(i) => s.tables.get(i).map(|t| norm(t.bbox)),
+            SceneObjRef::Tlc(i) => s.tlc_plates.get(i).map(|t| norm(t.bbox)),
+            SceneObjRef::EnergyProfile(i) => s.energy_profiles.get(i).map(|ep| norm(ep.bbox)),
+            SceneObjRef::GelPlate(i) => s.gel_plates.get(i).map(|gp| norm(gp.bbox)),
+        }
+    }
+
+    fn handle_canvas_double_click(&mut self, dx: f64, dy: f64) -> bool {
+        let atol = self.atom_hit_tol();
+        if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
+            self.open_inline_atom_edit(mi, ai);
+            true
+        } else if let Some(ci) = self.hit_caption(dx, dy) {
+            self.label_input = self.doc().scene.captions[ci].text.clone();
+            self.dialog = ActiveDialog::EditCaption { cap_idx: ci };
+            true
+        } else if let Some(obj) = self.hit_scene_obj(dx, dy) {
+            self.tab_mut().selected_scene_obj = Some(obj);
+            self.tab_mut().selected_mols.clear();
+            match obj {
+                SceneObjRef::Table(_) | SceneObjRef::Tlc(_) => {
+                    self.show_object_inspector = true;
+                    self.status_msg = "Opened Object Inspector for selected object".to_string();
+                    true
+                }
+                SceneObjRef::EnergyProfile(_) => {
+                    self.omni_suite.show_energy_profile = true;
+                    self.status_msg = "Opened Reaction Energy Profile editor".to_string();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
     }
 
     fn expand_selection_with_groups(&mut self) {
@@ -4490,9 +4983,24 @@ impl ChiralCraftApp {
                     self.tab_mut().selected_mols = vec![mi];
                 }
                 self.expand_selection_with_groups();
+                self.tab_mut().selected_scene_obj = None;
                 self.status_msg = format!("Selected {} structure(s)", self.tab().selected_mols.len());
-            } else if !shift {
-                self.tab_mut().selected_mols.clear();
+            } else if self.hit_caption(dx, dy).is_none() {
+                if let Some(obj) = self.hit_scene_obj(dx, dy) {
+                    self.tab_mut().selected_scene_obj = Some(obj);
+                    self.tab_mut().selected_mols.clear();
+                    self.status_msg = "Selected canvas object (Del to delete, arrows to nudge)".to_string();
+                } else {
+                    self.tab_mut().selected_scene_obj = None;
+                    if !shift {
+                        self.tab_mut().selected_mols.clear();
+                    }
+                }
+            } else {
+                self.tab_mut().selected_scene_obj = None;
+                if !shift {
+                    self.tab_mut().selected_mols.clear();
+                }
             }
             return;
         }
@@ -6047,6 +6555,8 @@ impl ChiralCraftApp {
             } else {
                 self.active_flyout = ActiveFlyout::None;
                 self.active_element_z = None;
+                self.tab_mut().selected_scene_obj = None;
+                self.tab_mut().substructure_highlight_atoms.clear();
             }
             return;
         }
@@ -6323,24 +6833,28 @@ impl ChiralCraftApp {
         if do_toggle_sub { self.text_sub = !self.text_sub; if self.text_sub { self.text_sup = false; } }
         if do_toggle_sup { self.text_sup = !self.text_sup; if self.text_sup { self.text_sub = false; } }
         if do_toggle_formula { self.text_formula = !self.text_formula; }
-        if do_delete && !self.tab().selected_mols.is_empty() {
-            let mut sel = self.tab().selected_mols.clone();
-            sel.sort_unstable();
-            sel.dedup(); // a duplicate index would delete an extra, unselected molecule
-            sel.reverse();
-            let nmols = self.doc().scene.molecules.len();
-            sel.retain(|&mi| mi < nmols);
-            if !sel.is_empty() {
-                let removed = sel.clone();
-                self.doc_mut().apply_scene_tx("Delete", |scene, _| {
-                    for mi in sel {
-                        scene.molecules.remove(mi);
-                    }
-                    remap_aromatic_circles_after_mol_removal(&mut scene.aromatic_circles, &removed);
-                });
-                self.tab_mut().remap_after_mol_removal(&removed);
-                self.tab_mut().selected_mols.clear();
-                self.sanitize_state();
+        if do_delete {
+            if !self.tab().selected_mols.is_empty() {
+                let mut sel = self.tab().selected_mols.clone();
+                sel.sort_unstable();
+                sel.dedup(); // a duplicate index would delete an extra, unselected molecule
+                sel.reverse();
+                let nmols = self.doc().scene.molecules.len();
+                sel.retain(|&mi| mi < nmols);
+                if !sel.is_empty() {
+                    let removed = sel.clone();
+                    self.doc_mut().apply_scene_tx("Delete", |scene, _| {
+                        for mi in sel {
+                            scene.molecules.remove(mi);
+                        }
+                        remap_aromatic_circles_after_mol_removal(&mut scene.aromatic_circles, &removed);
+                    });
+                    self.tab_mut().remap_after_mol_removal(&removed);
+                    self.tab_mut().selected_mols.clear();
+                    self.sanitize_state();
+                }
+            } else if let Some(obj) = self.tab().selected_scene_obj {
+                self.delete_scene_obj_tx(obj);
             }
         }
         if let Some((nx, ny)) = nudge {
@@ -6353,6 +6867,8 @@ impl ChiralCraftApp {
                         }
                     }
                 });
+            } else if let Some(obj) = self.tab().selected_scene_obj {
+                self.translate_scene_obj_tx(obj, nx, ny);
             }
         }
         if do_cleanup {
@@ -6632,8 +7148,19 @@ impl eframe::App for ChiralCraftApp {
 
 impl ChiralCraftApp {
     fn render_ui_frame(&mut self, ctx: &egui::Context) {
+        self.poll_pending_file_dialog();
         for tab in &mut self.tabs {
             tab.sync_side_history();
+        }
+        if !cfg!(test) && self.last_autosave_poll.elapsed() >= std::time::Duration::from_secs(15) {
+            self.last_autosave_poll = std::time::Instant::now();
+            for t in &mut self.tabs {
+                if t.doc.is_dirty() && t.last_autosaved_cursor != Some(t.doc.undo_cursor()) {
+                    let xml = t.doc.to_cdxml().to_xml_string();
+                    let _ = config_dock::write_autosave_snapshot(t.tab_id, &t.doc.name, &xml);
+                    t.last_autosaved_cursor = Some(t.doc.undo_cursor());
+                }
+            }
         }
         if !self.style_initialized {
             Self::apply_theme(ctx, self.ui_theme);
@@ -6676,7 +7203,9 @@ impl ChiralCraftApp {
                 ctx.request_repaint();
             }
         }
-        if ctx.input(|i| i.viewport().close_requested())
+        let mut close_cancelled = false;
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if close_req
             && self.roundtrip_svg_path.is_some()
             && !self.roundtrip_saved_on_close
         {
@@ -6685,18 +7214,22 @@ impl ChiralCraftApp {
                 Err(e) => {
                     // Abort the close so the edits are not silently discarded.
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    close_cancelled = true;
                     self.status_msg = format!("Round-trip save failed: {e} — window kept open");
                 }
             }
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.exit_confirmed
-            && self.tabs.iter().any(|t| t.doc.is_dirty())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = ActiveDialog::ConfirmExit;
-            // Staying open: later round-trip edits must be written again on the next close.
-            self.roundtrip_saved_on_close = false;
+        if close_req && !close_cancelled {
+            if !self.exit_confirmed && self.tabs.iter().any(|t| t.doc.is_dirty()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dialog = ActiveDialog::ConfirmExit;
+                // Staying open: later round-trip edits must be written again on the next close.
+                self.roundtrip_saved_on_close = false;
+            } else if !cfg!(test) {
+                for t in &self.tabs {
+                    config_dock::remove_autosave_snapshot(t.tab_id);
+                }
+            }
         }
         self.sanitize_state();
         self.sync_linked_captions();
@@ -6713,6 +7246,73 @@ impl ChiralCraftApp {
         for p in dropped {
             if let Some(ps) = p.to_str() {
                 self.open_path_into_new_tab(ps);
+            }
+        }
+
+        // Crash-safe autosave recovery banner when unsaved snapshots exist from a prior session
+        if !self.recovery_snapshots.is_empty() {
+            let snap_count = self.recovery_snapshots.len();
+            let banner_fill = match self.ui_theme {
+                UiTheme::ClassicLight => Color32::from_rgb(255, 243, 214),
+                UiTheme::DarkChrome | UiTheme::DarkSlide => Color32::from_rgb(76, 58, 28),
+            };
+            let mut do_restore = false;
+            let mut do_dismiss = false;
+            egui::TopBottomPanel::top("autosave_recovery_banner")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(banner_fill)
+                        .inner_margin(egui::Margin::symmetric(8, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Recovered {snap_count} unsaved document(s) from a previous session"
+                            ))
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                do_dismiss = true;
+                            }
+                            if ui.button("Restore All").clicked() {
+                                do_restore = true;
+                            }
+                        });
+                    });
+                });
+            if do_restore {
+                let snaps = std::mem::take(&mut self.recovery_snapshots);
+                let mut restored = 0usize;
+                for (path, display_name) in snaps {
+                    if let Ok(xml) = fs::read_to_string(&path) {
+                        if let Ok(cdxml) = CdxmlDocument::parse(&xml) {
+                            let mut doc = InteractiveDocument::from_cdxml(&cdxml);
+                            if !display_name.trim().is_empty() {
+                                doc.name = display_name;
+                            }
+                            let idx = self.tabs.len();
+                            self.tabs.push(OpenDocTab::new_at(doc, idx));
+                            restored += 1;
+                        }
+                    }
+                }
+                if !cfg!(test) {
+                    config_dock::clear_all_autosave_snapshots();
+                }
+                if restored > 0 {
+                    self.switch_active_tab(self.tabs.len() - 1);
+                    self.status_msg = format!("Restored {restored} recovered document(s)");
+                } else {
+                    self.status_msg = "No valid recovery snapshots could be parsed".to_string();
+                }
+            } else if do_dismiss {
+                self.recovery_snapshots.clear();
+                if !cfg!(test) {
+                    config_dock::clear_all_autosave_snapshots();
+                }
+                self.status_msg = "Dismissed recovery snapshots".to_string();
             }
         }
 
@@ -7101,19 +7701,12 @@ impl ChiralCraftApp {
                                 ui.close_menu();
                             }
                             if ui.add_enabled(has_mols, egui::Button::new("PNG (Editable)...")).clicked() {
-                                match self.doc().to_editable_png(self.export_opts.png_dpi) {
-                                    Ok(bytes) => {
-                                        if let Some(chosen) = native_dialogs::pick_save_file("Save Editable PNG", "chiralcraft.png") {
-                                            match atomic_write_bytes(&chosen, &bytes) {
-                                                Ok(()) => self.status_msg = format!("Exported editable PNG ({} bytes, {} DPI) to {chosen}", bytes.len(), self.export_opts.png_dpi),
-                                                Err(e) => self.status_msg = format!("PNG save failed: {e}"),
-                                            }
-                                        } else {
-                                            self.status_msg = "PNG export cancelled".to_string();
-                                        }
-                                    }
-                                    Err(e) => self.status_msg = format!("PNG export failed: {e}"),
-                                }
+                                self.spawn_async_save(
+                                    ctx,
+                                    native_dialogs::AsyncDialogPurpose::SaveEditablePng,
+                                    "Save Editable PNG",
+                                    "chiralcraft.png",
+                                );
                                 ui.close_menu();
                             }
                             });
@@ -7742,22 +8335,18 @@ impl ChiralCraftApp {
                                     properties: BTreeMap::new(),
                                 })
                                 .collect();
+                            let recs_len = recs.len();
                             let sdf = molecules_to_sdf(&recs);
-                            match native_dialogs::save_text_with_dialog(
+                            self.spawn_async_save(
+                                ctx,
+                                native_dialogs::AsyncDialogPurpose::SaveText {
+                                    suggested_name: "expanded_generic.sdf".to_string(),
+                                    content: sdf,
+                                    label: format!("Export {recs_len} expanded structure(s)"),
+                                },
                                 "Export Expanded Generic Structures (SDF)",
                                 "expanded_generic.sdf",
-                                &sdf,
-                            ) {
-                                Ok(Some(out)) => {
-                                    self.status_msg = format!("Exported {} expanded structure(s) to {out}", recs.len());
-                                }
-                                Ok(None) => {
-                                    self.status_msg = "Expanded SDF export cancelled".to_string();
-                                }
-                                Err(e) => {
-                                    self.status_msg = format!("SDF export failed: {e}");
-                                }
-                            }
+                            );
                             ui.close_menu();
                         }
                         if ui.button("Toggle Aromatic Display\tAlt+K").clicked() {
@@ -8116,6 +8705,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Find Element on Canvas...").clicked() {
                             self.dialog = ActiveDialog::FindElement;
+                            ui.close_menu();
+                        }
+                        if ui.button("Find Substructure (SMILES)...").clicked() {
+                            self.dialog = ActiveDialog::FindSubstructure;
                             ui.close_menu();
                         }
                         }); }
@@ -9223,12 +9816,7 @@ impl ChiralCraftApp {
                                 && matches!(self.tool, Tool::Marquee | Tool::Lasso | Tool::TextLabel)
                             {
                                 let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                                if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
-                                    self.open_inline_atom_edit(mi, ai);
-                                    double_click_consumed = true;
-                                } else if let Some(ci) = self.hit_caption(dx, dy) {
-                                    self.label_input = self.doc().scene.captions[ci].text.clone();
-                                    self.dialog = ActiveDialog::EditCaption { cap_idx: ci };
+                                if self.handle_canvas_double_click(dx, dy) {
                                     double_click_consumed = true;
                                 }
                             }
@@ -9307,6 +9895,7 @@ impl ChiralCraftApp {
                                                 self.tab_mut().selected_mols.push(mi);
                                             }
                                             self.expand_selection_with_groups();
+                                            self.tab_mut().selected_scene_obj = None;
                                             self.dragging_selected_move = true;
                                         } else if let Some(ci) = self.hit_caption(dx, dy) {
                                             self.dragging_selected_move = false;
@@ -9314,6 +9903,8 @@ impl ChiralCraftApp {
                                         } else if let Some(obj) = self.hit_scene_obj(dx, dy) {
                                             self.dragging_selected_move = false;
                                             self.dragging_scene_obj = Some(obj);
+                                            self.tab_mut().selected_scene_obj = Some(obj);
+                                            self.tab_mut().selected_mols.clear();
                                         } else {
                                             self.dragging_selected_move = false;
                                         }
@@ -9937,6 +10528,16 @@ impl ChiralCraftApp {
                             pp.circle_filled(pos, 7.0 * self.zoom, Color32::from_rgba_unmultiplied(255, 80, 40, 110));
                             pp.circle_stroke(pos, 7.0 * self.zoom, Stroke::new(1.8_f32, Color32::from_rgb(220, 20, 20)));
                         }
+                        // Live Substructure Search match highlight halo!
+                        if self
+                            .tab()
+                            .substructure_highlight_atoms
+                            .get(&mi)
+                            .is_some_and(|atoms| atoms.contains(&ai))
+                        {
+                            pp.circle_filled(pos, 7.2 * self.zoom, Color32::from_rgba_unmultiplied(16, 185, 129, 130));
+                            pp.circle_stroke(pos, 7.2 * self.zoom, Stroke::new(1.7_f32, Color32::from_rgb(5, 150, 105)));
+                        }
                         if let Some(aw) = warns.iter().find(|w| w.object_id == a.id) {
                             let wr = Rect::from_center_size(pos, Vec2::splat(11.0 * self.zoom));
                             pp.rect_stroke(wr, 0.0, Stroke::new(1.5_f32, Color32::RED), egui::StrokeKind::Outside);
@@ -10475,6 +11076,25 @@ impl ChiralCraftApp {
                         let cr = 4.0 * self.zoom;
                         pp.line_segment([m - Vec2::new(cr, cr), m + Vec2::new(cr, cr)], Stroke::new(lw * 1.3, Color32::RED));
                         pp.line_segment([m - Vec2::new(cr, -cr), m + Vec2::new(cr, -cr)], Stroke::new(lw * 1.3, Color32::RED));
+                    }
+                }
+
+                // Selected non-molecule canvas object highlight outline (Arrow / Curve / Graphic / Table / TLC / Energy Profile / Gel Plate)
+                if let Some(obj) = self.tab().selected_scene_obj {
+                    if let Some((x1, y1, x2, y2)) = self.scene_obj_doc_bbox(obj) {
+                        let r = Rect::from_two_pos(
+                            self.doc_to_screen(page_origin, x1, y1),
+                            self.doc_to_screen(page_origin, x2, y2),
+                        )
+                        .expand(3.0);
+                        let cyan = Color32::from_rgb(0, 188, 212);
+                        pp.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(0, 188, 212, 24));
+                        pp.rect_stroke(r, 2.0, Stroke::new(1.6_f32, cyan), egui::StrokeKind::Outside);
+                        for corner in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
+                            let hr = Rect::from_center_size(corner, Vec2::splat(5.0));
+                            pp.rect_filled(hr, 0.0, Color32::WHITE);
+                            pp.rect_stroke(hr, 0.0, Stroke::new(1.1_f32, cyan), egui::StrokeKind::Inside);
+                        }
                     }
                 }
 
@@ -11030,7 +11650,7 @@ impl ChiralCraftApp {
             show_publication_composer_window(ctx, &mut self.pro_suite, &self.tabs[self.active_tab].doc.scene),
         ];
         for sa in suite_acts {
-            self.handle_pro_suite_action(sa);
+            self.handle_pro_suite_action(ctx, sa);
         }
 
         // ---- 6e. All-Discipline Omni-Suite Windows (IR/UV/2D-NMR, 18e-/Polymer, Energy Profiles, ELN/GHS, LaTeX, Screening) ----
@@ -11469,16 +12089,12 @@ impl ChiralCraftApp {
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
-                            if let Some(p) = native_dialogs::pick_open_file(
+                            self.spawn_async_open(
+                                ctx,
+                                native_dialogs::AsyncDialogPurpose::OpenFile,
                                 "Open Chemical Document",
                                 &["cdxml", "cdx", "mol", "sdf", "rxn", "smi", "xyz", "cif", "pdb", "jdx", "out", "log", "molden", "svg", "png", "pdf"],
-                            ) {
-                                self.file_path_buf = p.clone();
-                                self.open_path_into_new_tab(&p);
-                                if !self.status_msg.starts_with("Open failed") && !self.status_msg.starts_with("JCAMP-DX open error") {
-                                    self.dialog = ActiveDialog::None;
-                                }
-                            }
+                            );
                         }
                         if ui.button("Open").clicked() || enter {
                             let path = self.file_path_buf.trim().to_string();
@@ -11578,12 +12194,12 @@ impl ChiralCraftApp {
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
-                            if let Some(p) = native_dialogs::pick_open_file(
+                            self.spawn_async_open(
+                                ctx,
+                                native_dialogs::AsyncDialogPurpose::InsertFile,
                                 "Insert Chemical File",
                                 &["cdxml", "cdx", "mol", "sdf", "rxn", "ct", "cml", "tgf", "skc", "smi"],
-                            ) {
-                                self.file_path_buf = p;
-                            }
+                            );
                         }
                         if ui.button("Insert").clicked() || enter {
                             match load_document_any(&self.file_path_buf) {
@@ -11774,13 +12390,16 @@ impl ChiralCraftApp {
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
                             let suggested = if self.file_path_buf.trim().is_empty() {
-                                "untitled.cdxml"
+                                "untitled.cdxml".to_string()
                             } else {
-                                self.file_path_buf.trim()
+                                self.file_path_buf.trim().to_string()
                             };
-                            if let Some(p) = native_dialogs::pick_save_file("Save Chemical Document As", suggested) {
-                                self.file_path_buf = p;
-                            }
+                            self.spawn_async_save(
+                                ctx,
+                                native_dialogs::AsyncDialogPurpose::SaveAs,
+                                "Save Chemical Document As",
+                                &suggested,
+                            );
                         }
                         // Typed paths bypass the native dialog's overwrite prompt: require a second click.
                         let overwrite_id = egui::Id::new("cc_save_as_overwrite_confirm");
@@ -12225,6 +12844,7 @@ impl ChiralCraftApp {
                                     .collect();
                                 let cnt = matches.len();
                                 self.tab_mut().selected_mols = matches;
+                                self.tab_mut().selected_scene_obj = None;
                                 self.status_msg = format!("Found {} structure(s) containing {}", cnt, el.symbol);
                             }
                             self.dialog = ActiveDialog::None;
@@ -12232,6 +12852,38 @@ impl ChiralCraftApp {
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
                 })
+            }
+            ActiveDialog::FindSubstructure => {
+                egui::Window::new("Find Substructure (SMILES)")
+                    .collapsible(false)
+                    .order(egui::Order::Foreground)
+                    .constrain_to(modal_bounds)
+                    .show(ctx, |ui| {
+                        let mut enter = false;
+                        ui.horizontal(|ui| {
+                            ui.label("Query SMILES:");
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.substruct_input)
+                                    .hint_text("e.g. c1ccccc1, C(=O)O"),
+                            );
+                            enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Find").clicked() || enter {
+                                let q = self.substruct_input.clone();
+                                self.do_find_substructure(&q);
+                                self.dialog = ActiveDialog::None;
+                            }
+                            if ui.button("Clear Highlights").clicked() {
+                                self.tab_mut().substructure_highlight_atoms.clear();
+                                self.status_msg = "Cleared substructure highlights".to_string();
+                                self.dialog = ActiveDialog::None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.dialog = ActiveDialog::None;
+                            }
+                        });
+                    })
             }
             ActiveDialog::Shortcuts => {
                 egui::Window::new("ChiralCraft Shortcuts").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
@@ -12345,12 +12997,12 @@ impl ChiralCraftApp {
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
-                            if let Some(p) = native_dialogs::pick_open_file(
+                            self.spawn_async_open(
+                                ctx,
+                                native_dialogs::AsyncDialogPurpose::ApplyStylesheet,
                                 "Apply Stylesheet / Document Settings",
                                 &["cds", "cdx", "cdxml"],
-                            ) {
-                                self.file_path_buf = p;
-                            }
+                            );
                         }
                         if ui.button("Apply").clicked() || enter {
                             match load_document_any(&self.file_path_buf) {
@@ -12585,6 +13237,11 @@ impl ChiralCraftApp {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Discard Changes & Exit").clicked() {
+                            if !cfg!(test) {
+                                for t in &self.tabs {
+                                    config_dock::remove_autosave_snapshot(t.tab_id);
+                                }
+                            }
                             self.exit_confirmed = true;
                             self.dialog = ActiveDialog::None;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -12681,8 +13338,10 @@ fn main() -> eframe::Result<()> {
             let rep = chiralcraft_chem::compute_analysis_report(m);
             let p = estimate_chemical_properties(m);
             let pka_str = p.pka.map(|v| format!("{v:.2}")).unwrap_or_else(|| "N/A".to_string());
+            let ik = inchi_to_inchikey(&molecule_to_inchi(m));
             println!("Formula: {} | Exact Mass: {:.4} | Mol. Wt.: {:.2} | Elem. Anal.: {}", rep.formula, rep.exact_mass, rep.mol_weight, rep.elem_analysis);
             println!("BP: {:.2} K | MP: {:.2} K | LogP: {:.2} | MR: {:.1} | tPSA: {:.2} | LogS: {:.3} | pKa: {pka_str}", p.boiling_point_k, p.melting_point_k, p.log_p, p.molar_refractivity, p.tpsa, p.log_s);
+            println!("InChIKey: {ik}");
             Ok(())
         }
         Some("diff") => {
@@ -13813,18 +14472,19 @@ mod tests {
         app.doc_mut().stamp_molecule_tx(acet.clone(), "Acetanilide");
         let hits = suggest_disconnections(&acet, 14.40);
         assert!(!hits.is_empty());
-        app.handle_pro_suite_action(ProSuiteAction::StampRetrosynthesis(hits[0].clone()));
+        let pro_ctx = egui::Context::default();
+        app.handle_pro_suite_action(&pro_ctx, ProSuiteAction::StampRetrosynthesis(hits[0].clone()));
         assert!(app.doc().scene.arrows.iter().any(|a| a.arrowhead_head == "Retrosynthetic"));
 
         // 6. Publication TOC Frame + Arrow Conditions + Serpentine Scheme
-        app.handle_pro_suite_action(ProSuiteAction::InsertTocFrame(chiralcraft_doc::TocPreset::presets()[0]));
+        app.handle_pro_suite_action(&pro_ctx, ProSuiteAction::InsertTocFrame(chiralcraft_doc::TocPreset::presets()[0]));
         assert!(app.pro_suite.last_toc_bbox.is_some());
-        app.handle_pro_suite_action(ProSuiteAction::StampArrowConditions {
+        app.handle_pro_suite_action(&pro_ctx, ProSuiteAction::StampArrowConditions {
             above: "HATU, DIPEA".into(),
             below: "DMF, rt, 94%".into(),
         });
         assert!(app.doc().scene.captions.iter().any(|c| c.text.contains("HATU")));
-        app.handle_pro_suite_action(ProSuiteAction::WrapSerpentine(2));
+        app.handle_pro_suite_action(&pro_ctx, ProSuiteAction::WrapSerpentine(2));
         assert!(app.doc().scene.arrows.len() >= 3);
 
         // 7. JCAMP-DX Experimental NMR Overlay + MCP flagship tools
@@ -14150,7 +14810,7 @@ mod tests {
             ActiveDialog::BondProperties { mol_idx: 0, bond_idx: 0 }, ActiveDialog::BracketProperties,
             ActiveDialog::RLogicQuery, ActiveDialog::LineSpacing, ActiveDialog::FontSizeOther,
             ActiveDialog::CheckStructureDialog, ActiveDialog::ColorPicker, ActiveDialog::AttachData,
-            ActiveDialog::Annotate, ActiveDialog::FindElement, ActiveDialog::EditCaption { cap_idx: 0 },
+            ActiveDialog::Annotate, ActiveDialog::FindElement, ActiveDialog::FindSubstructure, ActiveDialog::EditCaption { cap_idx: 0 },
             ActiveDialog::NewCaption { x_tenths: 1000, y_tenths: 1000 },
             ActiveDialog::HelpTopic { title: "Test".into(), body: "Body".into() },
             ActiveDialog::Shortcuts, ActiveDialog::Licensing, ActiveDialog::About,
@@ -14360,14 +15020,15 @@ mod tests {
         let mut app = ChiralCraftApp::new();
         assert!(app.tab().maximized, "New document tabs must start maximized");
 
+        let retro_ctx = egui::Context::default();
         // 2. Retrosynthesis 1-click example loader stamps target & auto-populates disconnections
-        app.handle_pro_suite_action(ProSuiteAction::LoadExampleTarget("Acetanilide", "CC(=O)Nc1ccccc1"));
+        app.handle_pro_suite_action(&retro_ctx, ProSuiteAction::LoadExampleTarget("Acetanilide", "CC(=O)Nc1ccccc1"));
         assert_eq!(app.doc().scene.molecules.len(), 1);
         assert!(!app.pro_suite.retro_hits.is_empty(), "Acetanilide must yield amide disconnection");
         assert!(app.pro_suite.highlighted_retro_bond.is_some());
 
         // 3. Stamped 1H-NMR δ badges on Aspirin must be non-overlapping and clear of atoms
-        app.handle_pro_suite_action(ProSuiteAction::LoadExampleTarget("Aspirin", "CC(=O)Oc1ccccc1C(=O)O"));
+        app.handle_pro_suite_action(&retro_ctx, ProSuiteAction::LoadExampleTarget("Aspirin", "CC(=O)Oc1ccccc1C(=O)O"));
         app.stamp_nmr_shift_labels(false);
         let badges: Vec<&CaptionNode> = app
             .doc()
@@ -15045,5 +15706,178 @@ echo "normal termination of xtb"
         d_gel.scene.gel_plates.push(SceneGelPlate::default_at(24, 10.0, 10.0));
         assert!(save_as_format_is_lossy(&d_gel, "gel.cdx"));
         assert!(save_as_format_is_lossy(&d_gel, "gel.cds"));
+    }
+
+    #[test]
+    fn test_wave_additions_substructure_scene_selection_autosave_and_inchikey() {
+        let mut app = ChiralCraftApp::new();
+        let ctx = egui::Context::default();
+
+        // 1. Substructure search & highlighting (#9)
+        let aspirin = smiles_to_molecule("CC(=O)Oc1ccccc1C(=O)O").unwrap();
+        app.doc_mut().stamp_molecule_tx(aspirin.clone(), "Aspirin");
+        app.do_find_substructure("c1ccccc1");
+        assert_eq!(
+            app.tab().substructure_highlight_atoms.get(&0).map(|v| v.len()),
+            Some(6),
+            "benzene query must highlight all 6 aromatic ring atoms of Aspirin"
+        );
+        assert_eq!(app.tab().selected_mols, vec![0]);
+
+        app.do_find_substructure("C#C");
+        assert!(
+            app.tab().substructure_highlight_atoms.is_empty(),
+            "alkyne query must produce 0 hits on Aspirin"
+        );
+        assert!(app.tab().selected_mols.is_empty());
+
+        // PaletteCommandAction::FindSubstructure handles empty (opens dialog) and non-empty queries
+        app.execute_palette_command(&ctx, PaletteCommandAction::FindSubstructure(String::new()));
+        assert_eq!(app.dialog, ActiveDialog::FindSubstructure);
+        app.dialog = ActiveDialog::None;
+        app.execute_palette_command(&ctx, PaletteCommandAction::FindSubstructure("c1ccccc1".to_string()));
+        assert_eq!(app.tab().substructure_highlight_atoms.get(&0).map(|v| v.len()), Some(6));
+        assert_eq!(app.substruct_input, "c1ccccc1");
+
+        // 2. Non-molecule canvas object selection, nudge, delete+undo & double-click inspect (#6)
+        app.doc_mut().apply_scene_tx("Add Table and Energy Profile", |s, nid| {
+            let tid = *nid;
+            *nid += 1;
+            s.tables.push(SceneTable {
+                id: tid,
+                rows: 2,
+                cols: 2,
+                bbox: (300.0, 300.0, 400.0, 360.0),
+                cells: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]],
+            });
+            let eid = *nid;
+            *nid += 1;
+            s.energy_profiles.push(chiralcraft_doc::EnergyProfile::starter(eid, 50.0, 420.0));
+        });
+        app.tool = Tool::Marquee;
+        app.handle_canvas_click(350.0, 330.0, false);
+        assert_eq!(app.tab().selected_scene_obj, Some(SceneObjRef::Table(0)));
+        assert!(app.tab().selected_mols.is_empty());
+
+        app.translate_scene_obj_tx(SceneObjRef::Table(0), 5.0, -3.0);
+        let moved_bbox = app.doc().scene.tables[0].bbox;
+        assert!((moved_bbox.0 - 305.0).abs() < 1e-6 && (moved_bbox.1 - 297.0).abs() < 1e-6);
+
+        assert!(app.handle_canvas_double_click(355.0, 327.0));
+        assert!(app.show_object_inspector, "double-clicking a Table must open Object Inspector");
+
+        let ep_bbox = app.doc().scene.energy_profiles[0].bbox;
+        let (ep_cx, ep_cy) = (0.5 * (ep_bbox.0 + ep_bbox.2), 0.5 * (ep_bbox.1 + ep_bbox.3));
+        assert!(app.handle_canvas_double_click(ep_cx, ep_cy));
+        assert!(
+            app.omni_suite.show_energy_profile,
+            "double-clicking an EnergyProfile must open Energy Profile editor"
+        );
+        assert_eq!(app.tab().selected_scene_obj, Some(SceneObjRef::EnergyProfile(0)));
+
+        app.delete_scene_obj_tx(SceneObjRef::EnergyProfile(0));
+        assert!(app.doc().scene.energy_profiles.is_empty());
+        assert_eq!(app.tab().selected_scene_obj, None);
+        assert!(app.tab_mut().undo_redo(false));
+        assert_eq!(app.doc().scene.energy_profiles.len(), 1);
+
+        // 3. Crash-safe autosave recovery banner renders, restores, and dismisses in headless egui (#8)
+        let tmp_dir = std::env::temp_dir().join(format!("cc_wave_autosave_{}", std::process::id()));
+        let mut snap_doc = InteractiveDocument::new_saved_seed(
+            "RecoveredEthanol",
+            DocumentSettings::acs_document_1996(),
+        );
+        snap_doc.stamp_molecule_tx(smiles_to_molecule("CCO").unwrap(), "Ethanol");
+        let xml = snap_doc.to_cdxml().to_xml_string();
+        let snap_path =
+            config_dock::write_autosave_snapshot_in(&tmp_dir, 99, "RecoveredEthanol", &xml).unwrap();
+
+        fn find_btn_rect(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(ts) if ts.galley.text() == needle => Some(ts.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find_btn_rect(s, needle)),
+                _ => None,
+            }
+        }
+        let click_button_headless = |target_app: &mut ChiralCraftApp, label: &str| {
+            let hctx = egui::Context::default();
+            let run_once = |a: &mut ChiralCraftApp, events: Vec<egui::Event>| {
+                let mut input = egui::RawInput::default();
+                input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+                input.events = events;
+                hctx.run(input, |c| a.render_ui_frame(c))
+            };
+            let out = run_once(target_app, Vec::new());
+            let rect = out
+                .shapes
+                .iter()
+                .find_map(|cs| find_btn_rect(&cs.shape, label))
+                .unwrap_or_else(|| panic!("expected recovery banner button '{label}' to render"));
+            let pos = rect.center();
+            let _ = run_once(
+                target_app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_once(
+                target_app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+
+        let mut rec_app = ChiralCraftApp::new();
+        rec_app.recovery_snapshots = vec![(snap_path.clone(), "RecoveredEthanol".to_string())];
+        click_button_headless(&mut rec_app, "Restore All");
+        assert!(rec_app.recovery_snapshots.is_empty());
+        assert_eq!(rec_app.tabs.len(), 2);
+        assert_eq!(rec_app.doc().name, "RecoveredEthanol");
+        assert_eq!(rec_app.doc().scene.molecules.len(), 1);
+
+        let mut dis_app = ChiralCraftApp::new();
+        dis_app.recovery_snapshots = vec![(snap_path, "RecoveredEthanol".to_string())];
+        click_button_headless(&mut dis_app, "Dismiss");
+        assert!(dis_app.recovery_snapshots.is_empty());
+        assert_eq!(dis_app.tabs.len(), 1);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 4. InChIKey format validation (#3)
+        let ik = inchi_to_inchikey(&molecule_to_inchi(&aspirin));
+        assert_eq!(ik.len(), 27, "InChIKey must be 27 characters long, got '{ik}'");
+        assert_eq!(ik.chars().filter(|&c| c == '-').count(), 2);
+        assert!(ik.chars().all(|c| c.is_ascii_uppercase() || c == '-'));
+
+        // 5. Non-blocking async SaveText dialog flow (#5)
+        let async_fname = format!("cc_wave_async_{}.txt", std::process::id());
+        app.spawn_async_save(
+            &ctx,
+            native_dialogs::AsyncDialogPurpose::SaveText {
+                suggested_name: async_fname.clone(),
+                content: "async-ok".to_string(),
+                label: "AsyncTest".to_string(),
+            },
+            "Save Async Test",
+            &async_fname,
+        );
+        assert!(app.pending_file_dialog.is_some());
+        app.poll_pending_file_dialog();
+        assert!(app.pending_file_dialog.is_none());
+        let written = std::env::temp_dir().join(&async_fname);
+        assert_eq!(fs::read_to_string(&written).unwrap(), "async-ok");
+        let _ = fs::remove_file(&written);
     }
 }

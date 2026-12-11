@@ -157,7 +157,7 @@ ChiralCraft includes an all-in-one suite of capabilities that are typically spli
 - **Catalytic Cycles & Special Chemical Cores**: One-click circular/elliptical catalytic cycle arranger, 4-step Pd starter cycle generator, **Haworth sugar projections** (pyranose & furanose), **porphine**, **18-crown-6**, **adamantane**, **norbornane**, and modular **lab glassware & gas-line apparatus**.
 - **Publication TOC & Scheme Composer**: Exact journal Graphical Abstract / TOC boundary frames (`ACS`, `Nature`, `RSC`, `Angewandte`) with live overflow detection, smart above/below arrow condition stacking, and automatic serpentine multi-step reaction scheme wrapping.
 - **Interactive TLC Plate & Data Table Inspector**: Edit TLC eluent labels, origin baselines, spot `Rf` values, lane labels, custom RGB spot colors, and multi-row/column tables live on canvas and in lossless exported SVGs.
-- **Smart Reverse Functional-Group Typing & Expansion**: Type left-facing reversed groups naturally (`HO`, `H2N`, `O2N`, `MeO`, `AcO`, `F3C`, `BocHN`, `HO2C`, `MeO2C`, `EtO2C`, `TBSO`, `BnO`, `NC`) and expand/contract any of **537 built-in chemical nicknames** and functional groups with full Undo/Redo.
+- **Smart Reverse Functional-Group Typing & Expansion**: Type left-facing reversed groups naturally (`HO`, `H2N`, `O2N`, `MeO`, `AcO`, `F3C`, `BocHN`, `HO2C`, `MeO2C`, `EtO2C`, `TBSO`, `BnO`, `NC`) and expand/contract any of **518 built-in chemical nicknames** and functional groups with full Undo/Redo.
 
 ### 2. Real-Time Cheminformatics, Stereochemistry & Structure ↔ Name
 - **Full Valence & Chemistry Validation Engine**: 118-element periodic & natural-abundance isotope tables, implicit hydrogen perception, aromaticity perception (Hückel & fused systems), and live valence/charge/stereo/geometry chemical warnings with 13 toggleable warning preferences.
@@ -213,10 +213,10 @@ ChiralCraft includes an all-in-one suite of capabilities that are typically spli
       Marquee · Freehand Lasso · 3D Structure Perspective · Mass Fragmentation · Eraser · Solid, Double, Triple, Multiple, Quadruple, Bold, Wedge, Hash-Wedge, Hollow-Wedge, Dashed, Hashed, Wavy &amp; Dative Bonds · Acyclic Chain · Cyclopropane through Cyclooctane · Benzene · Cyclopentadiene · Chair Conformers (L/R) · Text &amp; Inline Atom Labels · Reaction, Equilibrium, Retrosynthetic, No-Go &amp; Curved Electron-Pushing Arrows · Bezier Pen Curves · s/p/d Orbitals · Rectangles, Ovals &amp; Lines · Square, Round &amp; Curly Brackets · +, −, Radical &amp; Lone-Pair Symbols · Reaction Atom Mapper · Interactive Tables · TLC Plates · Template Stamps
     </td>
     <td width="33%" valign="top">
-      <h4>📚 11 libraries · 16 stylesheets · 537 nicknames</h4>
+      <h4>📚 11 libraries · 16 stylesheets · 518 nicknames</h4>
       Clean-room built-in libraries: Aromatics &amp; Heterocycles · Amino Acids · Carbohydrates · Nucleobases · Pharmaceuticals · Functional Groups · Steroids &amp; Polycycles · Haworth &amp; Macrocycles · Lab Glassware &amp; Apparatus · BioGraphics &amp; Lab Shapes · Organometallic Catalysts.
       <br><br>
-      16 journal stylesheets (ACS 1996, Nature, RSC, Wiley, JOC, Angewandte, Slide, Dark Mode, etc.) and 537 mutable chemical nicknames with collision prompts &amp; Expand/Contract Label.
+      16 journal stylesheets (ACS 1996, Nature, RSC, Wiley, JOC, Angewandte, Slide, Dark Mode, etc.) and 518 mutable chemical nicknames with collision prompts &amp; Expand/Contract Label.
     </td>
     <td width="33%" valign="top">
       <h4>🎛️ Studio dock &amp; command palette</h4>
@@ -307,7 +307,7 @@ ChiralCraft is structured as a clean, layered 5-crate Rust workspace with zero e
 
 | Crate | Responsibility |
 |---|---|
-| `chiralcraft-tables` | 118-element periodic table, IUPAC isotopic masses & abundances, valence rules, 537 built-in chemical nicknames |
+| `chiralcraft-tables` | 118-element periodic table, IUPAC isotopic masses & abundances, valence rules, 518 built-in chemical nicknames |
 | `chiralcraft-chem` | Valence & aromaticity perception, CIP `(R)/(S)/(E)/(Z)` stereochemistry, physicochemical properties, ¹H/¹³C/2D NMR, FT-IR, UV–Vis, MedChem/ADMET/PAINS, HRMS isotope convolution, pH/tautomers/isomers/resonance, 18e⁻ Green CBC, polymers, UFF-lite 3D force field, IUPAC Structure ↔ Name |
 | `chiralcraft-formats` | CDX binary & CDXML XML parsers/writers, MOL/SDF/RXN (V2000/V3000), SMILES, SLN, InChI, CML, CT, TGF, SKC, XYZ, CIF, PDB, VASP POSCAR/CONTCAR, JCAMP-DX, ORCA/Gaussian/xTB, HELM/FASTA/3MF, Editable PNG & Native Vector PDF 1.4 |
 | `chiralcraft-doc` | Interactive document scene graph, Undo/Redo transaction log, 16 journal stylesheets, 11 template libraries, 2D layout cleanup, crossing-bond clearance, Markush SAR, retrosynthesis, reaction energy profiles, ELN SI & GHS safety, LaTeX/TikZ, Editable SVG, chemical diff |
@@ -348,7 +348,7 @@ chiralcraft
 cargo test --workspace
 ```
 
-The workspace ships with **94 unit, integration, format round-trip, MCP protocol, and headless full-frame `egui` GUI tests** covering all 53 tools, all 11 template libraries, all 29 floating windows/studios, and all 40 dialogs.
+The workspace ships with **246 unit, integration, format round-trip, MCP protocol, and headless full-frame `egui` GUI tests** covering all 53 tools, all 11 template libraries, all 29 floating windows/studios, and all 43 dialogs.
 
 <br>
 

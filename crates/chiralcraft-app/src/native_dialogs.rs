@@ -15,6 +15,109 @@ pub enum DialogOutcome {
     Unavailable,
 }
 
+#[derive(Debug, Clone)]
+pub enum AsyncDialogPurpose {
+    OpenFile,
+    InsertFile,
+    SaveAs,
+    SaveEditablePng,
+    ApplyStylesheet,
+    OpenJcampNmr,
+    OpenJcampIr,
+    OpenQuantumOut,
+    OpenScreeningLib,
+    SaveText {
+        suggested_name: String,
+        content: String,
+        label: String,
+    },
+}
+
+pub struct PendingFileDialog {
+    pub purpose: AsyncDialogPurpose,
+    rx: std::sync::mpsc::Receiver<DialogOutcome>,
+}
+
+impl PendingFileDialog {
+    /// Spawns a non-blocking native OS "Open File" dialog on a background thread and wakes `ctx`
+    /// as soon as the user picks a file or cancels.
+    pub fn spawn_open(
+        purpose: AsyncDialogPurpose,
+        title: &str,
+        extensions: &[&str],
+        ctx: egui::Context,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(test)]
+        {
+            let _ = (title, extensions);
+            let _ = tx.send(DialogOutcome::Cancelled);
+            ctx.request_repaint();
+            Self { purpose, rx }
+        }
+        #[cfg(not(test))]
+        {
+            let title_owned = title.to_string();
+            let exts_owned: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
+            std::thread::spawn(move || {
+                let ext_refs: Vec<&str> = exts_owned.iter().map(String::as_str).collect();
+                let outcome = match pick_open_file(&title_owned, &ext_refs) {
+                    Some(p) => DialogOutcome::Selected(p),
+                    None => DialogOutcome::Cancelled,
+                };
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            });
+            Self { purpose, rx }
+        }
+    }
+
+    /// Spawns a non-blocking native OS "Save File" dialog on a background thread and wakes `ctx`
+    /// as soon as the user picks a destination or cancels.
+    pub fn spawn_save(
+        purpose: AsyncDialogPurpose,
+        title: &str,
+        suggested_name: &str,
+        ctx: egui::Context,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(test)]
+        {
+            let _ = (title, suggested_name);
+            let outcome = match &purpose {
+                AsyncDialogPurpose::SaveText { suggested_name, .. } => {
+                    let safe_name = fallback_export_path(suggested_name)
+                        .file_name()
+                        .map(|s| s.to_os_string())
+                        .unwrap_or_else(|| "chiralcraft-export".into());
+                    let p = std::env::temp_dir().join(safe_name);
+                    DialogOutcome::Selected(p.to_string_lossy().to_string())
+                }
+                _ => DialogOutcome::Unavailable,
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+            Self { purpose, rx }
+        }
+        #[cfg(not(test))]
+        {
+            let title_owned = title.to_string();
+            let name_owned = suggested_name.to_string();
+            std::thread::spawn(move || {
+                let outcome = pick_save_file_outcome(&title_owned, &name_owned);
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            });
+            Self { purpose, rx }
+        }
+    }
+
+    /// Non-blocking poll for completion of the background file dialog.
+    pub fn try_recv(&self) -> Option<DialogOutcome> {
+        self.rx.try_recv().ok()
+    }
+}
+
 /// Returns a cross-platform default directory for saving exported files (`~/Documents`, `~/Desktop`,
 /// `$HOME` / `%USERPROFILE%`, or `std::env::temp_dir()` as last resort — never hardcoded `/tmp`).
 pub fn default_export_dir() -> PathBuf {
@@ -52,6 +155,7 @@ fn dialog_stdout_path(stdout: &[u8]) -> String {
 }
 
 /// Opens a native OS "Open File" dialog and returns the selected path, or `None` if cancelled / headless.
+#[allow(dead_code)]
 pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
     if cfg!(test) {
         return None;
@@ -319,6 +423,7 @@ pub fn pick_save_file_outcome(title: &str, suggested_name: &str) -> DialogOutcom
 
 /// Opens a native OS "Save File" dialog with `suggested_name`, returning the chosen path.
 /// Returns `None` if cancelled or in headless/test environments.
+#[allow(dead_code)]
 pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
     match pick_save_file_outcome(title, suggested_name) {
         DialogOutcome::Selected(p) => Some(p),
@@ -328,6 +433,7 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> Option<String> {
 
 /// Saves `content` using a native OS Save dialog (falling back to `~/Documents/<suggested_name>`
 /// only when running headless/without a native dialog binary, never `/tmp/...`).
+#[allow(dead_code)]
 pub fn save_text_with_dialog(title: &str, suggested_name: &str, content: &str) -> Result<Option<String>, String> {
     if cfg!(test) {
         let safe_name = fallback_export_path(suggested_name)
@@ -390,5 +496,31 @@ mod tests {
         assert!(pick_save_file("Save", "demo.cdxml").is_none());
         assert_ne!(DialogOutcome::Selected("a.mol".to_string()), DialogOutcome::Cancelled);
         assert_ne!(DialogOutcome::Cancelled, DialogOutcome::Unavailable);
+    }
+
+    #[test]
+    fn test_pending_file_dialog_spawn_save_delivers_non_blocking() {
+        let ctx = egui::Context::default();
+        let pending = PendingFileDialog::spawn_save(
+            AsyncDialogPurpose::SaveText {
+                suggested_name: "../../demo-async.txt".to_string(),
+                content: "hello".to_string(),
+                label: "Demo".to_string(),
+            },
+            "Save Demo",
+            "../../demo-async.txt",
+            ctx,
+        );
+        let outcome = pending
+            .try_recv()
+            .expect("test-mode spawn_save must deliver a deterministic outcome without blocking");
+        match outcome {
+            DialogOutcome::Selected(p) => {
+                let pb = std::path::PathBuf::from(&p);
+                assert_eq!(pb.parent(), Some(std::env::temp_dir().as_path()));
+                assert_eq!(pb.file_name().and_then(|s| s.to_str()), Some("demo-async.txt"));
+            }
+            other => panic!("expected DialogOutcome::Selected, got {other:?}"),
+        }
     }
 }

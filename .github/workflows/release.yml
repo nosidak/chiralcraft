@@ -28,7 +28,7 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - id: ver
         run: |
           if [ -n "${{ inputs.tag }}" ]; then
@@ -56,7 +56,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Linux GUI & packaging dependencies
         run: |
           sudo apt-get update
@@ -88,7 +88,7 @@ jobs:
         run: |
           chmod +x packaging/linux/package.sh
           ./packaging/linux/package.sh "${{ needs.meta.outputs.version }}" "${{ matrix.arch }}" target/release/chiralcraft dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/*
@@ -97,7 +97,7 @@ jobs:
     needs: meta
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust stable (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -120,7 +120,7 @@ jobs:
             target/aarch64-apple-darwin/release/chiralcraft \
             target/x86_64-apple-darwin/release/chiralcraft \
             dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-universal
           path: dist/*
@@ -139,7 +139,7 @@ jobs:
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -167,7 +167,7 @@ jobs:
             -Arch "${{ matrix.arch }}" `
             -BinPath "target\${{ matrix.target }}\release\chiralcraft.exe" `
             -OutDir "dist"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-${{ matrix.arch }}
           path: dist/*
@@ -177,7 +177,7 @@ jobs:
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build & package FreeBSD x86_64 tarball
         uses: vmactions/freebsd-vm@v1
         with:
@@ -196,7 +196,7 @@ jobs:
             cp target/release/chiralcraft README.md LICENSE CHANGELOG.md "dist/${NAME}/"
             tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
             rm -rf "dist/${NAME}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-freebsd-x86_64
           path: dist/*.tar.gz
@@ -207,9 +207,9 @@ jobs:
     if: always() && needs.meta.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -223,6 +223,11 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
+          CHANGELOG_SECTION="$(awk -v ver="${VERSION}" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md)"
           cat > release-notes.md <<EOF
           # ChiralCraft ${TAG}
 
@@ -244,6 +249,11 @@ jobs:
           \`\`\`bash
           sha256sum -c SHA256SUMS.txt --ignore-missing
           \`\`\`
+          EOF
+          if [ -n "$(printf '%s' "$CHANGELOG_SECTION" | tr -d '[:space:]')" ]; then
+            printf '\n## What'\''s Changed in %s\n\n%s\n' "${TAG}" "${CHANGELOG_SECTION}" >> release-notes.md
+          else
+            cat >> release-notes.md <<EOF
 
           ## Highlights in ${TAG}
 
@@ -253,6 +263,7 @@ jobs:
           - **3D, Quantum & Organometallics**: Interactive 3D Ball-and-Stick/CPK viewer, UFF-Lite 3D force field optimizer, ORCA/Gaussian/xTB input deck generator, Green CBC 18-electron organometallic analyzer, and BigSMILES polymer calculator.
           - **Lossless Interchange, CLI & MCP**: Native CDXML, CDX, Molfile V2000/V3000, SDF, SMILES, XYZ, CIF, PDB, HELM, FASTA, LaTeX \`\\chemfig\`, and lossless editable SVG/PNG/PDF round-trip, plus a built-in \`--mcp\` JSON-RPC server.
           EOF
+          fi
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

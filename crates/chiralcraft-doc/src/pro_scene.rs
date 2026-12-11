@@ -130,6 +130,69 @@ pub fn format_stoichiometry_text(rows: &[StoichiometryRow], csv: bool) -> String
     out
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GreenChemMetrics {
+    pub atom_economy_pct: Option<f64>,
+    pub reaction_mass_efficiency_pct: Option<f64>,
+    pub e_factor: Option<f64>,
+    pub product_mw: f64,
+    pub reactants_mw_sum: f64,
+}
+
+/// Computes Trost Atom Economy (%AE), Reaction Mass Efficiency (%RME), and Sheldon E-Factor
+/// from live stoichiometry rows and an isolated reaction yield percentage (`0..=100`).
+pub fn compute_green_chem_metrics(rows: &[StoichiometryRow], yield_pct: f64) -> GreenChemMetrics {
+    let mut reactants_mw_sum = 0.0_f64;
+    let mut total_reactant_mg = 0.0_f64;
+    for r in rows {
+        if r.role != "Product" && r.role != "Catalyst" && r.mw > 0.0 {
+            reactants_mw_sum += r.mw;
+            if r.mass_mg > 0.0 {
+                total_reactant_mg += r.mass_mg;
+            }
+        }
+    }
+
+    let first_product = rows.iter().find(|r| r.role == "Product" && r.mw > 0.0);
+    let (product_mw, product_mass_mg) = match first_product {
+        Some(p) => (p.mw, p.mass_mg.max(0.0)),
+        None => (0.0, 0.0),
+    };
+
+    let yield_frac = if yield_pct.is_finite() {
+        yield_pct.clamp(0.0, 100.0) / 100.0
+    } else {
+        0.0
+    };
+    let actual_prod_mg = product_mass_mg * yield_frac;
+
+    let atom_economy_pct = if reactants_mw_sum > 0.0 && product_mw > 0.0 {
+        Some((product_mw / reactants_mw_sum * 100.0).min(100.0))
+    } else {
+        None
+    };
+
+    let reaction_mass_efficiency_pct = if total_reactant_mg > 0.0 && actual_prod_mg > 0.0 {
+        Some((actual_prod_mg / total_reactant_mg * 100.0).min(100.0))
+    } else {
+        None
+    };
+
+    let e_factor = if total_reactant_mg > 0.0 && actual_prod_mg > 0.0 {
+        Some(((total_reactant_mg - actual_prod_mg).max(0.0)) / actual_prod_mg)
+    } else {
+        None
+    };
+
+    GreenChemMetrics {
+        atom_economy_pct,
+        reaction_mass_efficiency_pct,
+        e_factor,
+        product_mw,
+        reactants_mw_sum,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GelLane {
     pub name: String,
@@ -1347,5 +1410,63 @@ mod tests {
         let diff_gel = compare_documents(&left, &right_gel);
         assert!(diff_gel.has_changes());
         assert_eq!(diff_gel.gel_plate_delta, 1);
+    }
+
+    #[test]
+    fn test_green_chem_metrics_addition_condensation_yield_and_empty() {
+        let mk_row = |mol_idx: usize, role: &str, mw: f64, eq: f64, base_mmol: f64| {
+            let mut r = StoichiometryRow {
+                mol_idx,
+                role: role.to_string(),
+                label: format!("{role} {}", mol_idx + 1),
+                formula: String::new(),
+                mw,
+                equivalents: eq,
+                mmol: 0.0,
+                mass_mg: 0.0,
+                density_g_ml: 1.0,
+                volume_ul: 0.0,
+                yield_pct: 100.0,
+            };
+            r.recalculate(base_mmol);
+            r
+        };
+
+        // 1. 100% Atom Economy addition (Diels-Alder: butadiene 54.09 + ethylene 28.05 -> cyclohexene 82.14)
+        let da_rows = vec![
+            mk_row(0, "Reactant", 54.09, 1.0, 1.0),
+            mk_row(1, "Reactant", 28.05, 1.0, 1.0),
+            mk_row(2, "Product", 82.14, 1.0, 1.0),
+        ];
+        let da_100 = compute_green_chem_metrics(&da_rows, 100.0);
+        assert!((da_100.atom_economy_pct.unwrap() - 100.0).abs() < 1e-6);
+        assert!((da_100.reaction_mass_efficiency_pct.unwrap() - 100.0).abs() < 1e-6);
+        assert!(da_100.e_factor.unwrap().abs() < 1e-6);
+        assert!((da_100.product_mw - 82.14).abs() < 1e-6);
+        assert!((da_100.reactants_mw_sum - 82.14).abs() < 1e-6);
+
+        // 2. Condensation with byproduct (Aspirin: salicylic acid 138.12 + Ac2O 102.09 -> aspirin 180.16)
+        let aspirin_rows = vec![
+            mk_row(0, "Reactant", 138.12, 1.0, 1.0),
+            mk_row(1, "Reactant", 102.09, 1.0, 1.0),
+            mk_row(2, "Product", 180.16, 1.0, 1.0),
+        ];
+        // At 80% yield: AE = 180.16 / 240.21 * 100 = 75.001%, RME = 144.128 / 240.21 * 100 = 60.001%,
+        // E-factor = (240.21 - 144.128) / 144.128 = 0.66664
+        let asp_80 = compute_green_chem_metrics(&aspirin_rows, 80.0);
+        assert!((asp_80.atom_economy_pct.unwrap() - 75.00104).abs() < 0.01);
+        assert!((asp_80.reaction_mass_efficiency_pct.unwrap() - 60.00083).abs() < 0.01);
+        assert!((asp_80.e_factor.unwrap() - 0.66664).abs() < 0.001);
+
+        // 3. Empty and no-product edge cases
+        let empty = compute_green_chem_metrics(&[], 80.0);
+        assert_eq!(empty, GreenChemMetrics::default());
+
+        let no_prod = compute_green_chem_metrics(&[mk_row(0, "Reactant", 100.0, 1.0, 1.0)], 80.0);
+        assert_eq!(no_prod.atom_economy_pct, None);
+        assert_eq!(no_prod.reaction_mass_efficiency_pct, None);
+        assert_eq!(no_prod.e_factor, None);
+        assert!((no_prod.reactants_mw_sum - 100.0).abs() < 1e-6);
+        assert_eq!(no_prod.product_mw, 0.0);
     }
 }

@@ -210,6 +210,157 @@ impl UserConfig {
 }
 
 // ============================================================================
+// 1b. Crash-Safe Autosave Snapshots (~/.config/chiralcraft/autosave/)
+// ============================================================================
+
+const AUTOSAVE_NAME_PREFIX: &str = "<!-- CHIRALCRAFT_AUTOSAVE_NAME: ";
+const AUTOSAVE_NAME_SUFFIX: &str = " -->";
+
+/// Returns the crash-recovery autosave directory adjacent to `config.json`.
+pub fn autosave_dir() -> PathBuf {
+    if let Some(cfg) = config_file_path() {
+        if let Some(parent) = cfg.parent() {
+            return parent.join("autosave");
+        }
+    }
+    std::env::temp_dir().join("chiralcraft").join("autosave")
+}
+
+fn sanitize_autosave_name(doc_name: &str) -> String {
+    let cleaned: String = doc_name
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .replace("--", "-");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_autosave_display_name(path: &std::path::Path, content: &str) -> String {
+    for line in content.lines().take(5) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(AUTOSAVE_NAME_PREFIX) {
+            if let Some(name) = rest.strip_suffix(AUTOSAVE_NAME_SUFFIX) {
+                let n = name.trim();
+                if !n.is_empty() {
+                    return n.to_string();
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Recovered Document")
+        .to_string()
+}
+
+/// Atomically writes a crash-recovery CDXML snapshot `tab_{tab_id}.cdxml` inside `dir`.
+pub fn write_autosave_snapshot_in(
+    dir: &std::path::Path,
+    tab_id: u64,
+    doc_name: &str,
+    cdxml: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let target = dir.join(format!("tab_{tab_id}.cdxml"));
+    let safe_name = sanitize_autosave_name(doc_name);
+    let marker = format!("{AUTOSAVE_NAME_PREFIX}{safe_name}{AUTOSAVE_NAME_SUFFIX}\n");
+    let payload = if cdxml.trim_start().starts_with("<?xml") {
+        if let Some(end_pi) = cdxml.find("?>") {
+            let split_at = end_pi + 2;
+            let rest = cdxml[split_at..].trim_start_matches(['\r', '\n']);
+            format!("{}\n{marker}{rest}", &cdxml[..split_at])
+        } else {
+            format!("{marker}{cdxml}")
+        }
+    } else {
+        format!("{marker}{cdxml}")
+    };
+    crate::io_bridge::atomic_write_text(&target.to_string_lossy(), &payload)?;
+    Ok(target)
+}
+
+/// Atomically writes a crash-recovery CDXML snapshot `tab_{tab_id}.cdxml` into `autosave_dir()`.
+pub fn write_autosave_snapshot(tab_id: u64, doc_name: &str, cdxml: &str) -> Result<PathBuf, String> {
+    write_autosave_snapshot_in(&autosave_dir(), tab_id, doc_name, cdxml)
+}
+
+/// Removes the crash-recovery snapshot for `tab_id` inside `dir` (if present).
+pub fn remove_autosave_snapshot_in(dir: &std::path::Path, tab_id: u64) {
+    let target = dir.join(format!("tab_{tab_id}.cdxml"));
+    let _ = fs::remove_file(target);
+}
+
+/// Removes the crash-recovery snapshot for `tab_id` inside `autosave_dir()` (if present).
+pub fn remove_autosave_snapshot(tab_id: u64) {
+    remove_autosave_snapshot_in(&autosave_dir(), tab_id);
+}
+
+/// Lists all non-empty `.cdxml` recovery snapshots inside `dir` as `(path, display_name)`.
+pub fn list_autosave_snapshots_in(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_cdxml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cdxml"));
+        if !is_cdxml {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        let display_name = extract_autosave_display_name(&path, &content);
+        out.push((path, display_name));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Lists all non-empty `.cdxml` recovery snapshots inside `autosave_dir()`.
+pub fn list_autosave_snapshots() -> Vec<(PathBuf, String)> {
+    list_autosave_snapshots_in(&autosave_dir())
+}
+
+/// Removes all `.cdxml` autosave snapshots inside `dir`.
+pub fn clear_all_autosave_snapshots_in(dir: &std::path::Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cdxml"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes all `.cdxml` autosave snapshots inside `autosave_dir()`.
+pub fn clear_all_autosave_snapshots() {
+    clear_all_autosave_snapshots_in(&autosave_dir());
+}
+
+// ============================================================================
 // 2. Quantum Chemistry Studio State (ORCA / Gaussian / xTB)
 // ============================================================================
 
@@ -291,6 +442,7 @@ pub enum DockQuantumAction {
     PlotQuantumIr(IrPrediction),
     RunLocalQc(QcRunBackend),
     CancelQcJob,
+    BrowseQuantumOut,
     RedetectQcBinaries,
     OpenFloatingStudio(&'static str),
     ConfigChanged,
@@ -394,13 +546,7 @@ pub fn render_quantum_panel_contents(
         ui.add(egui::TextEdit::singleline(&mut qstate.import_path).desired_width(120.0).hint_text("job.out / .log / .molden"));
         let mut do_parse = false;
         if ui.small_button("Browse...").clicked() {
-            if let Some(p) = crate::native_dialogs::pick_open_file(
-                "Import Quantum Output",
-                &["out", "log", "molden", "input", "txt"],
-            ) {
-                qstate.import_path = p;
-                do_parse = true;
-            }
+            act = DockQuantumAction::BrowseQuantumOut;
         }
         if ui.small_button("Parse").clicked() {
             do_parse = true;
@@ -631,6 +777,29 @@ pub fn show_right_studio_dock(
                         ui.label(format!("Exact Mass: {:.4}", rep.exact_mass));
                         ui.label(format!("Mol. Wt.: {:.2}", rep.mol_weight));
                         ui.small(format!("Elem. Anal.: {}", rep.elem_analysis));
+                        let ik = chiralcraft_formats::inchi_to_inchikey(
+                            &chiralcraft_formats::molecule_to_inchi(mol),
+                        );
+                        if !ik.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.small("InChIKey:");
+                                let short_ik = if ik.chars().count() > 17 {
+                                    let prefix: String = ik.chars().take(14).collect();
+                                    format!("{prefix}...")
+                                } else {
+                                    ik.clone()
+                                };
+                                ui.label(RichText::new(short_ik).monospace().small())
+                                    .on_hover_text(&ik);
+                                if ui
+                                    .small_button("Copy")
+                                    .on_hover_text(format!("Copy InChIKey: {ik}"))
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(ik.clone());
+                                }
+                            });
+                        }
                         ui.separator();
                         ui.label(format!("LogP: {:.2}  |  tPSA: {:.1} Å²", props.log_p, props.tpsa));
                         ui.label(format!("LogS: {:.2}  |  MR: {:.1}", props.log_s, props.molar_refractivity));
@@ -826,5 +995,46 @@ mod tests {
         assert_ne!(base, deut);
         mol.atoms[0].label = Some("Me".to_string());
         assert_ne!(deut, quantum_preview_cache_key(&mol, &spec));
+    }
+
+    #[test]
+    fn test_autosave_snapshot_write_list_remove_and_clear() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cc_autosave_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let sample_cdxml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<CDXML><page id=\"1\"/></CDXML>\n";
+        let p1 = write_autosave_snapshot_in(&dir, 1, "Aspirin Synthesis.cdxml", sample_cdxml)
+            .expect("write snapshot 1");
+        let p2 = write_autosave_snapshot_in(&dir, 2, "Draft -- 2", "<CDXML><page id=\"2\"/></CDXML>")
+            .expect("write snapshot 2");
+        assert!(p1.ends_with("tab_1.cdxml"));
+        assert!(p2.ends_with("tab_2.cdxml"));
+
+        // Empty .cdxml files must be ignored by list_autosave_snapshots_in.
+        fs::write(dir.join("tab_99.cdxml"), "   \n").unwrap();
+
+        let listed = list_autosave_snapshots_in(&dir);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], (p1.clone(), "Aspirin Synthesis.cdxml".to_string()));
+        assert_eq!(listed[1], (p2.clone(), "Draft - 2".to_string()));
+
+        // Snapshot remains valid CDXML parseable by CdxmlDocument::parse.
+        let raw1 = fs::read_to_string(&p1).unwrap();
+        assert!(chiralcraft_formats::CdxmlDocument::parse(&raw1).is_ok());
+
+        remove_autosave_snapshot_in(&dir, 1);
+        let after_rm = list_autosave_snapshots_in(&dir);
+        assert_eq!(after_rm.len(), 1);
+        assert_eq!(after_rm[0].0, p2);
+
+        clear_all_autosave_snapshots_in(&dir);
+        assert!(list_autosave_snapshots_in(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

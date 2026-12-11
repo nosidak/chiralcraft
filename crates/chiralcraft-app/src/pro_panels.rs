@@ -23,6 +23,7 @@ pub enum ProPanelAction {
     StampNmrShifts(bool),
     ClearStampedNmrShifts,
     LoadJcampOverlay(String),
+    BrowseJcampNmr,
     ClearJcampOverlay,
     InsertBiopolymer { seq: String, kind: PolymerKind },
     InsertMonomerAtom { polymer_type: String, symbol: String },
@@ -194,13 +195,7 @@ pub fn show_nmr_window(
                 ui.label("JCAMP-DX (.jdx):");
                 ui.add(egui::TextEdit::singleline(jcamp_path_buf).desired_width(175.0).hint_text("experimental.jdx"));
                 if ui.button("Browse...").clicked() {
-                    if let Some(p) = crate::native_dialogs::pick_open_file(
-                        "Open Experimental NMR JCAMP-DX",
-                        &["jdx", "dx", "jcamp"],
-                    ) {
-                        *jcamp_path_buf = p.clone();
-                        act = ProPanelAction::LoadJcampOverlay(p);
-                    }
+                    act = ProPanelAction::BrowseJcampNmr;
                 }
                 if ui.button("Overlay").clicked() && !jcamp_path_buf.trim().is_empty() {
                     act = ProPanelAction::LoadJcampOverlay(jcamp_path_buf.trim().to_string());
@@ -425,22 +420,104 @@ pub fn show_stoichiometry_window(
     rows: &mut Vec<StoichiometryRow>,
 ) -> ProPanelAction {
     let mut act = ProPanelAction::None;
+    let yield_id = egui::Id::new("chiralcraft_stoich_green_yield_pct");
+    let mut yield_pct = ctx
+        .data_mut(|d| d.get_temp::<f64>(yield_id))
+        .unwrap_or(85.0);
     egui::Window::new("Stoichiometry Grid")
         .open(open)
         .default_width(590.0)
         .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Limiting Scale (mmol):");
                 if ui.add(egui::DragValue::new(base_mmol).speed(0.05).range(0.001..=10000.0)).changed() {
                     for r in rows.iter_mut() {
                         r.recalculate(*base_mmol);
                     }
                 }
+                ui.add_space(6.0);
+                ui.label("Yield:");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut yield_pct)
+                            .speed(0.5)
+                            .range(0.0..=100.0)
+                            .fixed_decimals(1)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    ctx.data_mut(|d| d.insert_temp(yield_id, yield_pct));
+                }
                 if ui.button("Refresh from Canvas").clicked() {
                     act = ProPanelAction::RefreshStoichiometry;
                 }
             });
+            if !rows.is_empty() {
+                let gc = chiralcraft_doc::compute_green_chem_metrics(rows, yield_pct);
+                let green = Color32::from_rgb(20, 145, 70);
+                let amber = Color32::from_rgb(195, 120, 15);
+                let muted = ui.visuals().weak_text_color();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Green Chemistry:").small().strong());
+                    match gc.atom_economy_pct {
+                        Some(ae) => {
+                            let col = if ae >= 75.0 {
+                                green
+                            } else if ae >= 40.0 {
+                                amber
+                            } else {
+                                muted
+                            };
+                            ui.label(
+                                RichText::new(format!("Atom Economy: {ae:.1}%"))
+                                    .small()
+                                    .color(col),
+                            );
+                        }
+                        None => {
+                            ui.label(RichText::new("Atom Economy: —").small().color(muted));
+                        }
+                    }
+                    ui.label(RichText::new("|").small().color(muted));
+                    match gc.reaction_mass_efficiency_pct {
+                        Some(rme) => {
+                            let col = if rme >= 60.0 {
+                                green
+                            } else if rme >= 30.0 {
+                                amber
+                            } else {
+                                muted
+                            };
+                            ui.label(RichText::new(format!("RME: {rme:.1}%")).small().color(col));
+                        }
+                        None => {
+                            ui.label(RichText::new("RME: —").small().color(muted));
+                        }
+                    }
+                    ui.label(RichText::new("|").small().color(muted));
+                    match gc.e_factor {
+                        Some(ef) => {
+                            let col = if ef <= 1.0 {
+                                green
+                            } else if ef <= 5.0 {
+                                amber
+                            } else {
+                                muted
+                            };
+                            ui.label(
+                                RichText::new(format!("E-Factor: {ef:.2}"))
+                                    .small()
+                                    .color(col),
+                            );
+                        }
+                        None => {
+                            ui.label(RichText::new("E-Factor: —").small().color(muted));
+                        }
+                    }
+                });
+            }
             ui.separator();
             if rows.is_empty() {
                 ui.label("Draw reactants and products (separated by a reaction arrow) to populate the stoichiometry table.");

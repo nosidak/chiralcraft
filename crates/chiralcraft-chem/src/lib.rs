@@ -3103,6 +3103,313 @@ impl CcReaction {
     }
 }
 
+// ============================================================================
+// 8. Pure-Rust Substructure Matcher (Connectivity-Ordered Subgraph Isomorphism)
+// ============================================================================
+
+#[inline]
+fn is_hydrogen_z(z: i32) -> bool {
+    matches!(z, 1 | 225 | 226)
+}
+
+#[inline]
+fn sub_atom_matches(ta: &ChemAtom, qa: &ChemAtom, t_deg: usize, q_deg: usize) -> bool {
+    if t_deg < q_deg {
+        return false;
+    }
+    if qa.z == 0 {
+        if is_hydrogen_z(ta.z) {
+            return false;
+        }
+    } else if qa.z == 1 {
+        if !is_hydrogen_z(ta.z) {
+            return false;
+        }
+    } else if ta.z != qa.z {
+        return false;
+    }
+    if qa.charge != 0 && ta.charge != qa.charge {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn sub_bond_matches(
+    target: &ChemMolecule,
+    query: &ChemMolecule,
+    t_arom: &CcAromaticityInfo,
+    q_arom: &CcAromaticityInfo,
+    tbi: usize,
+    qbi: usize,
+) -> bool {
+    let qb = &query.bonds[qbi];
+    let tb = &target.bonds[tbi];
+    if qb.order == 8 {
+        return true;
+    }
+    let q_is_arom = q_arom.is_bond_aromatic(qbi) || qb.order == 6;
+    let t_is_arom = t_arom.is_bond_aromatic(tbi) || tb.order == 6;
+    if q_is_arom {
+        t_is_arom
+    } else {
+        !t_is_arom && tb.order == qb.order
+    }
+}
+
+struct SubstructureCtx<'a> {
+    target: &'a ChemMolecule,
+    query: &'a ChemMolecule,
+    t_arom: CcAromaticityInfo,
+    q_arom: CcAromaticityInfo,
+    t_adj: Vec<Vec<(usize, usize)>>,
+    order: Vec<usize>,
+    back_edges: Vec<Vec<(usize, usize)>>,
+    candidates: Vec<Vec<usize>>,
+    candidate_mask: Vec<Vec<bool>>,
+    max_matches: usize,
+    max_steps: usize,
+}
+
+struct SubstructureState {
+    mapping: Vec<usize>,
+    used_target: Vec<bool>,
+    matched_atoms: Vec<bool>,
+    steps: usize,
+    match_count: usize,
+}
+
+fn substructure_dfs(ctx: &SubstructureCtx<'_>, state: &mut SubstructureState, pos: usize) {
+    if state.steps >= ctx.max_steps || state.match_count >= ctx.max_matches {
+        return;
+    }
+    state.steps += 1;
+
+    if pos == ctx.order.len() {
+        state.match_count += 1;
+        for &ti in &state.mapping {
+            state.matched_atoms[ti] = true;
+        }
+        return;
+    }
+
+    let qi = ctx.order[pos];
+    let edges = &ctx.back_edges[pos];
+
+    if let Some(&(first_prev_pos, first_qbi)) = edges.first() {
+        let t_prev = state.mapping[first_prev_pos];
+        let rest_edges = &edges[1..];
+        for &(ti, tbi) in &ctx.t_adj[t_prev] {
+            if state.used_target[ti]
+                || !ctx.candidate_mask[qi][ti]
+                || !sub_bond_matches(ctx.target, ctx.query, &ctx.t_arom, &ctx.q_arom, tbi, first_qbi)
+            {
+                continue;
+            }
+            let mut all_ok = true;
+            for &(other_prev_pos, other_qbi) in rest_edges {
+                let t_other = state.mapping[other_prev_pos];
+                let ok = ctx.t_adj[ti].iter().any(|&(nbr, tbi2)| {
+                    nbr == t_other
+                        && sub_bond_matches(
+                            ctx.target,
+                            ctx.query,
+                            &ctx.t_arom,
+                            &ctx.q_arom,
+                            tbi2,
+                            other_qbi,
+                        )
+                });
+                if !ok {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            state.mapping[pos] = ti;
+            state.used_target[ti] = true;
+            substructure_dfs(ctx, state, pos + 1);
+            state.used_target[ti] = false;
+            if state.steps >= ctx.max_steps || state.match_count >= ctx.max_matches {
+                return;
+            }
+        }
+    } else {
+        for &ti in &ctx.candidates[qi] {
+            if state.used_target[ti] {
+                continue;
+            }
+            state.mapping[pos] = ti;
+            state.used_target[ti] = true;
+            substructure_dfs(ctx, state, pos + 1);
+            state.used_target[ti] = false;
+            if state.steps >= ctx.max_steps || state.match_count >= ctx.max_matches {
+                return;
+            }
+        }
+    }
+}
+
+fn run_substructure_search(
+    target: &ChemMolecule,
+    query: &ChemMolecule,
+    stop_at_first: bool,
+) -> Vec<usize> {
+    const MAX_STEPS: usize = 25_000;
+    const MAX_MATCHES: usize = 64;
+
+    let nq = query.atoms.len();
+    let nt = target.atoms.len();
+    if nq == 0 || nq > nt {
+        return Vec::new();
+    }
+
+    let mut q_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nq];
+    for (bi, b) in query.bonds.iter().enumerate() {
+        if b.begin_atom < nq && b.end_atom < nq && b.begin_atom != b.end_atom {
+            q_adj[b.begin_atom].push((b.end_atom, bi));
+            q_adj[b.end_atom].push((b.begin_atom, bi));
+        }
+    }
+    let mut t_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nt];
+    for (bi, b) in target.bonds.iter().enumerate() {
+        if b.begin_atom < nt && b.end_atom < nt && b.begin_atom != b.end_atom {
+            t_adj[b.begin_atom].push((b.end_atom, bi));
+            t_adj[b.end_atom].push((b.begin_atom, bi));
+        }
+    }
+
+    let query_has_explicit_h = query.atoms.iter().any(|a| is_hydrogen_z(a.z));
+    let q_deg: Vec<usize> = q_adj.iter().map(|nbrs| nbrs.len()).collect();
+    let t_deg: Vec<usize> = t_adj
+        .iter()
+        .map(|nbrs| {
+            if query_has_explicit_h {
+                nbrs.len()
+            } else {
+                nbrs.iter()
+                    .filter(|&&(nbr, _)| !is_hydrogen_z(target.atoms[nbr].z))
+                    .count()
+            }
+        })
+        .collect();
+
+    let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); nq];
+    let mut candidate_mask: Vec<Vec<bool>> = vec![vec![false; nt]; nq];
+    for (qi, qa) in query.atoms.iter().enumerate() {
+        for (ti, ta) in target.atoms.iter().enumerate() {
+            if sub_atom_matches(ta, qa, t_deg[ti], q_deg[qi]) {
+                candidates[qi].push(ti);
+                candidate_mask[qi][ti] = true;
+            }
+        }
+        if candidates[qi].is_empty() {
+            return Vec::new();
+        }
+    }
+
+    // Fast path for single-atom queries.
+    if nq == 1 {
+        if stop_at_first {
+            return vec![candidates[0][0]];
+        }
+        return candidates.swap_remove(0);
+    }
+
+    // Connectivity-ordered query traversal: prefer vertices adjacent to already-placed vertices
+    // (closing cycles early), breaking ties by fewest candidates and highest degree.
+    let mut order = Vec::with_capacity(nq);
+    let mut pos_of = vec![usize::MAX; nq];
+    let mut placed_nbrs = vec![0usize; nq];
+    for step in 0..nq {
+        let has_frontier = pos_of
+            .iter()
+            .zip(&placed_nbrs)
+            .any(|(&p, &pn)| p == usize::MAX && pn > 0);
+        let mut best_qi = usize::MAX;
+        let mut best_key = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+        for qi in 0..nq {
+            if pos_of[qi] != usize::MAX || (has_frontier && placed_nbrs[qi] == 0) {
+                continue;
+            }
+            let key = (
+                usize::MAX - placed_nbrs[qi],
+                candidates[qi].len(),
+                usize::MAX - q_deg[qi],
+                qi,
+            );
+            if best_qi == usize::MAX || key < best_key {
+                best_qi = qi;
+                best_key = key;
+            }
+        }
+        pos_of[best_qi] = step;
+        order.push(best_qi);
+        for &(nbr, _) in &q_adj[best_qi] {
+            if pos_of[nbr] == usize::MAX {
+                placed_nbrs[nbr] += 1;
+            }
+        }
+    }
+
+    let mut back_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nq];
+    for (pos, &qi) in order.iter().enumerate() {
+        for &(nbr, qbi) in &q_adj[qi] {
+            let nbr_pos = pos_of[nbr];
+            if nbr_pos < pos {
+                back_edges[pos].push((nbr_pos, qbi));
+            }
+        }
+    }
+
+    let t_arom = CcAromaticityInfo::perceive(target);
+    let q_arom = CcAromaticityInfo::perceive(query);
+
+    let ctx = SubstructureCtx {
+        target,
+        query,
+        t_arom,
+        q_arom,
+        t_adj,
+        order,
+        back_edges,
+        candidates,
+        candidate_mask,
+        max_matches: if stop_at_first { 1 } else { MAX_MATCHES },
+        max_steps: MAX_STEPS,
+    };
+
+    let mut state = SubstructureState {
+        mapping: vec![0usize; nq],
+        used_target: vec![false; nt],
+        matched_atoms: vec![false; nt],
+        steps: 0,
+        match_count: 0,
+    };
+
+    substructure_dfs(&ctx, &mut state, 0);
+
+    state
+        .matched_atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &hit)| hit.then_some(i))
+        .collect()
+}
+
+/// Returns sorted, deduplicated atom indices in `target` that participate in any subgraph
+/// isomorphism matching `query`.
+pub fn find_substructure_matches(target: &ChemMolecule, query: &ChemMolecule) -> Vec<usize> {
+    run_substructure_search(target, query, false)
+}
+
+/// Returns `true` if `target` contains `query` as a substructure.
+pub fn has_substructure(target: &ChemMolecule, query: &ChemMolecule) -> bool {
+    !run_substructure_search(target, query, true).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3928,5 +4235,122 @@ mod tests {
             matches!((c79, c81), (2, 3) | (3, 2)),
             "79Br (< natural Br) and 81Br (> natural Br) must give opposite CIP codes: ({c79}, {c81})"
         );
+    }
+
+    #[test]
+    fn test_substructure_matcher_aromatic_functional_groups_and_wildcards() {
+        // Kekulized benzene (C1=CC=CC=C1) and delocalized aromatic benzene (c1ccccc1)
+        let mut benz_kek = ChemMolecule::new();
+        let mut benz_arom = ChemMolecule::new();
+        for i in 0..6u32 {
+            benz_kek.add_atom(ChemAtom::new(i + 1, 6));
+            benz_arom.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..6usize {
+            let ord = if i % 2 == 0 { 2 } else { 1 };
+            benz_kek.add_bond((i + 1) as u32, i, (i + 1) % 6, ord, BondDisplay::Solid);
+            benz_arom.add_bond((i + 1) as u32, i, (i + 1) % 6, 6, BondDisplay::Solid);
+        }
+
+        // Aspirin (2-acetoxybenzoic acid): phenyl ring 0..=5, -C(=O)OH on 0 (6,7,8), -OC(=O)CH3 on 1 (9,10,11,12)
+        let mut aspirin = benz_kek.clone();
+        let c6 = aspirin.add_atom(ChemAtom::new(7, 6));
+        let o7 = aspirin.add_atom(ChemAtom::new(8, 8));
+        let o8 = aspirin.add_atom(ChemAtom::new(9, 8));
+        let o9 = aspirin.add_atom(ChemAtom::new(10, 8));
+        let c10 = aspirin.add_atom(ChemAtom::new(11, 6));
+        let o11 = aspirin.add_atom(ChemAtom::new(12, 8));
+        let c12 = aspirin.add_atom(ChemAtom::new(13, 6));
+        aspirin.add_bond(7, 0, c6, 1, BondDisplay::Solid);
+        aspirin.add_bond(8, c6, o7, 2, BondDisplay::Solid);
+        aspirin.add_bond(9, c6, o8, 1, BondDisplay::Solid);
+        aspirin.add_bond(10, 1, o9, 1, BondDisplay::Solid);
+        aspirin.add_bond(11, o9, c10, 1, BondDisplay::Solid);
+        aspirin.add_bond(12, c10, o11, 2, BondDisplay::Solid);
+        aspirin.add_bond(13, c10, c12, 1, BondDisplay::Solid);
+
+        // Naphthalene (fused 10-atom aromatic system, Kekulized)
+        let mut naphth = ChemMolecule::new();
+        for i in 0..10u32 {
+            naphth.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        // Ring 1: 0-1-2-3-4-5-0, Ring 2: 4-5-6-7-8-9-4
+        let n_bonds = [
+            (0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1),
+            (5, 6, 1), (6, 7, 2), (7, 8, 1), (8, 9, 2), (9, 4, 1),
+        ];
+        for (bi, &(u, v, ord)) in n_bonds.iter().enumerate() {
+            naphth.add_bond((bi + 1) as u32, u, v, ord, BondDisplay::Solid);
+        }
+
+        // Cyclohexane (saturated 6-ring)
+        let mut cyc = ChemMolecule::new();
+        for i in 0..6u32 {
+            cyc.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..6usize {
+            cyc.add_bond((i + 1) as u32, i, (i + 1) % 6, 1, BondDisplay::Solid);
+        }
+
+        // Both aromatic and Kekulized benzene match aspirin's phenyl ring and all 10 atoms of naphthalene
+        assert_eq!(find_substructure_matches(&aspirin, &benz_arom), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(find_substructure_matches(&aspirin, &benz_kek), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            find_substructure_matches(&naphth, &benz_arom),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            find_substructure_matches(&naphth, &benz_kek),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert!(!has_substructure(&cyc, &benz_arom));
+        assert!(!has_substructure(&cyc, &benz_kek));
+
+        // Non-aromatic C=C must NOT match aromatic benzene
+        let mut alkene = ChemMolecule::new();
+        alkene.add_atom(ChemAtom::new(1, 6));
+        alkene.add_atom(ChemAtom::new(2, 6));
+        alkene.add_bond(1, 0, 1, 2, BondDisplay::Solid);
+        assert!(!has_substructure(&benz_arom, &alkene));
+        assert!(!has_substructure(&benz_kek, &alkene));
+
+        // Carboxylic acid fragment C(=O)O matches aspirin, not ethanol
+        let mut cooh = ChemMolecule::new();
+        cooh.add_atom(ChemAtom::new(1, 6));
+        cooh.add_atom(ChemAtom::new(2, 8));
+        cooh.add_atom(ChemAtom::new(3, 8));
+        cooh.add_bond(1, 0, 1, 2, BondDisplay::Solid);
+        cooh.add_bond(2, 0, 2, 1, BondDisplay::Solid);
+
+        let mut ethanol = ChemMolecule::new();
+        ethanol.add_atom(ChemAtom::new(1, 6));
+        ethanol.add_atom(ChemAtom::new(2, 6));
+        ethanol.add_atom(ChemAtom::new(3, 8));
+        ethanol.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        ethanol.add_bond(2, 1, 2, 1, BondDisplay::Solid);
+
+        assert!(has_substructure(&aspirin, &cooh));
+        let cooh_hits = find_substructure_matches(&aspirin, &cooh);
+        assert!(cooh_hits.contains(&c6) && cooh_hits.contains(&o7) && cooh_hits.contains(&o8));
+        assert!(!has_substructure(&ethanol, &cooh));
+
+        // Wildcard (z = 0) matches heteroatoms (heavy atoms only, not explicit H)
+        let mut wildcard_q = ChemMolecule::new();
+        wildcard_q.add_atom(ChemAtom::new(1, 6));
+        wildcard_q.add_atom(ChemAtom::new(2, 0));
+        wildcard_q.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+
+        let mut eth_with_h = ethanol.clone();
+        let h_idx = eth_with_h.add_atom(ChemAtom::new(4, 1));
+        eth_with_h.add_bond(3, 2, h_idx, 1, BondDisplay::Solid);
+        let wild_hits = find_substructure_matches(&eth_with_h, &wildcard_q);
+        assert_eq!(wild_hits, vec![0, 1, 2], "wildcard must match C and O heteroatom, not H");
+
+        // Empty query and oversized query return empty / false
+        let empty = ChemMolecule::new();
+        assert!(find_substructure_matches(&aspirin, &empty).is_empty());
+        assert!(!has_substructure(&aspirin, &empty));
+        assert!(find_substructure_matches(&ethanol, &aspirin).is_empty());
+        assert!(!has_substructure(&ethanol, &aspirin));
     }
 }

@@ -267,6 +267,23 @@ pub fn show_analysis_window(
                 ui.checkbox(&mut state.chk_mw, "Mol. Wt.:");
                 ui.label(format!("{:.*}", d, rep.mol_weight));
             });
+            let inchikey = chiralcraft_formats::inchi_to_inchikey(
+                &chiralcraft_formats::molecule_to_inchi(m),
+            );
+            if !inchikey.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("InChIKey:");
+                    ui.label(RichText::new(&inchikey).monospace().small())
+                        .on_hover_text(&inchikey);
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text(format!("Copy InChIKey: {inchikey}"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(inchikey.clone());
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut state.chk_mz, "m/z:");
                 ui.vertical(|ui| {

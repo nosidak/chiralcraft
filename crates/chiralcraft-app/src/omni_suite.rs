@@ -109,6 +109,7 @@ pub struct OmniSuiteState {
     pub screening_path: String,
     pub screening_records: Vec<ScreeningRecord>,
     pub screen_query: String,
+    pub screen_substruct: String,
     pub screen_max_mw: f64,
     pub screen_max_logp: f64,
     pub screen_min_mpo: f64,
@@ -168,6 +169,7 @@ impl Default for OmniSuiteState {
             screening_path: String::new(),
             screening_records: Vec::new(),
             screen_query: String::new(),
+            screen_substruct: String::new(),
             screen_max_mw: 600.0,
             screen_max_logp: 6.0,
             screen_min_mpo: 0.0,
@@ -192,7 +194,10 @@ pub enum OmniSuiteAction {
     RunQuantumIr(QcRunBackend),
     CancelQuantumIr,
     ImportQuantumIrFile(String),
+    BrowseQuantumIrFile,
     LoadExpIrFile(String),
+    BrowseExpIrFile,
+    BrowseScreeningLib,
     FetchNistIr(String),
     Animate3dVibMode {
         geom_3d: ChemMolecule,
@@ -484,13 +489,7 @@ pub fn show_spectroscopy_window(
                                 .hint_text("job.out | .log | g98.out | vibspectrum | .molden"),
                         );
                         if ui.small_button("Browse...").clicked() {
-                            if let Some(p) = crate::native_dialogs::pick_open_file(
-                                "Import Quantum Vibrational Output",
-                                &["out", "log", "molden", "input", "txt"],
-                            ) {
-                                state.ir_quantum_path = p.clone();
-                                act = OmniSuiteAction::ImportQuantumIrFile(p);
-                            }
+                            act = OmniSuiteAction::BrowseQuantumIrFile;
                         }
                         if ui.small_button("Import").clicked() && !state.ir_quantum_path.trim().is_empty() {
                             act = OmniSuiteAction::ImportQuantumIrFile(state.ir_quantum_path.trim().to_string());
@@ -915,13 +914,7 @@ pub fn show_spectroscopy_window(
                                 .hint_text("experimental.jdx or .csv"),
                         );
                         if ui.small_button("Browse...").clicked() {
-                            if let Some(p) = crate::native_dialogs::pick_open_file(
-                                "Open Experimental IR Spectrum",
-                                &["jdx", "dx", "csv", "dpt", "txt"],
-                            ) {
-                                state.ir_exp_path = p.clone();
-                                act = OmniSuiteAction::LoadExpIrFile(p);
-                            }
+                            act = OmniSuiteAction::BrowseExpIrFile;
                         }
                         if ui.small_button("Overlay").clicked() && !state.ir_exp_path.trim().is_empty() {
                             act = OmniSuiteAction::LoadExpIrFile(state.ir_exp_path.trim().to_string());
@@ -1616,13 +1609,7 @@ pub fn show_screening_window(
                 ui.add(egui::TextEdit::singleline(&mut state.screening_path).desired_width(195.0));
                 let mut do_load = false;
                 if ui.small_button("Browse...").clicked() {
-                    if let Some(p) = crate::native_dialogs::pick_open_file(
-                        "Open Virtual Screening Library",
-                        &["sdf", "smi", "csv", "txt"],
-                    ) {
-                        state.screening_path = p;
-                        do_load = true;
-                    }
+                    act = OmniSuiteAction::BrowseScreeningLib;
                 }
                 if ui.button("Load File").clicked() {
                     do_load = true;
@@ -1650,6 +1637,31 @@ pub fn show_screening_window(
                 ui.checkbox(&mut state.screen_lipinski_only, "Lipinski PASS");
                 ui.checkbox(&mut state.screen_no_pains_only, "PAINS = 0");
             });
+            let mut substruct_mol: Option<ChemMolecule> = None;
+            ui.horizontal(|ui| {
+                ui.label("Substructure (SMILES):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.screen_substruct)
+                        .desired_width(175.0)
+                        .hint_text("e.g. c1ccccc1, C(=O)O"),
+                );
+                if !state.screen_substruct.is_empty() && ui.small_button("Clear").clicked() {
+                    state.screen_substruct.clear();
+                }
+                let sub_q = state.screen_substruct.trim();
+                if !sub_q.is_empty() {
+                    match chiralcraft_formats::smiles_to_molecule(sub_q) {
+                        Ok(qm) if !qm.atoms.is_empty() => substruct_mol = Some(qm),
+                        _ => {
+                            ui.label(
+                                RichText::new("Invalid SMILES")
+                                    .small()
+                                    .color(Color32::from_rgb(205, 45, 45)),
+                            );
+                        }
+                    }
+                }
+            });
             ui.separator();
 
             let q = state.screen_query.trim().to_ascii_lowercase();
@@ -1663,6 +1675,9 @@ pub fn show_screening_window(
                         && r.medchem.cns_mpo >= state.screen_min_mpo
                         && (!state.screen_lipinski_only || r.medchem.lipinski_pass)
                         && (!state.screen_no_pains_only || r.medchem.alerts.is_empty())
+                        && substruct_mol
+                            .as_ref()
+                            .is_none_or(|qm| chiralcraft_chem::has_substructure(&r.molecule, qm))
                 })
                 .collect();
 
