@@ -42,6 +42,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.2.0" date="2026-12-11">
+      <description>
+        <p>Feature release adding pure-Rust offline SMILES substructure search with canvas highlighting and Virtual Screening filtering, non-blocking async native OS file dialogs, crash-safe debounced autosave recovery, non-molecule canvas object selection/Delete/nudge/double-click inspect, Green Chemistry metrics (Atom Economy, RME, E-Factor) in the Stoichiometry Grid, and 1-click copyable IUPAC InChIKeys across GUI and CLI.</p>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-12-11">
       <description>
         <p>Comprehensive quality, chemistry, format, and GUI interactability release: full modal backdrops and Escape/Enter keyboard navigation across all 42 dialogs, canvas dragging and sweep-erasing for all non-molecule objects, full DarkChrome/DarkSlide readability across all toolbars/palettes/studios, scrollable constrained floating windows, 3D viewer and FT-IR/quantum runner polish, major cheminformatics/IUPAC/NMR/MedChem/18e- accuracy fixes, and hardened CDX/CDXML/InChI/PNG/PDF/SVG/JCAMP/PDB/MCP interchange (241 passing tests).</p>

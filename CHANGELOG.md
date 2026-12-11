@@ -2,6 +2,20 @@
 
 All notable changes to **ChiralCraft** are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- **Offline Substructure Search & Canvas Highlighting**: Added a pure-Rust bounded subgraph isomorphism matcher (`find_substructure_matches` / `has_substructure`) with aromatic/Kekulized equivalence and wildcard support, wired into `Search > Find Substructure (SMILES)...`, Command Palette `:substruct <SMILES>`, emerald canvas atom halos, and Virtual Screening library filtering.
+- **Non-Blocking Async Native OS File Dialogs**: Moved all GUI native Open/Save/Export file pickers (`PendingFileDialog`) onto background threads with instant `egui` repaint wakeups, eliminating UI-thread freezes while browsing files on Linux, macOS, and Windows.
+- **Crash-Safe Debounced Autosave Recovery**: Automatically writes atomic lossless `.cdxml` recovery snapshots for dirty tabs every 15 seconds (`~/.config/chiralcraft/autosave/`), cleans them up on normal save/close/exit, and presents a non-blocking `Restore All` / `Dismiss` banner on next launch if unsaved work is recovered.
+- **Non-Molecule Canvas Selection & Editing**: Clicking arrows, curves, graphics, tables, TLC plates, energy profiles, or gel plates with `Marquee`/`Lasso` highlights them with a cyan selection frame, enabling `Delete`/`Backspace` (with Undo), arrow-key nudging, `Escape` deselection, and double-click inspection (`Object Inspector` / `Energy Profile`).
+- **Green Chemistry Metrics in Stoichiometry Grid**: Added live **% Atom Economy**, **% Reaction Mass Efficiency (RME)**, and **E-Factor** calculations with an interactive `Yield %` control.
+- **Copyable IUPAC InChIKey Across GUI & CLI**: Surfaced the 27-character IUPAC InChIKey with 1-click copy in the Right Studio Dock `Props` tab, floating `Analysis` palette, and `chiralcraft analyze` CLI output.
+
+### Changed
+- **Automated Release Notes & Node 24 Actions**: Updated `.github/workflows/release.yml` to extract versioned release notes directly from `CHANGELOG.md` and upgraded CI/Release workflows to `actions/checkout@v6`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8`.
+- **Documentation Sync**: Updated `README.md` and `docs/ARCHITECTURE.md` to reflect the current 518 curated nicknames, 43 dialogs, and 246 workspace tests.
+
 ## [1.1.2] - 2026-12-11
 
 ### Fixed
