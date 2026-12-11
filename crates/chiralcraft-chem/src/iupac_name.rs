@@ -590,6 +590,27 @@ pub fn molecule_to_name(mol: &ChemMolecule, smiles: &str, dict: &NameDictionary)
     if net_charge != 0 || mol.atoms.iter().any(|a| a.radical != 0) {
         return format!("Compound ({formula})");
     }
+    // Disconnected multi-component mixtures (e.g., benzene + ethanol, ethane + ethanol) cannot
+    // be named by the single-component structural namers below.
+    let heavy_atoms: Vec<usize> = (0..mol.atoms.len())
+        .filter(|&i| !matches!(mol.atoms[i].z, 1 | 225 | 226))
+        .collect();
+    if heavy_atoms.len() > 1 {
+        let mut visited = vec![false; mol.atoms.len()];
+        let mut stack = vec![heavy_atoms[0]];
+        visited[heavy_atoms[0]] = true;
+        while let Some(u) = stack.pop() {
+            for &(nb, _) in &mol.neighbors(u) {
+                if nb < mol.atoms.len() && !visited[nb] {
+                    visited[nb] = true;
+                    stack.push(nb);
+                }
+            }
+        }
+        if heavy_atoms.iter().any(|&i| !visited[i]) {
+            return format!("Compound ({formula})");
+        }
+    }
     let arom = CcAromaticityInfo::perceive(mol);
     let val = CcVal::compute(mol);
     let heavy_n = mol.atoms.iter().filter(|a| a.z != 1).count();
@@ -2590,5 +2611,43 @@ mod tests {
             (2, "fluoro".to_string()),
         ];
         assert_eq!(format_substituents(&subs4), "1,1,2,2-tetrafluoro");
+    }
+
+    #[test]
+    fn test_disconnected_molecules_return_formula_fallback() {
+        let dict = NameDictionary::with_builtins();
+        // Benzene + ethanol (c1ccccc1.CCO)
+        let benz_etoh = mol_from(
+            &[6, 6, 6, 6, 6, 6, 6, 6, 8],
+            &[
+                (0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1),
+                (6, 7, 1), (7, 8, 1),
+            ],
+        );
+        let n1 = molecule_to_name(&benz_etoh, "", &dict);
+        assert!(is_fallback_chemical_name(&n1), "disconnected benzene+ethanol must fall back, got {n1}");
+        assert_eq!(n1, "Compound (C8H12O)");
+
+        // Pyridine + ethanol (c1ccncc1.CCO)
+        let pyr_etoh = mol_from(
+            &[6, 6, 7, 6, 6, 6, 6, 6, 8],
+            &[
+                (0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 2), (5, 0, 1),
+                (6, 7, 1), (7, 8, 1),
+            ],
+        );
+        let n2 = molecule_to_name(&pyr_etoh, "", &dict);
+        assert!(is_fallback_chemical_name(&n2), "disconnected pyridine+ethanol must fall back, got {n2}");
+        assert_eq!(n2, "Compound (C7H11NO)");
+
+        // Ethane + ethanol (CC.CCO)
+        let eth_etoh = mol_from(&[6, 6, 6, 6, 8], &[(0, 1, 1), (2, 3, 1), (3, 4, 1)]);
+        let n3 = molecule_to_name(&eth_etoh, "", &dict);
+        assert!(is_fallback_chemical_name(&n3), "disconnected ethane+ethanol must fall back, got {n3}");
+        assert_eq!(n3, "Compound (C4H12O)");
+
+        // Connected single-component molecules still keep their IUPAC names
+        let etoh = mol_from(&[6, 6, 8], &[(0, 1, 1), (1, 2, 1)]);
+        assert_eq!(molecule_to_name(&etoh, "", &dict), "ethanol");
     }
 }

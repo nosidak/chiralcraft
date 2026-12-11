@@ -19,7 +19,6 @@ use chiralcraft_formats::{molfile_to_molecule, molfile_v3000_to_molecule, smiles
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::chem_ops::cpk_element_color;
-use crate::palettes::CD_WINDOW_BG;
 
 // ============================================================================
 // 1. Minimal Zero-Dependency JSON Parser
@@ -1580,8 +1579,8 @@ pub fn show_chem_db_window(
         .open(open)
         .default_width(740.0)
         .default_height(470.0)
+        .constrain_to(ctx.available_rect())
         .resizable(true)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
         .show(ctx, |ui| {
             // Row 1: Source + Mode + Similarity Slider
             ui.horizontal_wrapped(|ui| {
@@ -1602,14 +1601,14 @@ pub fn show_chem_db_window(
             });
 
             // Row 2: Search input + buttons
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Query:");
                 let resp = ui.add_sized(
                     [310.0, 22.0],
                     egui::TextEdit::singleline(&mut state.query)
                         .hint_text("e.g. aspirin, ibuprofen, 50-78-2, CID 2244, CHEMBL25, C9H8O4"),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !state.searching {
                     trigger_search = true;
                 }
                 if ui
@@ -1639,7 +1638,7 @@ pub fn show_chem_db_window(
                 if state.searching {
                     ui.spinner();
                 }
-                ui.label(RichText::new(&state.status).small().color(Color32::from_gray(60)));
+                ui.label(RichText::new(&state.status).small().color(ui.visuals().weak_text_color()));
             });
             ui.separator();
 
@@ -1663,18 +1662,38 @@ pub fn show_chem_db_window(
                                 ui.strong("MW");
                                 ui.end_row();
 
+                                let dark_ui = ui.visuals().dark_mode;
                                 for (idx, h) in state.hits.iter().enumerate() {
                                     let is_sel = state.selected_idx == Some(idx);
                                     let badge_col = match h.source {
-                                        DbSource::PubChem => Color32::from_rgb(20, 90, 165),
-                                        DbSource::ChEMBL => Color32::from_rgb(0, 120, 105),
+                                        DbSource::PubChem => {
+                                            if dark_ui {
+                                                Color32::from_rgb(100, 175, 250)
+                                            } else {
+                                                Color32::from_rgb(20, 90, 165)
+                                            }
+                                        }
+                                        DbSource::ChEMBL => {
+                                            if dark_ui {
+                                                Color32::from_rgb(65, 205, 185)
+                                            } else {
+                                                Color32::from_rgb(0, 120, 105)
+                                            }
+                                        }
                                     };
                                     ui.label(RichText::new(h.source.label()).small().color(badge_col));
-                                    if ui.selectable_label(is_sel, &h.id).clicked() {
+                                    let id_resp = ui.selectable_label(is_sel, &h.id);
+                                    if id_resp.clicked() {
                                         state.selected_idx = Some(idx);
                                         if h.source == DbSource::PubChem && h.molfile.is_none() {
                                             need_sdf_for = Some(idx);
                                         }
+                                    }
+                                    if id_resp.double_clicked() {
+                                        act = ChemDbAction::ImportHit {
+                                            hit: h.clone(),
+                                            with_caption: false,
+                                        };
                                     }
                                     let short_name: String = h.name.chars().take(24).collect();
                                     let name_resp = ui
@@ -1704,9 +1723,9 @@ pub fn show_chem_db_window(
                 if let Some(sel) = state.selected_idx.and_then(|i| state.hits.get(i)) {
                     ui.horizontal(|ui| {
                         ui.strong(&sel.name);
-                        ui.label(RichText::new(format!("({})", sel.id)).small().color(Color32::DARK_GRAY));
+                        ui.label(RichText::new(format!("({})", sel.id)).small().color(ui.visuals().weak_text_color()));
                     });
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(330.0, 168.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(120.0), 168.0), Sense::hover());
                     if let Some(ref pmol) = sel.preview_mol {
                         paint_molecule_preview(ui.painter(), rect, pmol);
                     } else {
@@ -1748,8 +1767,13 @@ pub fn show_chem_db_window(
                                     .first_approval
                                     .map(|y| format!(" (First Approved: {y})"))
                                     .unwrap_or_default();
+                                let phase_col = if ui.visuals().dark_mode {
+                                    Color32::from_rgb(75, 210, 160)
+                                } else {
+                                    Color32::from_rgb(0, 110, 80)
+                                };
                                 ui.colored_label(
-                                    Color32::from_rgb(0, 110, 80),
+                                    phase_col,
                                     format!("Clinical Phase: {ph}{yr}"),
                                 );
                             }
@@ -1780,7 +1804,7 @@ pub fn show_chem_db_window(
                     ui.centered_and_justified(|ui| {
                         ui.label(
                             RichText::new("Select a search hit to preview its 2D structure and properties.\nDouble-click any row to import directly onto the canvas.")
-                                .color(Color32::DARK_GRAY),
+                                .color(ui.visuals().weak_text_color()),
                         );
                     });
                 }

@@ -2773,8 +2773,46 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
 }
 
 pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
-    let formula = mol.compute_formula_properties().get_formula();
     let val = CcVal::compute(mol);
+    // Isotope-neutral Hill formula for the InChI main layer: fold D/T into H and ignore isotope labels.
+    let mut elem_counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for (i, atom) in mol.atoms.iter().enumerate() {
+        let sym = match atom.z {
+            1 | 225 | 226 => Some("H"),
+            z if (2..=118).contains(&z) => get_element(z).map(|e| e.symbol),
+            _ => None,
+        };
+        if let Some(s) = sym {
+            *elem_counts.entry(s).or_insert(0) += 1;
+        }
+        let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize;
+        if imp_h > 0 {
+            *elem_counts.entry("H").or_insert(0) += imp_h;
+        }
+    }
+    let mut formula = String::new();
+    let has_c = elem_counts.contains_key("C");
+    let push_elem = |out: &mut String, sym: &str, cnt: usize| {
+        out.push_str(sym);
+        if cnt > 1 {
+            out.push_str(&cnt.to_string());
+        }
+    };
+    if let Some(&c_cnt) = elem_counts.get("C") {
+        push_elem(&mut formula, "C", c_cnt);
+    }
+    if has_c {
+        if let Some(&h_cnt) = elem_counts.get("H") {
+            push_elem(&mut formula, "H", h_cnt);
+        }
+    }
+    for (&sym, &cnt) in &elem_counts {
+        if sym == "C" || (has_c && sym == "H") {
+            continue;
+        }
+        push_elem(&mut formula, sym, cnt);
+    }
     // Hill-ordered heavy atoms (C first, then alphabetical by symbol, then degree); exclude H/D/T.
     let mut heavy: Vec<usize> = (0..mol.atoms.len())
         .filter(|&i| {
@@ -2986,6 +3024,58 @@ mod tests {
         assert_eq!(symbol_to_z("D"), 225);
         assert_eq!(symbol_to_z("T"), 226);
         assert_eq!(symbol_to_z("*"), 0);
+    }
+
+    #[test]
+    fn test_molecule_to_inchi_isotope_neutral_formula() {
+        // [13CH4] -> isotope-neutral main layer InChI=1S/CH4/h1H4, sharing block 1 with CH4
+        let mut c13h4 = ChemMolecule::default();
+        let mut c13 = mk_atom(1, 6, 0.0, 0.0);
+        c13.isotope = 13;
+        c13h4.atoms.push(c13);
+        let mut ch4 = ChemMolecule::default();
+        ch4.atoms.push(mk_atom(1, 6, 0.0, 0.0));
+        let inchi_c13 = molecule_to_inchi(&c13h4);
+        let inchi_ch4 = molecule_to_inchi(&ch4);
+        assert_eq!(inchi_c13, "InChI=1S/CH4/h1H4");
+        assert_eq!(inchi_ch4, "InChI=1S/CH4/h1H4");
+        assert_eq!(
+            inchi_to_inchikey(&inchi_c13).split('-').next(),
+            inchi_to_inchikey(&inchi_ch4).split('-').next()
+        );
+
+        // D2O (both pseudo-atom z=225 and explicit H isotope=2) -> InChI=1S/H2O/h1H2
+        let mut d2o = ChemMolecule::default();
+        d2o.atoms.push(mk_atom(1, 8, 0.0, 0.0));
+        d2o.atoms.push(mk_atom(2, 225, 14.0, 0.0));
+        d2o.atoms.push(mk_atom(3, 225, -14.0, 0.0));
+        d2o.bonds.push(mk_bond(1, 0, 1, 1));
+        d2o.bonds.push(mk_bond(2, 0, 2, 1));
+
+        let mut h2o_iso = ChemMolecule::default();
+        h2o_iso.atoms.push(mk_atom(1, 8, 0.0, 0.0));
+        let mut d1 = mk_atom(2, 1, 14.0, 0.0);
+        d1.isotope = 2;
+        let mut d2 = mk_atom(3, 1, -14.0, 0.0);
+        d2.isotope = 2;
+        h2o_iso.atoms.push(d1);
+        h2o_iso.atoms.push(d2);
+        h2o_iso.bonds.push(mk_bond(1, 0, 1, 1));
+        h2o_iso.bonds.push(mk_bond(2, 0, 2, 1));
+
+        let mut h2o = ChemMolecule::default();
+        h2o.atoms.push(mk_atom(1, 8, 0.0, 0.0));
+
+        let inchi_d2o = molecule_to_inchi(&d2o);
+        let inchi_h2o_iso = molecule_to_inchi(&h2o_iso);
+        let inchi_h2o = molecule_to_inchi(&h2o);
+        assert_eq!(inchi_d2o, "InChI=1S/H2O/h1H2");
+        assert_eq!(inchi_h2o_iso, "InChI=1S/H2O/h1H2");
+        assert_eq!(inchi_h2o, "InChI=1S/H2O/h1H2");
+        assert_eq!(
+            inchi_to_inchikey(&inchi_d2o).split('-').next(),
+            inchi_to_inchikey(&inchi_h2o).split('-').next()
+        );
     }
 
     fn forged_png_with_ihdr(width: u32, height: u32) -> Vec<u8> {

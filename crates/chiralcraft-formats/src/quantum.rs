@@ -12,7 +12,7 @@ use std::path::Path;
 
 use chiralcraft_chem::{
     get_element, get_element_by_symbol, prepare_molecule_for_quantum, total_formal_charge,
-    BondDisplay, ChemAtom, ChemMolecule, IrBand, IrPrediction, IrSpectrumSource,
+    BondDisplay, CcVal, ChemAtom, ChemMolecule, IrBand, IrPrediction, IrSpectrumSource,
 };
 
 const PT_PER_ANG: f64 = 14.40 / 1.50;
@@ -69,6 +69,14 @@ impl Default for QuantumJobSpec {
     }
 }
 
+#[inline]
+fn eff_z(z: i32) -> i32 {
+    match z {
+        225 | 226 => 1,
+        z => z.max(0),
+    }
+}
+
 fn molecule_angstrom_coords_prepared(
     mol: &ChemMolecule,
     spec: &QuantumJobSpec,
@@ -87,11 +95,7 @@ fn molecule_angstrom_coords_prepared(
         .atoms
         .iter()
         .map(|a| {
-            let eff_z = match a.z {
-                225 | 226 => 1,
-                z => z.max(0),
-            };
-            sum_z += eff_z;
+            sum_z += eff_z(a.z);
             let sym = match a.z {
                 225 | 226 => "H",
                 z => get_element(z).map(|e| e.symbol).unwrap_or("C"),
@@ -168,6 +172,26 @@ fn resolve_multiplicity(n_elec: i32, requested: u32) -> u32 {
     } else {
         2
     }
+}
+
+/// Resolves a parity-valid spin multiplicity (`2S + 1`) for `mol` at `charge`, matching
+/// `molecule_angstrom_coords_prepared` (`D`/`T` mapped to `Z = 1`). When `mol` already carries
+/// explicit hydrogens (such as `prepare_molecule_for_quantum` output), counts the explicit atoms
+/// directly; for skeletal heavy-atom-only drawings, also includes `CcVal::compute(mol)` implicit H.
+pub fn resolve_molecule_multiplicity(
+    mol: &ChemMolecule,
+    charge: i32,
+    requested_multiplicity: u32,
+) -> u32 {
+    let has_explicit_h = mol.atoms.iter().any(|a| matches!(a.z, 1 | 225 | 226));
+    let mut sum_z: i32 = mol.atoms.iter().map(|a| eff_z(a.z)).sum();
+    if !has_explicit_h {
+        let val = CcVal::compute(mol);
+        for i in 0..mol.atoms.len() {
+            sum_z += i32::from(val.implicit_h(i));
+        }
+    }
+    resolve_multiplicity(sum_z - charge, requested_multiplicity)
 }
 
 /// Case-insensitive element symbol lookup supporting isotopes (`D` => 225, `T` => 226) and atom labels like `C1`.
@@ -1941,5 +1965,41 @@ VIBRATIONAL FREQUENCIES
         let mgrep = parse_quantum_output(multi_gauss).expect("multi-hessian gauss");
         assert_eq!(mgrep.ir_modes.len(), 1);
         assert!((mgrep.ir_modes[0].wavenumber_cm1 - 1635.42).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_resolve_molecule_multiplicity_matches_prepared_export() {
+        // D/T water (10 electrons): requested mult=2 must adjust to 1
+        let mut dto = ChemMolecule::new();
+        dto.add_atom(ChemAtom::new(1, 8));
+        dto.add_atom(ChemAtom::new(2, 225));
+        dto.add_atom(ChemAtom::new(3, 226));
+        assert_eq!(resolve_molecule_multiplicity(&dto, 0, 2), 1);
+
+        // Explicit-H CH3 radical (9 electrons): requested mult=1 must adjust to 2
+        let mut ch3 = ChemMolecule::new();
+        ch3.add_atom(ChemAtom::new(1, 6));
+        ch3.add_atom(ChemAtom::new(2, 1));
+        ch3.add_atom(ChemAtom::new(3, 1));
+        ch3.add_atom(ChemAtom::new(4, 1));
+        assert_eq!(resolve_molecule_multiplicity(&ch3, 0, 1), 2);
+        // CH3+ cation (8 electrons): requested mult=1 stays 1
+        assert_eq!(resolve_molecule_multiplicity(&ch3, 1, 1), 1);
+
+        // Skeletal NH3 (7 + 3 implicit H = 10 electrons) and prepared NH3 both resolve to 1
+        let mut nh3 = ChemMolecule::new();
+        nh3.add_atom(ChemAtom::new(1, 7));
+        assert_eq!(resolve_molecule_multiplicity(&nh3, 0, 1), 1);
+        let prep_nh3 = prepare_molecule_for_quantum(&nh3, true, false);
+        assert_eq!(resolve_molecule_multiplicity(&prep_nh3.molecule, 0, 1), 1);
+
+        // Skeletal [CH3] radical (6 + 3 implicit H = 9 electrons) and its prepared explicit-H form
+        let mut skel_ch3 = ChemMolecule::new();
+        let mut c = ChemAtom::new(1, 6);
+        c.explicit_num_hydrogens = Some(3);
+        skel_ch3.add_atom(c);
+        assert_eq!(resolve_molecule_multiplicity(&skel_ch3, 0, 1), 2);
+        let prep_ch3 = prepare_molecule_for_quantum(&skel_ch3, true, false);
+        assert_eq!(resolve_molecule_multiplicity(&prep_ch3.molecule, 0, 1), 2);
     }
 }

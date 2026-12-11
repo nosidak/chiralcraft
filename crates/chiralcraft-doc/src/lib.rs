@@ -3269,7 +3269,14 @@ pub fn rescale_angstrom_molecules(mols: &mut [ChemMolecule], bond_length_pt: f64
             .iter()
             .filter_map(|b| {
                 let (a1, a2) = (m.atoms.get(b.begin_atom)?, m.atoms.get(b.end_atom)?);
-                let d = (a2.x - a1.x).hypot(a2.y - a1.y);
+                let d = if m.has_3d_coords {
+                    ((a2.x - a1.x).powi(2)
+                        + (a2.y - a1.y).powi(2)
+                        + (a2.z_coord - a1.z_coord).powi(2))
+                    .sqrt()
+                } else {
+                    (a2.x - a1.x).hypot(a2.y - a1.y)
+                };
                 (d > 1e-4).then_some(d)
             })
             .collect();
@@ -3281,7 +3288,11 @@ pub fn rescale_angstrom_molecules(mols: &mut [ChemMolecule], bond_length_pt: f64
         if median >= 4.0 {
             continue;
         }
-        let k = bond_length_pt / median;
+        let k = if m.has_3d_coords {
+            bond_length_pt / 1.50
+        } else {
+            bond_length_pt / median
+        };
         let n = m.atoms.len() as f64;
         let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / n;
         let cy = m.atoms.iter().map(|a| a.y).sum::<f64>() / n;
@@ -7310,5 +7321,56 @@ mod tests {
         m.add_bond(3, 0, 1, 1, BondDisplay::Solid);
         assert_eq!(hit_test_atom(&m, 0.0, 0.0, 5.0), None);
         assert_eq!(hit_test_bond(&m, 7.2, 0.0, 5.0), None);
+    }
+
+    #[test]
+    fn test_rescale_angstrom_molecules_z_aligned_3d() {
+        // Pure Z-aligned CO2 in Angstroms (C=O = 1.16 A, zero XY displacement)
+        let mut co2 = ChemMolecule::new();
+        co2.has_3d_coords = true;
+        let mut o1 = ChemAtom::new(1, 8);
+        o1.z_coord = -1.16;
+        let c = ChemAtom::new(2, 6);
+        let mut o2 = ChemAtom::new(3, 8);
+        o2.z_coord = 1.16;
+        co2.add_atom(o1);
+        co2.add_atom(c);
+        co2.add_atom(o2);
+        co2.add_bond(10, 0, 1, 2, BondDisplay::Solid);
+        co2.add_bond(11, 1, 2, 2, BondDisplay::Solid);
+
+        // Nearly Z-aligned bond (tiny XY projection, true 3D length 1.50 A) must not blow up
+        let mut tilted = ChemMolecule::new();
+        tilted.has_3d_coords = true;
+        let a0 = ChemAtom::new(1, 6);
+        let mut a1 = ChemAtom::new(2, 6);
+        a1.x = 0.05;
+        a1.z_coord = (1.50_f64.powi(2) - 0.05_f64.powi(2)).sqrt();
+        tilted.add_atom(a0);
+        tilted.add_atom(a1);
+        tilted.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+
+        // Already-in-pt Z-aligned 3D molecule must be left untouched
+        let mut already_pt = ChemMolecule::new();
+        already_pt.has_3d_coords = true;
+        let p0 = ChemAtom::new(1, 6);
+        let mut p1 = ChemAtom::new(2, 6);
+        p1.z_coord = 14.40;
+        already_pt.add_atom(p0);
+        already_pt.add_atom(p1);
+        already_pt.add_bond(10, 0, 1, 1, BondDisplay::Solid);
+
+        let mut mols = vec![co2, tilted, already_pt];
+        rescale_angstrom_molecules(&mut mols, 14.40);
+
+        let scale = 14.40 / 1.50;
+        assert!((mols[0].atoms[0].z_coord + 1.16 * scale).abs() < 1e-6);
+        assert!((mols[0].atoms[2].z_coord - 1.16 * scale).abs() < 1e-6);
+        let d_tilted = ((mols[1].atoms[1].x - mols[1].atoms[0].x).powi(2)
+            + (mols[1].atoms[1].y - mols[1].atoms[0].y).powi(2)
+            + (mols[1].atoms[1].z_coord - mols[1].atoms[0].z_coord).powi(2))
+        .sqrt();
+        assert!((d_tilted - 14.40).abs() < 1e-6, "expected 14.40 pt, got {d_tilted}");
+        assert!((mols[2].atoms[1].z_coord - 14.40).abs() < 1e-6);
     }
 }

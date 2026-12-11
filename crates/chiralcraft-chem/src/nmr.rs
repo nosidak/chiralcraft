@@ -553,7 +553,14 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
             mol.neighbors(u)
                 .into_iter()
                 .filter(|&(nb, _)| mol.atoms[nb].z > 1)
-                .map(|(nb, bi)| (nb, mol.bonds[bi].order))
+                .map(|(nb, bi)| {
+                    let ord = if arom.is_bond_aromatic(bi) {
+                        6
+                    } else {
+                        mol.bonds[bi].order
+                    };
+                    (nb, ord)
+                })
                 .collect()
         })
         .collect();
@@ -1056,5 +1063,62 @@ mod tests {
         dce.add_bond(12, 2, 3, 1, BondDisplay::Solid);
         let h_dce = predict_1h_nmr(&dce);
         assert!(h_dce.peaks.iter().all(|p| p.multiplicity == "s"));
+    }
+
+    #[test]
+    fn test_nmr_kekulized_naphthalene_and_phenanthrene_symmetry() {
+        let build = |n_c: usize, bonds: &[(usize, usize, i32)]| {
+            let mut m = ChemMolecule::new();
+            for i in 0..n_c {
+                m.add_atom(ChemAtom::new((i + 1) as u32, 6));
+            }
+            for (bi, &(a, b, o)) in bonds.iter().enumerate() {
+                m.add_bond((bi + 1) as u32, a, b, o, BondDisplay::Solid);
+            }
+            m
+        };
+
+        // Naphthalene (asymmetric Kekule form: central bond 4-5 single, ring 1 & ring 2 differently Kekulized)
+        let naph_kek = build(
+            10,
+            &[
+                (0, 1, 1), (1, 2, 2), (2, 3, 1), (3, 4, 2), (4, 5, 1), (5, 0, 2),
+                (5, 6, 1), (6, 7, 2), (7, 8, 1), (8, 9, 2), (9, 4, 1),
+            ],
+        );
+        // Same naphthalene with explicit aromatic bond order 6
+        let naph_arom = build(
+            10,
+            &[
+                (0, 1, 6), (1, 2, 6), (2, 3, 6), (3, 4, 6), (4, 5, 6), (5, 0, 6),
+                (5, 6, 6), (6, 7, 6), (7, 8, 6), (8, 9, 6), (9, 4, 6),
+            ],
+        );
+        let h_kek = predict_1h_nmr(&naph_kek);
+        let h_arom = predict_1h_nmr(&naph_arom);
+        assert_eq!(h_kek.peaks.len(), 8);
+        assert_eq!(h_kek.report_text, h_arom.report_text);
+        // All four beta-CH carbons (1, 2, 7, 8) collapse pairwise with their equivalent beta neighbor
+        // and split only with their adjacent alpha-CH -> doublet "d".
+        for &beta in &[1usize, 2, 7, 8] {
+            let p = h_kek.peaks.iter().find(|p| p.atom_idx == beta).unwrap();
+            assert_eq!(p.multiplicity, "d", "naphthalene beta-CH {beta} expected d, got {}", p.multiplicity);
+        }
+
+        // Phenanthrene with opposite Kekule forms on the two outer rings:
+        // central C9=C10 protons (atoms 6 and 7) are chemically equivalent and must collapse to "s".
+        let phen_asym = build(
+            14,
+            &[
+                (0, 1, 1), (1, 2, 2), (2, 3, 1), (3, 4, 2), (4, 5, 1), (5, 0, 2),
+                (5, 6, 1), (6, 7, 2), (7, 8, 1), (8, 9, 2), (9, 4, 1),
+                (8, 10, 1), (10, 11, 2), (11, 12, 1), (12, 13, 2), (13, 9, 1),
+            ],
+        );
+        let h_phen = predict_1h_nmr(&phen_asym);
+        for &c9_10 in &[6usize, 7] {
+            let p = h_phen.peaks.iter().find(|p| p.atom_idx == c9_10).unwrap();
+            assert_eq!(p.multiplicity, "s", "phenanthrene C9/C10 atom {c9_10} must collapse to s, got {}", p.multiplicity);
+        }
     }
 }

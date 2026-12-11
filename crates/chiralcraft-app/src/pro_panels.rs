@@ -14,8 +14,6 @@ use chiralcraft_doc::{
 use chiralcraft_formats::{JcampSpectrum, MonomerLibrary, PolymerKind};
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 
-use crate::palettes::CD_WINDOW_BG;
-
 #[derive(Debug, Clone)]
 pub enum ProPanelAction {
     None,
@@ -64,10 +62,9 @@ pub fn show_nmr_window(
         .default_width(540.0)
         .default_height(360.0)
         .constrain_to(ctx.available_rect())
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
         .show(ctx, |ui| {
             // 1. Reversed-axis IUPAC NMR spectrum plot (max_ppm on LEFT -> 0 ppm on RIGHT!)
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(515.0, 155.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(260.0), 155.0), Sense::click());
             let p = ui.painter();
             p.rect_filled(rect, 2.0, Color32::WHITE);
             p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(140)), egui::StrokeKind::Inside);
@@ -78,6 +75,28 @@ pub fn show_nmr_window(
                 let frac = ((max_ppm - ppm) / (max_ppm - min_ppm)).clamp(0.0, 1.0) as f32;
                 plot.min.x + frac * plot.width()
             };
+
+            if resp.clicked() {
+                if let Some(cpos) = resp.interact_pointer_pos() {
+                    if plot.contains(cpos) {
+                        let nearest = pred
+                            .peaks
+                            .iter()
+                            .filter_map(|pk| {
+                                if pk.shift_ppm < min_ppm || pk.shift_ppm > max_ppm {
+                                    return None;
+                                }
+                                let dx = (ppm_to_x(pk.shift_ppm) - cpos.x).abs();
+                                (dx <= 18.0).then_some((pk.atom_idx, dx))
+                            })
+                            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                        if let Some((ai, _)) = nearest {
+                            *selected_atom = Some(ai);
+                            act = ProPanelAction::HighlightAtom(*selected_atom);
+                        }
+                    }
+                }
+            }
 
             // Baseline + ticks
             p.line_segment([Pos2::new(plot.min.x, base_y), Pos2::new(plot.max.x, base_y)], Stroke::new(1.0_f32, Color32::BLACK));
@@ -132,7 +151,7 @@ pub fn show_nmr_window(
             }
 
             ui.add_space(4.0);
-            ui.label(RichText::new("Click any peak row to highlight its assigned atom on the canvas:").small());
+            ui.label(RichText::new("Click any peak in the plot or table row to highlight its assigned atom on the canvas:").small());
             egui::ScrollArea::vertical().max_height(125.0).show(ui, |ui| {
                 egui::Grid::new("nmr_peak_table").striped(true).num_columns(5).spacing([12.0, 2.0]).show(ui, |ui| {
                     ui.strong("Atom #");
@@ -171,7 +190,7 @@ pub fn show_nmr_window(
                     act = ProPanelAction::ClearNmrAssignment;
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("JCAMP-DX (.jdx):");
                 ui.add(egui::TextEdit::singleline(jcamp_path_buf).desired_width(175.0).hint_text("experimental.jdx"));
                 if ui.button("Browse...").clicked() {
@@ -231,7 +250,7 @@ pub fn show_helm_monomer_window(
     egui::Window::new("HELM Monomers")
         .open(open)
         .default_width(305.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(kind, PolymerKind::Peptide, "PEPTIDE");
@@ -240,7 +259,7 @@ pub fn show_helm_monomer_window(
             });
             ui.horizontal(|ui| {
                 ui.label("Seq:");
-                ui.text_edit_singleline(seq_buf);
+                ui.add(egui::TextEdit::singleline(seq_buf).desired_width(175.0));
                 if ui.button("Build").clicked() && !seq_buf.trim().is_empty() {
                     act = ProPanelAction::InsertBiopolymer {
                         seq: seq_buf.clone(),
@@ -287,7 +306,7 @@ pub fn show_helm_monomer_window(
 pub fn show_structure_toolbar(ctx: &egui::Context) -> ProPanelAction {
     let mut act = ProPanelAction::None;
     egui::TopBottomPanel::top("structure_toolbar")
-        .frame(egui::Frame::side_top_panel(&ctx.style()).fill(CD_WINDOW_BG).inner_margin(egui::Margin::symmetric(6, 2)))
+        .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 2)))
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (lbl, cmd, tip) in [
@@ -321,7 +340,7 @@ pub fn show_biographics_toolbar(ctx: &egui::Context, open: &mut bool) -> ProPane
         .open(open)
         .resizable(false)
         .collapsible(false)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (lbl, lib_name) in [
@@ -363,7 +382,7 @@ pub fn show_ring_fill_toolbar(ctx: &egui::Context, open: &mut bool) -> ProPanelA
         .open(open)
         .resizable(false)
         .collapsible(false)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             ui.label(RichText::new("Ring Fill Color:").small().strong());
             ui.horizontal(|ui| {
@@ -409,7 +428,7 @@ pub fn show_stoichiometry_window(
     egui::Window::new("Stoichiometry Grid")
         .open(open)
         .default_width(590.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Limiting Scale (mmol):");
@@ -426,29 +445,31 @@ pub fn show_stoichiometry_window(
             if rows.is_empty() {
                 ui.label("Draw reactants and products (separated by a reaction arrow) to populate the stoichiometry table.");
             } else {
-                egui::Grid::new("stoich_grid").striped(true).num_columns(8).spacing([8.0, 3.0]).show(ui, |ui| {
-                    for h in ["Compound", "Role", "Formula", "MW", "Eq.", "mmol", "Mass (mg)", "Yield (%)"] {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
-                    for r in rows.iter_mut() {
-                        ui.label(&r.label);
-                        ui.label(&r.role);
-                        ui.label(&r.formula);
-                        ui.label(format!("{:.2}", r.mw));
-                        let mut changed = ui.add(egui::DragValue::new(&mut r.equivalents).speed(0.05).range(0.01..=100.0)).changed();
-                        ui.label(format!("{:.3}", r.mmol));
-                        ui.label(format!("{:.1}", r.mass_mg));
-                        if r.role == "Product" {
-                            changed |= ui.add(egui::DragValue::new(&mut r.yield_pct).speed(1.0).range(0.0..=100.0)).changed();
-                        } else {
-                            ui.label("—");
-                        }
-                        if changed {
-                            r.recalculate(*base_mmol);
+                egui::ScrollArea::both().id_salt("stoich_grid_scroll").max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("stoich_grid").striped(true).num_columns(8).spacing([8.0, 3.0]).show(ui, |ui| {
+                        for h in ["Compound", "Role", "Formula", "MW", "Eq.", "mmol", "Mass (mg)", "Yield (%)"] {
+                            ui.strong(h);
                         }
                         ui.end_row();
-                    }
+                        for r in rows.iter_mut() {
+                            ui.label(&r.label);
+                            ui.label(&r.role);
+                            ui.label(&r.formula);
+                            ui.label(format!("{:.2}", r.mw));
+                            let mut changed = ui.add(egui::DragValue::new(&mut r.equivalents).speed(0.05).range(0.01..=100.0)).changed();
+                            ui.label(format!("{:.3}", r.mmol));
+                            ui.label(format!("{:.1}", r.mass_mg));
+                            if r.role == "Product" {
+                                changed |= ui.add(egui::DragValue::new(&mut r.yield_pct).speed(1.0).range(0.0..=100.0)).changed();
+                            } else {
+                                ui.label("—");
+                            }
+                            if changed {
+                                r.recalculate(*base_mmol);
+                            }
+                            ui.end_row();
+                        }
+                    });
                 });
             }
             ui.separator();
@@ -483,6 +504,7 @@ pub fn show_object_inspector_window(
         .constrain_to(ctx.available_rect())
         .resizable(true)
         .show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("obj_insp_scroll").show(ui, |ui| {
             egui::CollapsingHeader::new("Rendering & 3D Depth")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -652,21 +674,24 @@ pub fn show_object_inspector_window(
                                     modified = true;
                                 }
                             });
-                            egui::Grid::new(format!("tbl_edit_{ti}")).spacing([4.0, 3.0]).show(ui, |ui| {
-                                for r in 0..tbl.rows {
-                                    for c in 0..tbl.cols {
-                                        if let Some(cell) = tbl.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
-                                            if ui.add(egui::TextEdit::singleline(cell).desired_width(68.0)).changed() {
-                                                modified = true;
+                            egui::ScrollArea::horizontal().id_salt(format!("tbl_hscroll_{ti}")).show(ui, |ui| {
+                                egui::Grid::new(format!("tbl_edit_{ti}")).spacing([4.0, 3.0]).show(ui, |ui| {
+                                    for r in 0..tbl.rows {
+                                        for c in 0..tbl.cols {
+                                            if let Some(cell) = tbl.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
+                                                if ui.add(egui::TextEdit::singleline(cell).desired_width(68.0)).changed() {
+                                                    modified = true;
+                                                }
                                             }
                                         }
+                                        ui.end_row();
                                     }
-                                    ui.end_row();
-                                }
+                                });
                             });
                         });
                     }
                 });
+            });
         });
     modified
 }

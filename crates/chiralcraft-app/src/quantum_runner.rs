@@ -19,8 +19,8 @@ use chiralcraft_chem::{
 };
 use chiralcraft_formats::{
     export_gaussian_input, export_orca_input, export_xtb_input, parse_jcamp_dx,
-    parse_quantum_output, parse_xtb_workdir, JcampSpectrum, QuantumJobSpec, QuantumJobType,
-    QuantumOutputReport, QuantumProgram,
+    parse_quantum_output, parse_xtb_workdir, resolve_molecule_multiplicity, JcampSpectrum,
+    QuantumJobSpec, QuantumJobType, QuantumOutputReport, QuantumProgram,
 };
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -573,7 +573,8 @@ pub fn run_qc_job_blocking(
     } else {
         spec.charge
     };
-    let uhf = spec.multiplicity.saturating_sub(1);
+    let eff_mult = resolve_molecule_multiplicity(&prep.molecule, charge, spec.multiplicity);
+    let uhf = eff_mult.saturating_sub(1);
 
     let workdir = create_private_qc_workdir()?;
     let resolved_bin = resolve_bin_for_workdir(bin_path);
@@ -594,6 +595,7 @@ pub fn run_qc_job_blocking(
     clean_spec.add_explicit_hydrogens = false;
     clean_spec.pre_optimize_uff = false;
     clean_spec.charge = charge;
+    clean_spec.multiplicity = eff_mult;
 
     let report = match backend {
         QcRunBackend::XtbGfn2 | QcRunBackend::XtbGfnFf => {

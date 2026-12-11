@@ -14,7 +14,7 @@
 //! - `dpi 150|300|600`
 //! - `3d` / `diff` / `inspector` / `db`
 
-use egui::{Color32, Key, RichText};
+use egui::{Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Vec2};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaletteCommandAction {
@@ -263,11 +263,14 @@ pub fn show_command_palette(
     }
 
     let entries = builtin_palette_entries();
+    let mut open = state.open;
 
     egui::Window::new("Command Palette (:  or  F4)")
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
+        .constrain_to(ctx.available_rect())
+        .anchor(Align2::CENTER_TOP, [0.0, 72.0])
         .default_width(520.0)
         .min_width(520.0)
         .show(ctx, |ui| {
@@ -297,12 +300,14 @@ pub fn show_command_palette(
                 })
                 .collect();
 
+            let mut nav_moved = false;
             let direct_offset = usize::from(direct.is_some());
             let total_rows = direct_offset + filtered.len();
             if total_rows > 0 {
                 state.selected_idx = state.selected_idx.min(total_rows - 1);
                 if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
                     state.selected_idx = (state.selected_idx + 1) % total_rows;
+                    nav_moved = true;
                 }
                 if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
                     state.selected_idx = if state.selected_idx == 0 {
@@ -310,6 +315,7 @@ pub fn show_command_palette(
                     } else {
                         state.selected_idx - 1
                     };
+                    nav_moved = true;
                 }
             } else {
                 state.selected_idx = 0;
@@ -333,19 +339,71 @@ pub fn show_command_palette(
             }
             ui.separator();
             egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                let dark_ui = ui.visuals().dark_mode;
                 for (i, entry) in filtered.iter().enumerate() {
                     let is_sel = direct_offset + i == state.selected_idx;
-                    let resp = ui.horizontal(|ui| {
-                        let btn = ui.selectable_label(is_sel, RichText::new(entry.label).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !entry.shortcut.is_empty() {
-                                ui.label(RichText::new(entry.shortcut).monospace().color(Color32::from_rgb(70, 120, 185)));
-                            }
-                            ui.label(RichText::new(entry.hint).small().weak());
-                        });
-                        btn
-                    });
-                    if resp.inner.clicked() || (enter && is_sel && chosen == PaletteCommandAction::None) {
+                    let row_w = ui.available_width().max(200.0);
+                    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+                    if is_sel {
+                        ui.painter().rect_filled(row_rect, 3.0, ui.visuals().selection.bg_fill);
+                    } else if row_resp.hovered() {
+                        ui.painter().rect_filled(row_rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+                    }
+                    let label_col = if is_sel {
+                        Color32::WHITE
+                    } else {
+                        ui.visuals().strong_text_color()
+                    };
+                    let shortcut_col = if is_sel {
+                        Color32::from_rgb(225, 240, 255)
+                    } else if dark_ui {
+                        Color32::from_rgb(115, 175, 245)
+                    } else {
+                        Color32::from_rgb(70, 120, 185)
+                    };
+                    let hint_col = if is_sel {
+                        Color32::from_rgb(220, 232, 248)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    let cy = row_rect.center().y;
+                    let p = ui.painter();
+                    let label_rect = p.text(
+                        Pos2::new(row_rect.min.x + 6.0, cy),
+                        Align2::LEFT_CENTER,
+                        entry.label,
+                        FontId::proportional(13.0),
+                        label_col,
+                    );
+                    let mut right_x = row_rect.max.x - 6.0;
+                    if !entry.shortcut.is_empty() {
+                        let sc_rect = p.text(
+                            Pos2::new(right_x, cy),
+                            Align2::RIGHT_CENTER,
+                            entry.shortcut,
+                            FontId::monospace(11.5),
+                            shortcut_col,
+                        );
+                        right_x = sc_rect.min.x - 8.0;
+                    }
+                    if !entry.hint.is_empty() && right_x > label_rect.max.x + 12.0 {
+                        let hint_clip = Rect::from_min_max(
+                            Pos2::new(label_rect.max.x + 8.0, row_rect.min.y),
+                            Pos2::new(right_x, row_rect.max.y),
+                        )
+                        .intersect(ui.clip_rect());
+                        p.with_clip_rect(hint_clip).text(
+                            Pos2::new(right_x, cy),
+                            Align2::RIGHT_CENTER,
+                            entry.hint,
+                            FontId::proportional(11.0),
+                            hint_col,
+                        );
+                    }
+                    if is_sel && nav_moved {
+                        row_resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row_resp.clicked() || (enter && is_sel && chosen == PaletteCommandAction::None) {
                         chosen = entry.action.clone();
                         close_now = true;
                     }
@@ -356,7 +414,7 @@ pub fn show_command_palette(
             });
         });
 
-    if close_now {
+    if close_now || !open {
         state.open = false;
     }
     chosen

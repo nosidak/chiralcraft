@@ -467,7 +467,7 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
         if matches!(a.z, 7 | 8) {
             hba += 1;
             let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0).max(0) as usize;
-            let exp_h = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
+            let exp_h = adj[i].iter().filter(|&&(nb, _)| is_h_atom(mol.atoms[nb].z)).count();
             if imp_h + exp_h > 0 {
                 hbd += 1;
             }
@@ -485,9 +485,14 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
     for b in &mol.bonds {
         if b.order == 1 && b.begin_atom < n && b.end_atom < n {
             let (u, v) = (b.begin_atom, b.end_atom);
-            let du = adj[u].iter().filter(|&&(k, _)| mol.atoms[k].z > 1).count();
-            let dv = adj[v].iter().filter(|&&(k, _)| mol.atoms[k].z > 1).count();
-            if mol.atoms[u].z > 1 && mol.atoms[v].z > 1 && du > 1 && dv > 1 && !is_bond_in_ring(mol, &adj, u, v) {
+            let du = adj[u].iter().filter(|&&(k, _)| is_heavy_atom(mol.atoms[k].z)).count();
+            let dv = adj[v].iter().filter(|&&(k, _)| is_heavy_atom(mol.atoms[k].z)).count();
+            if is_heavy_atom(mol.atoms[u].z)
+                && is_heavy_atom(mol.atoms[v].z)
+                && du > 1
+                && dv > 1
+                && !is_bond_in_ring(mol, &adj, u, v)
+            {
                 // Exclude amide C-N bonds from rotatable count
                 let is_amide = (mol.atoms[u].z == 6 && mol.atoms[v].z == 7 && adj[u].iter().any(|&(k, o)| mol.atoms[k].z == 8 && o == 2))
                     || (mol.atoms[v].z == 6 && mol.atoms[u].z == 7 && adj[v].iter().any(|&(k, o)| mol.atoms[k].z == 8 && o == 2));
@@ -645,9 +650,12 @@ pub fn compute_medchem_report(mol: &ChemMolecule) -> MedChemReport {
         }
     }
     let ring_complexity = (heavy_bonds as isize - heavy_atoms as isize + c_heavy as isize).max(0) as f64;
-    // Heavy-atom degree only: explicit H must not inflate complexity vs the implicit-H drawing.
+    // Heavy-atom degree only: explicit H/D/T must not inflate complexity vs the implicit-H drawing.
     let bridgehead_like = (0..n)
-        .filter(|&i| adj[i].iter().filter(|&&(k, _)| mol.atoms[k].z > 1).count() >= 4)
+        .filter(|&i| {
+            is_heavy_atom(mol.atoms[i].z)
+                && adj[i].iter().filter(|&&(k, _)| is_heavy_atom(mol.atoms[k].z)).count() >= 4
+        })
         .count() as f64;
     let sa_score = (1.4
         + (heavy_atoms as f64) * 0.055
@@ -1140,5 +1148,53 @@ mod tests {
         let sa_benz = compute_medchem_report(&benzene).sa_score;
         let sa_salt = compute_medchem_report(&benzene_salt).sa_score;
         assert!(sa_salt > sa_benz, "adding Na+ must not wipe out benzene ring complexity ({sa_salt} vs {sa_benz})");
+    }
+
+    #[test]
+    fn test_deuterium_tritium_medchem_hbd_rotatable_and_sa() {
+        let make = |atoms: &[i32], bonds: &[(usize, usize, i32)]| {
+            let mut m = ChemMolecule::new();
+            for (i, &z) in atoms.iter().enumerate() {
+                m.add_atom(ChemAtom::new(i as u32 + 1, z));
+            }
+            for (i, &(a, b, o)) in bonds.iter().enumerate() {
+                m.add_bond(i as u32 + 1, a, b, o, BondDisplay::Solid);
+            }
+            m
+        };
+
+        // CD3OD: O-D must count as 1 HBD, C-O must NOT be rotatable, heavy_atoms == 2
+        let cd3od = make(
+            &[6, 8, 225, 225, 225, 225],
+            &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1), (1, 5, 1)],
+        );
+        let rep_cd3od = compute_medchem_report(&cd3od);
+        assert_eq!(rep_cd3od.heavy_atoms, 2);
+        assert_eq!(rep_cd3od.hbd, 1, "O-D must count as an H-bond donor");
+        assert_eq!(rep_cd3od.rotatable_bonds, 0, "CD3-OD must not be rotatable");
+
+        // CD3-CD3: C-C must NOT be rotatable and SA must match CH3-CH3
+        let cd3_cd3 = make(
+            &[6, 6, 225, 225, 225, 225, 225, 225],
+            &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1), (1, 5, 1), (1, 6, 1), (1, 7, 1)],
+        );
+        let ch3_ch3 = make(&[6, 6], &[(0, 1, 1)]);
+        let rep_d_eth = compute_medchem_report(&cd3_cd3);
+        let rep_h_eth = compute_medchem_report(&ch3_ch3);
+        assert_eq!(rep_d_eth.heavy_atoms, 2);
+        assert_eq!(rep_d_eth.rotatable_bonds, 0);
+        assert!((rep_d_eth.sa_score - rep_h_eth.sa_score).abs() < 1e-9);
+
+        // CD4 and CT4: C bonded to 4 D/T must NOT count as bridgehead_like in SA score
+        let cd4 = make(&[6, 225, 225, 225, 225], &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]);
+        let ct4 = make(&[6, 226, 226, 226, 226], &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1)]);
+        let ch4 = make(&[6], &[]);
+        let rep_cd4 = compute_medchem_report(&cd4);
+        let rep_ct4 = compute_medchem_report(&ct4);
+        let rep_ch4 = compute_medchem_report(&ch4);
+        assert_eq!(rep_cd4.heavy_atoms, 1);
+        assert_eq!(rep_cd4.rotatable_bonds, 0);
+        assert!((rep_cd4.sa_score - rep_ch4.sa_score).abs() < 1e-9);
+        assert!((rep_ct4.sa_score - rep_ch4.sa_score).abs() < 1e-9);
     }
 }

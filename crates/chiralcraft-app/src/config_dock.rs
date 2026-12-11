@@ -17,7 +17,7 @@ use chiralcraft_formats::{
 use egui::{Color32, RichText};
 
 use crate::chem_db::JsonValue;
-use crate::quantum_runner::{QcBinaryAvailability, QcRunBackend};
+use crate::quantum_runner::{QcRunBackend, QuantumRunnerState};
 
 // ============================================================================
 // 1. Persistent User Configuration (~/.config/chiralcraft/config.json)
@@ -290,6 +290,7 @@ pub enum DockQuantumAction {
     StampOptimized3d(ChemMolecule),
     PlotQuantumIr(IrPrediction),
     RunLocalQc(QcRunBackend),
+    CancelQcJob,
     RedetectQcBinaries,
     OpenFloatingStudio(&'static str),
     ConfigChanged,
@@ -300,7 +301,7 @@ pub fn render_quantum_panel_contents(
     qstate: &mut QuantumStudioState,
     active_mol: Option<&ChemMolecule>,
     user_cfg: &mut UserConfig,
-    qc_bins: &QcBinaryAvailability,
+    qc_runner: &QuantumRunnerState,
 ) -> DockQuantumAction {
     let mut act = DockQuantumAction::None;
     ui.strong("Export DFT / Semi-Empirical Input");
@@ -467,6 +468,21 @@ pub fn render_quantum_panel_contents(
     }
 
     ui.separator();
+    if qc_runner.running {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            let run_lbl = if qc_runner.running_label.is_empty() {
+                format!("Running QC job ({:.1}s)", qc_runner.elapsed_secs())
+            } else {
+                format!("{} ({:.1}s)", qc_runner.running_label, qc_runner.elapsed_secs())
+            };
+            ui.small(run_lbl);
+            if ui.small_button("Cancel").clicked() {
+                act = DockQuantumAction::CancelQcJob;
+            }
+        });
+    }
+    let qc_bins = &qc_runner.binaries;
     egui::CollapsingHeader::new("Local QC Binaries (xTB / ORCA / Gaussian)")
         .default_open(false)
         .show(ui, |ui| {
@@ -495,12 +511,17 @@ pub fn render_quantum_panel_contents(
                 ui.small("g16:");
                 path_changed |= ui.add(egui::TextEdit::singleline(&mut user_cfg.gaussian_path).desired_width(145.0).hint_text("auto (PATH)")).changed();
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Re-detect Binaries").clicked() {
                     act = DockQuantumAction::RedetectQcBinaries;
                 }
                 let has_mol = active_mol.map(|m| !m.atoms.is_empty()).unwrap_or(false);
-                if qc_bins.xtb_path.is_some() && has_mol && ui.small_button("Run GFN2-xTB IR").clicked() {
+                if qc_bins.xtb_path.is_some()
+                    && has_mol
+                    && ui
+                        .add_enabled(!qc_runner.running, egui::Button::new("Run GFN2-xTB IR").small())
+                        .clicked()
+                {
                     act = DockQuantumAction::RunLocalQc(QcRunBackend::XtbGfn2);
                 }
             });
@@ -516,7 +537,7 @@ pub fn show_quantum_window(
     qstate: &mut QuantumStudioState,
     active_mol: Option<&ChemMolecule>,
     user_cfg: &mut UserConfig,
-    qc_bins: &QcBinaryAvailability,
+    qc_runner: &QuantumRunnerState,
 ) -> DockQuantumAction {
     if !qstate.show_window {
         return DockQuantumAction::None;
@@ -530,7 +551,9 @@ pub fn show_quantum_window(
         .constrain_to(ctx.available_rect())
         .resizable(true)
         .show(ctx, |ui| {
-            act = render_quantum_panel_contents(ui, qstate, active_mol, user_cfg, qc_bins);
+            egui::ScrollArea::vertical().id_salt("quantum_win_scroll").show(ui, |ui| {
+                act = render_quantum_panel_contents(ui, qstate, active_mol, user_cfg, qc_runner);
+            });
         });
     qstate.show_window = open;
     act
@@ -557,7 +580,7 @@ pub fn show_right_studio_dock(
     live_name: Option<&str>,
     qstate: &mut QuantumStudioState,
     user_cfg: &mut UserConfig,
-    qc_bins: &QcBinaryAvailability,
+    qc_runner: &QuantumRunnerState,
     active_quantum_ir: Option<&IrPrediction>,
     tables: &mut [SceneTable],
     tlc_plates: &mut [SceneTlcPlate],
@@ -717,7 +740,7 @@ pub fn show_right_studio_dock(
                     });
                 }
                 DockTab::Quantum => {
-                    act = render_quantum_panel_contents(ui, qstate, active_mol, user_cfg, qc_bins);
+                    act = render_quantum_panel_contents(ui, qstate, active_mol, user_cfg, qc_runner);
                 }
                 DockTab::Inspector => {
                     let mut cfg_changed = false;

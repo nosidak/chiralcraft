@@ -147,17 +147,31 @@ pub fn draw_steel_blue_gradient(p: &Painter, rect: Rect) {
 /// Renders a crisp `22x22` ChiralCraft top toolbar icon button matching `p08-opened.png`.
 pub fn toolbar_icon_button(ui: &mut Ui, icon: ToolbarIcon, active: bool, tooltip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let dark_mode = ui.visuals().dark_mode;
+    let fg = ui.visuals().text_color();
+    let weak_fg = ui.visuals().weak_text_color();
+    let lens_bg = ui.visuals().extreme_bg_color;
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, 1.0, Color32::from_rgb(194, 224, 250));
-        p.rect_stroke(rect, 1.0, Stroke::new(1.0_f32, Color32::from_rgb(43, 87, 154)), egui::StrokeKind::Inside);
+        let (fill, stroke_col) = if dark_mode {
+            (Color32::from_rgb(45, 86, 138), Color32::from_rgb(105, 168, 240))
+        } else {
+            (Color32::from_rgb(194, 224, 250), Color32::from_rgb(43, 87, 154))
+        };
+        p.rect_filled(rect, 1.0, fill);
+        p.rect_stroke(rect, 1.0, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
     } else if resp.hovered() {
-        p.rect_filled(rect, 1.0, Color32::from_rgb(224, 238, 252));
-        p.rect_stroke(rect, 1.0, Stroke::new(1.0_f32, Color32::from_rgb(122, 174, 224)), egui::StrokeKind::Inside);
+        let (fill, stroke_col) = if dark_mode {
+            (Color32::from_rgb(56, 68, 86), Color32::from_rgb(110, 145, 195))
+        } else {
+            (Color32::from_rgb(224, 238, 252), Color32::from_rgb(122, 174, 224))
+        };
+        p.rect_filled(rect, 1.0, fill);
+        p.rect_stroke(rect, 1.0, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
     }
     let r = rect.shrink(3.5);
     let c = r.center();
-    let dark = Color32::from_gray(72);
+    let dark = fg;
     let stroke = Stroke::new(1.2_f32, dark);
     let thin = Stroke::new(1.0_f32, dark);
 
@@ -252,7 +266,7 @@ pub fn toolbar_icon_button(ui: &mut Ui, icon: ToolbarIcon, active: bool, tooltip
         }
         ToolbarIcon::ZoomIn | ToolbarIcon::ZoomOut => {
             let gc = Pos2::new(c.x - 1.5, c.y - 1.5);
-            p.circle_filled(gc, 4.5, Color32::WHITE);
+            p.circle_filled(gc, 4.5, lens_bg);
             p.circle_stroke(gc, 4.5, stroke);
             p.line_segment([Pos2::new(gc.x + 3.2, gc.y + 3.2), Pos2::new(r.max.x - 1.0, r.max.y - 1.0)], Stroke::new(2.0_f32, dark));
             let orange = Stroke::new(1.3_f32, Color32::from_rgb(215, 100, 20));
@@ -262,10 +276,15 @@ pub fn toolbar_icon_button(ui: &mut Ui, icon: ToolbarIcon, active: bool, tooltip
             }
         }
         ToolbarIcon::CleanUp => {
+            let hex_blue = if dark_mode {
+                Color32::from_rgb(105, 175, 245)
+            } else {
+                Color32::from_rgb(45, 95, 165)
+            };
             let pts = poly_pts(c, 5.5, 6, -90.0);
-            draw_polygon(p, &pts, Stroke::new(1.1_f32, Color32::from_rgb(45, 95, 165)));
+            draw_polygon(p, &pts, Stroke::new(1.1_f32, hex_blue));
             p.circle_filled(pts[0], 1.6, Color32::from_rgb(200, 50, 50));
-            p.circle_filled(pts[3], 1.6, Color32::from_rgb(45, 95, 165));
+            p.circle_filled(pts[3], 1.6, hex_blue);
         }
         ToolbarIcon::AlignLeft | ToolbarIcon::AlignCenter | ToolbarIcon::AlignRight | ToolbarIcon::AlignJustify => {
             let widths = [1.0_f32, 0.65, 0.9, 0.7];
@@ -278,7 +297,7 @@ pub fn toolbar_icon_button(ui: &mut Ui, icon: ToolbarIcon, active: bool, tooltip
                     ToolbarIcon::AlignRight => r.max.x - lw,
                     _ => r.min.x,
                 };
-                p.line_segment([Pos2::new(x0, y), Pos2::new(x0 + lw, y)], Stroke::new(1.1_f32, Color32::from_gray(90)));
+                p.line_segment([Pos2::new(x0, y), Pos2::new(x0 + lw, y)], Stroke::new(1.1_f32, weak_fg));
             }
         }
     }
@@ -295,17 +314,25 @@ pub fn tool_icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let dark_mode = ui.visuals().dark_mode;
+    let fg = if active && !dark_mode {
+        Color32::BLACK
+    } else {
+        ui.visuals().text_color()
+    };
     let p = ui.painter();
 
     if active {
-        // Exact ChiralCraft blue gradient active selection (`tools-20261118.png`)
+        // Theme-aware blue gradient active selection (`tools-20261118.png`)
         let bands = 8;
         let h = rect.height() / (bands as f32);
         for i in 0..bands {
             let t = (i as f32) / ((bands - 1) as f32);
-            let cr = (130.0 + t * 88.0) as u8;
-            let cg = (178.0 + t * 58.0) as u8;
-            let cb = (232.0 + t * 20.0) as u8;
+            let (cr, cg, cb) = if dark_mode {
+                ((38.0 + t * 28.0) as u8, (76.0 + t * 38.0) as u8, (128.0 + t * 50.0) as u8)
+            } else {
+                ((130.0 + t * 88.0) as u8, (178.0 + t * 58.0) as u8, (232.0 + t * 20.0) as u8)
+            };
             let y0 = rect.min.y + (i as f32) * h;
             p.rect_filled(
                 Rect::from_min_max(Pos2::new(rect.min.x, y0), Pos2::new(rect.max.x, (y0 + h + 0.5).min(rect.max.y))),
@@ -313,29 +340,39 @@ pub fn tool_icon_button(
                 Color32::from_rgb(cr, cg, cb),
             );
         }
+        let active_border = if dark_mode {
+            Color32::from_rgb(105, 168, 240)
+        } else {
+            Color32::from_rgb(20, 58, 138)
+        };
         p.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.2_f32, Color32::from_rgb(20, 58, 138)),
+            Stroke::new(1.2_f32, active_border),
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, 0.0, Color32::from_rgb(222, 238, 252));
+        let (fill, stroke_col) = if dark_mode {
+            (Color32::from_rgb(56, 68, 86), Color32::from_rgb(110, 145, 195))
+        } else {
+            (Color32::from_rgb(222, 238, 252), Color32::from_rgb(122, 174, 224))
+        };
+        p.rect_filled(rect, 0.0, fill);
         p.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.0_f32, Color32::from_rgb(122, 174, 224)),
+            Stroke::new(1.0_f32, stroke_col),
             egui::StrokeKind::Inside,
         );
     }
 
-    draw_tool_glyph(p, rect.shrink(4.0), tool);
+    draw_tool_glyph(p, rect.shrink(4.0), tool, fg, dark_mode);
 
     if has_flyout {
         let br = rect.max - Vec2::new(2.0, 2.0);
         p.add(Shape::convex_polygon(
             vec![br, br - Vec2::new(4.2, 0.0), br - Vec2::new(0.0, 4.2)],
-            Color32::BLACK,
+            fg,
             Stroke::NONE,
         ));
     }
@@ -359,11 +396,14 @@ fn draw_polygon(p: &Painter, pts: &[Pos2], stroke: Stroke) {
     }
 }
 
-fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
+fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool, fg: Color32, dark_mode: bool) {
     let c = r.center();
-    let s = Stroke::new(1.3_f32, Color32::BLACK);
-    let thin = Stroke::new(1.0_f32, Color32::BLACK);
-    let bold = Stroke::new(2.6_f32, Color32::BLACK);
+    let s = Stroke::new(1.3_f32, fg);
+    let thin = Stroke::new(1.0_f32, fg);
+    let bold = Stroke::new(2.6_f32, fg);
+    let accent_red = if dark_mode { Color32::from_rgb(255, 95, 95) } else { Color32::RED };
+    let shape_fill = if dark_mode { Color32::from_rgb(48, 54, 66) } else { Color32::WHITE };
+    let shape_shadow = if dark_mode { Color32::from_gray(95) } else { Color32::from_gray(160) };
     let x0 = r.min.x;
     let y0 = r.min.y;
     let x1 = r.max.x;
@@ -373,14 +413,14 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
         Tool::Lasso => {
             p.circle_stroke(Pos2::new(c.x + 1.0, c.y - 1.5), 5.8, thin);
             p.line_segment([Pos2::new(x0 + 2.0, y1 - 1.5), Pos2::new(c.x - 3.0, c.y + 2.5)], thin);
-            p.circle_filled(Pos2::new(c.x - 3.2, c.y + 2.4), 1.4, Color32::BLACK);
+            p.circle_filled(Pos2::new(c.x - 3.2, c.y + 2.4), 1.4, fg);
         }
         Tool::Marquee => {
             let mr = Rect::from_min_max(Pos2::new(x0 + 1.0, y0 + 1.0), Pos2::new(x1 - 4.0, y1 - 4.0));
             p.rect_stroke(mr, 0.0, thin, egui::StrokeKind::Inside);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(c.x + 1.0, c.y + 1.0), Pos2::new(x1, c.y + 4.5), Pos2::new(c.x + 4.5, y1)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
@@ -389,7 +429,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 4.0, c.y)], s);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(c.x + 4.5, c.y), Pos2::new(c.x + 0.5, c.y - 3.2), Pos2::new(c.x + 0.5, c.y + 3.2)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
@@ -402,7 +442,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
                 let t1 = (k as f32 + 0.55) / 4.0;
                 p.line_segment(
                     [Pos2::new(x0 + t0 * r.width(), c.y - 2.0 + t0 * 4.0), Pos2::new(x0 + t1 * r.width(), c.y - 2.0 + t1 * 4.0)],
-                    Stroke::new(1.2_f32, Color32::RED),
+                    Stroke::new(1.2_f32, accent_red),
                 );
             }
         }
@@ -411,7 +451,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
         }
         Tool::Eraser => {
             let er = Rect::from_center_size(c, Vec2::new(13.0, 8.0));
-            p.rect_filled(er, 0.0, Color32::WHITE);
+            p.rect_filled(er, 0.0, shape_fill);
             p.rect_stroke(er, 0.0, thin, egui::StrokeKind::Inside);
             p.line_segment([Pos2::new(c.x, er.min.y), Pos2::new(c.x - 2.0, er.max.y)], thin);
         }
@@ -433,23 +473,23 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(x0 + 2.0, y0 + 2.0), Pos2::new(x1 - 2.0, y1 - 2.0)], s);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(x1 - 1.0, y1 - 1.0), Pos2::new(x1 - 6.0, y1 - 2.0), Pos2::new(x1 - 2.0, y1 - 6.0)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
         Tool::TextLabel => {
-            p.text(c, egui::Align2::CENTER_CENTER, "A", FontId::proportional(15.5), Color32::BLACK);
+            p.text(c, egui::Align2::CENTER_CENTER, "A", FontId::proportional(15.5), fg);
         }
         Tool::DashedBond => {
             for k in 0..5 {
                 let t = k as f32 / 4.0;
-                p.circle_filled(Pos2::new(x0 + 2.0 + t * (r.width() - 4.0), y0 + 2.0 + t * (r.height() - 4.0)), 1.05, Color32::BLACK);
+                p.circle_filled(Pos2::new(x0 + 2.0 + t * (r.width() - 4.0), y0 + 2.0 + t * (r.height() - 4.0)), 1.05, fg);
             }
         }
         Tool::PenCurve => {
             p.line_segment([Pos2::new(x0 + 2.0, y1 - 2.0), Pos2::new(c.x - 2.0, y0 + 4.0)], thin);
             p.line_segment([Pos2::new(c.x - 2.0, y0 + 4.0), Pos2::new(x1 - 2.0, y0 + 2.0)], thin);
-            p.circle_filled(Pos2::new(x1 - 3.5, y1 - 3.5), 2.6, Color32::BLACK);
+            p.circle_filled(Pos2::new(x1 - 3.5, y1 - 3.5), 2.6, fg);
         }
         Tool::HashedBond => {
             for k in 0..5 {
@@ -463,7 +503,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(x0 + 1.0, c.y), Pos2::new(x1 - 2.0, c.y)], s);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(x1, c.y), Pos2::new(x1 - 5.5, c.y - 3.0), Pos2::new(x1 - 5.5, c.y + 3.0)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
@@ -477,11 +517,11 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(x0 + 1.0, c.y), Pos2::new(x1 - 2.0, c.y)], s);
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(x1, c.y), Pos2::new(x1 - 5.0, c.y - 2.8), Pos2::new(x1 - 5.0, c.y + 2.8)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
-            p.line_segment([Pos2::new(c.x - 3.0, c.y - 3.0), Pos2::new(c.x + 2.0, c.y + 3.0)], Stroke::new(1.2_f32, Color32::RED));
-            p.line_segment([Pos2::new(c.x - 3.0, c.y + 3.0), Pos2::new(c.x + 2.0, c.y - 3.0)], Stroke::new(1.2_f32, Color32::RED));
+            p.line_segment([Pos2::new(c.x - 3.0, c.y - 3.0), Pos2::new(c.x + 2.0, c.y + 3.0)], Stroke::new(1.2_f32, accent_red));
+            p.line_segment([Pos2::new(c.x - 3.0, c.y + 3.0), Pos2::new(c.x + 2.0, c.y - 3.0)], Stroke::new(1.2_f32, accent_red));
         }
         Tool::RetrosyntheticArrow => {
             p.line_segment([Pos2::new(x0 + 1.0, c.y - 2.0), Pos2::new(x1 - 3.0, c.y - 2.0)], thin);
@@ -494,7 +534,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             for w in pts.windows(2) { p.line_segment([w[0], w[1]], thin); }
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(x1 - 1.0, c.y + 1.0), Pos2::new(x1 - 5.0, c.y - 2.5), Pos2::new(x1 - 2.5, c.y - 4.0)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
@@ -508,7 +548,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             }
         }
         Tool::Orbital => {
-            p.circle_filled(Pos2::new(c.x, c.y - 3.5), 3.1, Color32::BLACK);
+            p.circle_filled(Pos2::new(c.x, c.y - 3.5), 3.1, fg);
             p.circle_stroke(Pos2::new(c.x, c.y + 3.5), 3.1, thin);
         }
         Tool::OrbitalS => {
@@ -517,7 +557,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
         Tool::OrbitalD => {
             for (dx, dy, filled) in [(-3.2, -3.2, true), (3.2, 3.2, true), (-3.2, 3.2, false), (3.2, -3.2, false)] {
                 let pc = Pos2::new(c.x + dx, c.y + dy);
-                if filled { p.circle_filled(pc, 2.5, Color32::BLACK); } else { p.circle_stroke(pc, 2.5, thin); }
+                if filled { p.circle_filled(pc, 2.5, fg); } else { p.circle_stroke(pc, 2.5, thin); }
             }
         }
         Tool::BoldBond => {
@@ -525,8 +565,8 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
         }
         Tool::ShapeRect => {
             let sr = Rect::from_min_max(Pos2::new(x0 + 1.0, y0 + 3.0), Pos2::new(x1 - 2.0, y1 - 3.0));
-            p.rect_filled(sr.translate(Vec2::splat(1.5)), 0.0, Color32::from_gray(160));
-            p.rect_filled(sr, 0.0, Color32::WHITE);
+            p.rect_filled(sr.translate(Vec2::splat(1.5)), 0.0, shape_shadow);
+            p.rect_filled(sr, 0.0, shape_fill);
             p.rect_stroke(sr, 0.0, thin, egui::StrokeKind::Inside);
         }
         Tool::ShapeOval => {
@@ -538,7 +578,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
         Tool::WedgeBond => {
             p.add(Shape::convex_polygon(
                 vec![Pos2::new(x0 + 2.0, y0 + 2.0), Pos2::new(x1 - 1.0, y1 - 4.0), Pos2::new(x1 - 4.0, y1 - 1.0)],
-                Color32::BLACK,
+                fg,
                 Stroke::NONE,
             ));
         }
@@ -551,10 +591,10 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(x1 - 2.0, y1 - 2.0), Pos2::new(x1 - 5.0, y1 - 2.0)], s);
         }
         Tool::RoundBracket => {
-            p.text(c, egui::Align2::CENTER_CENTER, "( )", FontId::proportional(13.0), Color32::BLACK);
+            p.text(c, egui::Align2::CENTER_CENTER, "( )", FontId::proportional(13.0), fg);
         }
         Tool::CurlyBracket => {
-            p.text(c, egui::Align2::CENTER_CENTER, "{ }", FontId::proportional(13.0), Color32::BLACK);
+            p.text(c, egui::Align2::CENTER_CENTER, "{ }", FontId::proportional(13.0), fg);
         }
         Tool::HollowWedgeBond => {
             let pts = [Pos2::new(x0 + 2.0, y0 + 2.0), Pos2::new(x1 - 1.0, y1 - 4.0), Pos2::new(x1 - 4.0, y1 - 1.0)];
@@ -570,11 +610,11 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             p.line_segment([Pos2::new(c.x - 3.0, c.y), Pos2::new(c.x + 3.0, c.y)], thin);
         }
         Tool::SymbolRadical => {
-            p.circle_filled(c, 2.5, Color32::BLACK);
+            p.circle_filled(c, 2.5, fg);
         }
         Tool::SymbolLonePair => {
-            p.circle_filled(Pos2::new(c.x - 2.8, c.y), 1.8, Color32::BLACK);
-            p.circle_filled(Pos2::new(c.x + 2.8, c.y), 1.8, Color32::BLACK);
+            p.circle_filled(Pos2::new(c.x - 2.8, c.y), 1.8, fg);
+            p.circle_filled(Pos2::new(c.x + 2.8, c.y), 1.8, fg);
         }
         Tool::WavyBond => {
             let pts = [
@@ -589,7 +629,7 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             }
         }
         Tool::ReactionMap => {
-            p.text(c, egui::Align2::CENTER_CENTER, "A→A", FontId::proportional(8.5), Color32::BLACK);
+            p.text(c, egui::Align2::CENTER_CENTER, "A→A", FontId::proportional(8.5), fg);
         }
         Tool::Table => {
             let tr = r.shrink(2.0);
@@ -601,8 +641,8 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             let tr = Rect::from_center_size(c, Vec2::new(11.0, 15.0));
             p.rect_stroke(tr, 0.0, thin, egui::StrokeKind::Inside);
             p.line_segment([Pos2::new(tr.min.x, tr.max.y - 3.0), Pos2::new(tr.max.x, tr.max.y - 3.0)], thin);
-            p.circle_filled(Pos2::new(c.x - 2.0, c.y), 1.2, Color32::BLACK);
-            p.circle_filled(Pos2::new(c.x + 2.0, c.y - 3.0), 1.2, Color32::BLACK);
+            p.circle_filled(Pos2::new(c.x - 2.0, c.y), 1.2, fg);
+            p.circle_filled(Pos2::new(c.x + 2.0, c.y - 3.0), 1.2, fg);
         }
         Tool::AcyclicChain => {
             let pts = [
@@ -614,10 +654,10 @@ fn draw_tool_glyph(p: &Painter, r: Rect, tool: Tool) {
             for w in pts.windows(2) {
                 p.line_segment([w[0], w[1]], thin);
             }
-            p.text(Pos2::new(x1 - 2.0, y1 - 2.0), egui::Align2::RIGHT_BOTTOM, "n", FontId::proportional(8.5), Color32::BLACK);
+            p.text(Pos2::new(x1 - 2.0, y1 - 2.0), egui::Align2::RIGHT_BOTTOM, "n", FontId::proportional(8.5), fg);
         }
         Tool::Templates => {
-            p.circle_filled(Pos2::new(c.x, y0 + 4.0), 2.5, Color32::BLACK);
+            p.circle_filled(Pos2::new(c.x, y0 + 4.0), 2.5, fg);
             p.line_segment([Pos2::new(c.x, y0 + 6.0), Pos2::new(c.x, c.y + 2.0)], bold);
             p.rect_stroke(
                 Rect::from_min_max(Pos2::new(x0 + 2.0, c.y + 2.0), Pos2::new(x1 - 2.0, y1 - 2.0)),

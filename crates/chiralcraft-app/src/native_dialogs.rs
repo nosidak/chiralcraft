@@ -294,7 +294,9 @@ pub fn pick_save_file_outcome(title: &str, suggested_name: &str) -> DialogOutcom
                     return DialogOutcome::Selected(s);
                 }
             }
-            return DialogOutcome::Cancelled;
+            if out.status.code() == Some(1) {
+                return DialogOutcome::Cancelled;
+            }
         }
         if let Ok(out) = Command::new("kdialog")
             .args(["--title", title, "--getsavefilename", &default_str])
@@ -307,7 +309,9 @@ pub fn pick_save_file_outcome(title: &str, suggested_name: &str) -> DialogOutcom
                     return DialogOutcome::Selected(s);
                 }
             }
-            return DialogOutcome::Cancelled;
+            if out.status.code() == Some(1) {
+                return DialogOutcome::Cancelled;
+            }
         }
         DialogOutcome::Unavailable
     }

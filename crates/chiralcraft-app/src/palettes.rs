@@ -39,6 +39,7 @@ pub enum ActiveFlyout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommand {
     None,
+    HideTools,
     StampTemplate(usize, usize),
     SetColor(Color32),
     ToggleColorByElement,
@@ -135,7 +136,7 @@ pub fn show_periodic_table_window(
     egui::Window::new("Periodic Table")
         .open(open)
         .resizable(false)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(0.0);
             let mut draw_cell = |ui: &mut egui::Ui, z: i32| {
@@ -202,7 +203,7 @@ pub fn show_character_map_window(ctx: &egui::Context, open: &mut bool) -> Option
     egui::Window::new("Character Map")
         .open(open)
         .resizable(false)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             egui::Grid::new("charmap_grid").num_columns(8).spacing([2.0, 2.0]).show(ui, |ui| {
                 for (i, s) in syms.iter().enumerate() {
@@ -232,7 +233,7 @@ pub fn show_analysis_window(
         .open(open)
         .resizable(false)
         .default_width(295.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             let Some(m) = mol else {
                 ui.label("Select or draw a structure.");
@@ -274,17 +275,19 @@ pub fn show_analysis_window(
                     }
                 });
                 let (srect, _) = ui.allocate_exact_size(Vec2::new(62.0, 34.0), Sense::hover());
+                let axis_col = ui.visuals().text_color();
+                let bar_col = ui.visuals().weak_text_color();
                 let p = ui.painter();
                 p.line_segment(
                     [Pos2::new(srect.min.x, srect.max.y - 2.0), Pos2::new(srect.max.x, srect.max.y - 2.0)],
-                    Stroke::new(1.0_f32, Color32::BLACK),
+                    Stroke::new(1.0_f32, axis_col),
                 );
                 for (k, &(_, pct)) in rep.mz_peaks.iter().enumerate() {
                     let x = srect.min.x + 10.0 + (k as f32) * 8.0;
                     let h = ((pct / 100.0) as f32) * (srect.height() - 6.0);
                     p.line_segment(
                         [Pos2::new(x, srect.max.y - 2.0), Pos2::new(x, srect.max.y - 2.0 - h)],
-                        Stroke::new(1.5_f32, Color32::from_gray(70)),
+                        Stroke::new(1.5_f32, bar_col),
                     );
                 }
             });
@@ -360,7 +363,7 @@ pub fn show_properties_window(
         .open(open)
         .resizable(false)
         .default_width(245.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             let Some(m) = mol else {
                 ui.label("Select or draw a structure.");
@@ -427,7 +430,7 @@ pub fn show_info_window(
         .open(open)
         .resizable(false)
         .default_width(135.0)
-        .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+        .constrain_to(ctx.available_rect())
         .show(ctx, |ui| {
             let pt_to_cm = 1.0 / 28.3465;
             ui.label(RichText::new("Pointer:").strong());
@@ -441,6 +444,9 @@ pub fn show_info_window(
             ui.label(RichText::new("Selection:").strong());
             ui.horizontal(|ui| {
                 let (grect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                let anchor_fg = ui.visuals().text_color();
+                let anchor_bg = ui.visuals().extreme_bg_color;
+                let anchor_stroke = ui.visuals().weak_text_color();
                 let p = ui.painter();
                 for r in 0..3 {
                     for c in 0..3 {
@@ -449,10 +455,10 @@ pub fn show_info_window(
                             Vec2::splat(7.0),
                         );
                         if r == 0 && c == 0 {
-                            p.rect_filled(cell, 0.0, Color32::BLACK);
+                            p.rect_filled(cell, 0.0, anchor_fg);
                         } else {
-                            p.rect_filled(cell, 0.0, Color32::WHITE);
-                            p.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, Color32::BLACK), egui::StrokeKind::Inside);
+                            p.rect_filled(cell, 0.0, anchor_bg);
+                            p.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, anchor_stroke), egui::StrokeKind::Inside);
                         }
                     }
                 }
@@ -609,11 +615,10 @@ pub fn show_tools_palette(
             .resizable(false)
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
-                    .fill(CD_WINDOW_BG)
                     .inner_margin(egui::Margin::same(3)),
             )
             .show(ctx, |ui| {
-                // Exact steel-blue gradient "Tools" mini title bar + minimize box (`tools-20261118.png`)
+                // Exact steel-blue gradient "Tools" mini title bar + clickable minimize box (`tools-20261118.png`)
                 let (trect, _) = ui.allocate_exact_size(Vec2::new(58.0, 18.0), Sense::hover());
                 draw_steel_blue_gradient(ui.painter(), trect);
                 ui.painter().text(
@@ -624,12 +629,23 @@ pub fn show_tools_palette(
                     Color32::BLACK,
                 );
                 let min_box = Rect::from_min_size(Pos2::new(trect.max.x - 15.0, trect.min.y + 2.0), Vec2::splat(14.0));
-                ui.painter().rect_filled(min_box, 0.0, Color32::from_gray(236));
+                let min_resp = ui
+                    .interact(min_box, ui.id().with("tools_min_btn"), Sense::click())
+                    .on_hover_text("Hide Tools Palette");
+                let min_fill = if min_resp.hovered() {
+                    Color32::from_rgb(214, 232, 250)
+                } else {
+                    Color32::from_gray(236)
+                };
+                ui.painter().rect_filled(min_box, 0.0, min_fill);
                 ui.painter().rect_stroke(min_box, 0.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
                 ui.painter().line_segment(
                     [Pos2::new(min_box.min.x + 3.0, min_box.max.y - 3.0), Pos2::new(min_box.max.x - 3.0, min_box.max.y - 3.0)],
                     Stroke::new(1.8_f32, Color32::BLACK),
                 );
+                if min_resp.clicked() {
+                    cmd = PaletteCommand::HideTools;
+                }
                 ui.add_space(2.0);
                 ui.spacing_mut().item_spacing = Vec2::splat(2.0);
 
@@ -721,7 +737,7 @@ pub fn show_tools_palette(
             .resizable(false)
             .collapsible(false)
             .default_pos(Pos2::new(72.0, y_pos))
-            .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+            .constrain_to(ctx.available_rect())
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for &(t, tip) in items {
@@ -904,7 +920,7 @@ pub fn show_tools_palette(
                 .resizable(false)
                 .collapsible(false)
                 .default_pos(Pos2::new(72.0, 210.0))
-                .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+                .constrain_to(ctx.available_rect())
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         for (tip, col) in [
@@ -938,7 +954,7 @@ pub fn show_tools_palette(
                 .resizable(false)
                 .collapsible(false)
                 .default_pos(Pos2::new(72.0, 240.0))
-                .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+                .constrain_to(ctx.available_rect())
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, key) in [
@@ -959,7 +975,7 @@ pub fn show_tools_palette(
                 .resizable(false)
                 .collapsible(false)
                 .default_pos(Pos2::new(72.0, 270.0))
-                .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+                .constrain_to(ctx.available_rect())
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, key) in [
@@ -982,7 +998,7 @@ pub fn show_tools_palette(
                 egui::Window::new("Templates")
                     .open(&mut open)
                     .default_pos(Pos2::new(72.0, 220.0))
-                    .frame(egui::Frame::window(&ctx.style()).fill(CD_WINDOW_BG))
+                    .constrain_to(ctx.available_rect())
                     .show(ctx, |ui| {
                         let cur_name = ctp_libraries[*selected_ctp_idx].name.clone();
                         egui::ComboBox::from_id_salt("ctp_flyout_combo")

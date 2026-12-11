@@ -283,16 +283,18 @@ pub fn show_isomers_window(
                     if micro.sites.is_empty() {
                         ui.weak("No ionizable acid/base functional groups detected.");
                     } else {
-                        for s in &micro.sites {
-                            let state_str = if s.is_acid {
-                                if state.target_ph > s.pka { "Deprotonated (-)" } else { "Neutral (H)" }
-                            } else if state.target_ph < s.pka {
-                                "Protonated (+)"
-                            } else {
-                                "Neutral"
-                            };
-                            ui.label(format!("• Atom #{} ({}, pKa ~{:.1}): {state_str}", s.atom_idx + 1, s.label, s.pka));
-                        }
+                        egui::ScrollArea::vertical().id_salt("ph_sites_scroll").max_height(210.0).show(ui, |ui| {
+                            for s in &micro.sites {
+                                let state_str = if s.is_acid {
+                                    if state.target_ph > s.pka { "Deprotonated (-)" } else { "Neutral (H)" }
+                                } else if state.target_ph < s.pka {
+                                    "Protonated (+)"
+                                } else {
+                                    "Neutral"
+                                };
+                                ui.label(format!("• Atom #{} ({}, pKa ~{:.1}): {state_str}", s.atom_idx + 1, s.label, s.pka));
+                            }
+                        });
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -419,7 +421,7 @@ pub fn show_hrms_window(
                         }
                     });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Resolution R:");
                 ui.add(egui::Slider::new(&mut state.hrms_resolution, 5_000.0..=100_000.0).fixed_decimals(0));
                 ui.label("Observed m/z:");
@@ -435,7 +437,7 @@ pub fn show_hrms_window(
             });
 
             // Simulated HRMS profile + centroid stick plot
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(515.0, 150.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(260.0), 150.0), Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, 2.0, Color32::WHITE);
             p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(145)), egui::StrokeKind::Inside);
@@ -552,9 +554,9 @@ pub fn show_markush_window(
                 }
             });
             ui.separator();
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                egui::Grid::new("sar_grid").striped(true).num_columns(9).spacing([8.0, 3.0]).show(ui, |ui| {
-                    for h in ["ID", "R1", "R2", "Formula", "MW", "LogP", "MPO", "QED", "Action"] {
+            egui::ScrollArea::both().id_salt("sar_grid_scroll").max_height(220.0).show(ui, |ui| {
+                egui::Grid::new("sar_grid").striped(true).num_columns(10).spacing([8.0, 3.0]).show(ui, |ui| {
+                    for h in ["ID", "R1", "R2", "Formula", "MW", "LogP", "MPO", "QED", "Alerts", "Action"] {
                         ui.strong(h);
                     }
                     ui.end_row();
@@ -567,6 +569,13 @@ pub fn show_markush_window(
                         ui.label(format!("{:.2}", a.medchem.log_p));
                         ui.label(format!("{:.2}", a.medchem.cns_mpo));
                         ui.label(format!("{:.2}", a.medchem.qed));
+                        let al_cnt = a.medchem.alerts.len();
+                        let al_col = if al_cnt == 0 {
+                            Color32::from_rgb(20, 145, 70)
+                        } else {
+                            Color32::from_rgb(205, 45, 45)
+                        };
+                        ui.label(RichText::new(format!("{al_cnt}")).color(al_col));
                         if ui.small_button("Stamp").clicked() {
                             act = ProSuiteAction::StampMolecule(a.molecule.clone(), "Stamp Analog");
                         }

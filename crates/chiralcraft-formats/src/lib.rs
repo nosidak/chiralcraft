@@ -163,12 +163,12 @@ impl CdxProperty {
     }
 
     /// Decodes a `CDXPoint3D` property (`Head3D`/`Tail3D`/`Center3D`/`MajorAxisEnd3D`/`MinorAxisEnd3D`):
-    /// three INT32 values `(x, y, z)` in 1/65536 pt.
+    /// CDX binary stores three INT32 values `(z, y, x)` in 1/65536 pt; returns `(x, y, z)`.
     pub fn as_3d_point_xyz_pt(&self) -> Option<(f64, f64, f64)> {
         if self.payload.len() == 12 {
-            let x = i32::from_le_bytes(self.payload[0..4].try_into().ok()?) as f64 / 65536.0;
+            let z = i32::from_le_bytes(self.payload[0..4].try_into().ok()?) as f64 / 65536.0;
             let y = i32::from_le_bytes(self.payload[4..8].try_into().ok()?) as f64 / 65536.0;
-            let z = i32::from_le_bytes(self.payload[8..12].try_into().ok()?) as f64 / 65536.0;
+            let x = i32::from_le_bytes(self.payload[8..12].try_into().ok()?) as f64 / 65536.0;
             Some((x, y, z))
         } else {
             None
@@ -2206,9 +2206,9 @@ impl CdxmlDocument {
                         let y = (nums[1] * 65536.0).round() as i32;
                         let z = (nums.get(2).copied().unwrap_or(0.0) * 65536.0).round() as i32;
                         let mut pl = Vec::with_capacity(12);
-                        pl.extend_from_slice(&x.to_le_bytes());
-                        pl.extend_from_slice(&y.to_le_bytes());
                         pl.extend_from_slice(&z.to_le_bytes());
+                        pl.extend_from_slice(&y.to_le_bytes());
+                        pl.extend_from_slice(&x.to_le_bytes());
                         children.push(prop(prop_tag, pl, props));
                     }
                 }
@@ -5048,5 +5048,53 @@ mod tests {
         );
         assert!(CdxmlDocument::parse("<CDXML><page><![CDATA[unterminated</page></CDXML>").is_err());
         assert!(CdxmlDocument::parse("<CDXML><page><?unterminated</page></CDXML>").is_err());
+    }
+
+    #[test]
+    fn test_cdx_point_3d_zyx_byte_order() {
+        let src = r#"<CDXML><page id="1">
+            <graphic id="10" GraphicType="Oval" OvalType="Circle" Center3D="10.00 20.00 30.00"/>
+            <arrow id="11" Tail3D="1.00 2.00 3.00" Head3D="40.00 50.00 60.00"/>
+        </page></CDXML>"#;
+        let cdxml = CdxmlDocument::parse(src).unwrap();
+        let cdx_bytes = cdxml.to_cdx().to_bytes();
+        let cdx = CdxDocument::parse(&cdx_bytes).unwrap();
+
+        fn find_prop(objs: &[CdxObject], tag: u16) -> Option<&CdxProperty> {
+            for obj in objs {
+                for ch in &obj.children {
+                    match ch {
+                        CdxChild::Property(p) if p.tag == tag => return Some(p),
+                        CdxChild::Object(sub) => {
+                            if let Some(found) = find_prop(std::slice::from_ref(sub), tag) {
+                                return Some(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
+
+        let center = find_prop(&cdx.root_objects, CDX_PROP_3D_CENTER).expect("Center3D missing");
+        assert_eq!(center.payload.len(), 12);
+        assert_eq!(i32::from_le_bytes(center.payload[0..4].try_into().unwrap()), 30 * 65536);
+        assert_eq!(i32::from_le_bytes(center.payload[4..8].try_into().unwrap()), 20 * 65536);
+        assert_eq!(i32::from_le_bytes(center.payload[8..12].try_into().unwrap()), 10 * 65536);
+        assert_eq!(center.as_3d_point_xyz_pt(), Some((10.0, 20.0, 30.0)));
+
+        let head = find_prop(&cdx.root_objects, CDX_PROP_3D_HEAD).expect("Head3D missing");
+        assert_eq!(head.payload.len(), 12);
+        assert_eq!(i32::from_le_bytes(head.payload[0..4].try_into().unwrap()), 60 * 65536);
+        assert_eq!(i32::from_le_bytes(head.payload[4..8].try_into().unwrap()), 50 * 65536);
+        assert_eq!(i32::from_le_bytes(head.payload[8..12].try_into().unwrap()), 40 * 65536);
+        assert_eq!(head.as_3d_point_xyz_pt(), Some((40.0, 50.0, 60.0)));
+
+        let rt = CdxmlDocument::parse(&cdx.to_cdxml().to_xml_string()).unwrap();
+        let g = rt.elements.iter().find(|e| e.tag == "graphic").unwrap();
+        let a = rt.elements.iter().find(|e| e.tag == "arrow").unwrap();
+        assert_eq!(g.attr("Center3D"), Some("10.00 20.00 30.00"));
+        assert_eq!(a.attr("Head3D"), Some("40.00 50.00 60.00"));
     }
 }

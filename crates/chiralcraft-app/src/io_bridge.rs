@@ -22,7 +22,7 @@ use chiralcraft_formats::{
     molecule_to_ct, molecule_to_emf, molecule_to_eps, molecule_to_inchi,
     molecule_to_molfile_v3000, molecule_to_sln, molecule_to_smiles,
     molecule_to_tgf, molecules_to_cml, molecules_to_sdf, molecules_to_skc, molfile_to_molecule,
-    molfile_v3000_to_molecule, pdb_to_molecule, poscar_to_molecule_with_cell,
+    pdb_to_molecule, poscar_to_molecule_with_cell,
     quantum_file_to_molecule, reaction_to_rxn_v2000, rxn_to_reaction, sdf_to_molecules,
     skc_to_molecules, smiles_to_molecule, tgf_to_molecules, xyz_to_molecule, CdxmlDocument,
     CdxDocument, CrystalUnitCell, MdlRxnFile, SdfRecord,
@@ -210,11 +210,7 @@ fn load_document_raw(path: &str) -> Result<(InteractiveDocument, Option<CrystalU
             all
         } else if low.ends_with(".mol") {
             let s = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            vec![if s.contains("V3000") {
-                molfile_v3000_to_molecule(&s)?
-            } else {
-                molfile_to_molecule(&s)?
-            }]
+            vec![molfile_to_molecule(&s)?]
         } else if low.ends_with(".ct") {
             vec![ct_to_molecule(&fs::read_to_string(path).map_err(|e| e.to_string())?)?]
         } else if low.ends_with(".cml") {
@@ -270,6 +266,16 @@ fn load_document_raw(path: &str) -> Result<(InteractiveDocument, Option<CrystalU
                 return Err("No valid SMILES entries found in file".to_string());
             }
             out_mols
+        } else if low.ends_with(".inchi") {
+            let txt = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let line = txt
+                .lines()
+                .map(|l| l.trim().trim_start_matches('\u{feff}'))
+                .find(|l| l.starts_with("InChI="))
+                .ok_or_else(|| "No InChI= line found in file".to_string())?;
+            let mut m = crate::chem_ops::inchi_to_molecule(line)?;
+            clean_up_structure_preserving_stereo(&mut m, &[], doc.settings.bond_length_pt);
+            vec![m]
         } else {
             return Err("Unsupported input format".to_string());
         };
@@ -354,7 +360,7 @@ pub fn load_document_or_smiles(input: &str) -> Result<InteractiveDocument, Strin
     let has_known_ext = [
         ".cdxml", ".cdx", ".cds", ".mol", ".sdf", ".sd", ".rxn", ".ct", ".cml", ".tgf",
         ".skc", ".xyz", ".cif", ".pdb", ".svg", ".png", ".pdf", ".out", ".log", ".inp",
-        ".gjf", ".molden", ".smi", ".smiles", ".poscar", ".vasp",
+        ".gjf", ".molden", ".smi", ".smiles", ".inchi", ".poscar", ".vasp",
     ]
     .iter()
     .any(|ext| low.ends_with(ext));
@@ -393,13 +399,17 @@ pub fn save_document_any_styled(
     crossing_clearance_pt: f64,
 ) -> Result<(), String> {
     let low = out_path.to_ascii_lowercase();
+    let (transparent, eff_dark_ink) = match opts.copy_bg {
+        CopyBackground::Transparent => (true, dark_ink),
+        CopyBackground::White => (false, false),
+        CopyBackground::DarkSlide => (false, true),
+    };
     if low.ends_with(".svg") {
-        let transparent = matches!(opts.copy_bg, CopyBackground::Transparent);
         return atomic_write_text(
             out_path,
             &doc.to_svg_styled_padded(
                 transparent,
-                dark_ink,
+                eff_dark_ink,
                 rear_opacity,
                 crossing_clearance_pt,
                 opts.svg_padding_pt,
@@ -407,7 +417,10 @@ pub fn save_document_any_styled(
         );
     }
     if low.ends_with(".pdf") {
-        return atomic_write_bytes(out_path, &doc.to_editable_pdf(dark_ink, opts.svg_padding_pt));
+        return atomic_write_bytes(
+            out_path,
+            &doc.to_editable_pdf(eff_dark_ink, opts.svg_padding_pt),
+        );
     }
     if low.ends_with(".png") {
         return atomic_write_bytes(out_path, &doc.to_editable_png(opts.png_dpi)?);
@@ -446,39 +459,54 @@ pub fn save_document_any_styled(
         return atomic_write_text(out_path, &format!("{}\n", lines.join("\n")));
     }
     if low.ends_with(".rxn") {
-        let split_x = doc
-            .scene
-            .arrows
-            .first()
-            .map(|a| 0.5 * (a.tail.0 + a.head.0))
-            .unwrap_or_else(|| {
-                let mut min_cx = f64::INFINITY;
-                let mut max_cx = f64::NEG_INFINITY;
-                for m in &doc.scene.molecules {
-                    if !m.atoms.is_empty() {
-                        let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64);
-                        min_cx = min_cx.min(cx);
-                        max_cx = max_cx.max(cx);
-                    }
+        let arrow = doc.scene.arrows.first();
+        let fallback_split_x = if arrow.is_none() {
+            let mut min_cx = f64::INFINITY;
+            let mut max_cx = f64::NEG_INFINITY;
+            for m in &doc.scene.molecules {
+                if !m.atoms.is_empty() {
+                    let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64);
+                    min_cx = min_cx.min(cx);
+                    max_cx = max_cx.max(cx);
                 }
-                if min_cx.is_finite() && max_cx.is_finite() {
-                    0.5 * (min_cx + max_cx)
-                } else {
-                    240.0
-                }
-            });
+            }
+            if min_cx.is_finite() && max_cx.is_finite() {
+                0.5 * (min_cx + max_cx)
+            } else {
+                240.0
+            }
+        } else {
+            240.0
+        };
         let mut reactants = Vec::new();
         let mut products = Vec::new();
         for m in &doc.scene.molecules {
-            let cx = if m.atoms.is_empty() {
-                0.0
+            let (cx, cy) = if m.atoms.is_empty() {
+                (0.0, 0.0)
             } else {
-                m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64)
+                let n = m.atoms.len() as f64;
+                (
+                    m.atoms.iter().map(|a| a.x).sum::<f64>() / n,
+                    m.atoms.iter().map(|a| a.y).sum::<f64>() / n,
+                )
             };
-            if cx <= split_x {
-                reactants.push(m.clone());
+            let is_product = if let Some(a) = arrow {
+                let mx = 0.5 * (a.tail.0 + a.head.0);
+                let my = 0.5 * (a.tail.1 + a.head.1);
+                let proj = (cx - mx) * (a.head.0 - a.tail.0) + (cy - my) * (a.head.1 - a.tail.1);
+                let signed = if a.arrowhead_head == "Retrosynthetic" {
+                    -proj
+                } else {
+                    proj
+                };
+                signed > 0.0
             } else {
+                cx > fallback_split_x
+            };
+            if is_product {
                 products.push(m.clone());
+            } else {
+                reactants.push(m.clone());
             }
         }
         let rxn = MdlRxnFile {
@@ -650,6 +678,146 @@ mod audit_b_io_tests {
         let parsed = rxn_to_reaction(&fs::read_to_string(&rxn_path2).unwrap()).unwrap();
         assert_eq!(parsed.reactants.len(), 2);
         assert_eq!(parsed.products.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_inchi_file_roundtrip_and_known_extension() {
+        let dir = std::env::temp_dir().join(format!("cc_inchi_rt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let inchi_path = dir.join("ethanol.inchi");
+
+        let mut mol = smiles_to_molecule("CCO").unwrap();
+        clean_up_structure_preserving_stereo(&mut mol, &[], 14.4);
+        let mut doc =
+            InteractiveDocument::new_saved_seed("ethanol", DocumentSettings::acs_document_1996());
+        doc.scene.molecules.push(mol);
+
+        save_document_any(&doc, &inchi_path.to_string_lossy()).unwrap();
+        let loaded = load_document_any(&inchi_path.to_string_lossy()).unwrap();
+        assert_eq!(loaded.scene.molecules.len(), 1);
+        assert_eq!(loaded.scene.molecules[0].atoms.len(), 3);
+        assert_eq!(
+            loaded.scene.molecules[0].compute_formula_properties().get_formula(),
+            "C2H6O"
+        );
+        // Bare nonexistent `.inchi` filename must be routed to file loading (not SMILES parsing).
+        let err = load_document_or_smiles("nonexistent_chiralcraft_test.inchi").unwrap_err();
+        assert!(!err.contains("Unsupported input format"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v2000_mol_with_v3000_in_title_loads_cleanly() {
+        let dir = std::env::temp_dir().join(format!("cc_v2k_title_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mol_path = dir.join("title_v3000.mol");
+        let v2000 = concat!(
+            "Sample V3000 reference in title\n",
+            "  ChiralCraft\n",
+            "\n",
+            "  2  1  0  0  0  0  0  0  0  0999 V2000\n",
+            "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "    1.5400    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            "  1  2  1  0  0  0  0\n",
+            "M  END\n",
+        );
+        fs::write(&mol_path, v2000).unwrap();
+
+        let doc = load_document_any(&mol_path.to_string_lossy()).unwrap();
+        assert_eq!(doc.scene.molecules.len(), 1);
+        assert_eq!(doc.scene.molecules[0].atoms.len(), 2);
+        assert_eq!(doc.scene.molecules[0].atoms[0].z, 6);
+        assert_eq!(doc.scene.molecules[0].atoms[1].z, 8);
+        assert_eq!(doc.scene.molecules[0].bonds.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_svg_save_copy_background_dark_slide_and_white() {
+        let dir = std::env::temp_dir().join(format!("cc_svg_bg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dark_path = dir.join("dark.svg");
+        let white_path = dir.join("white.svg");
+
+        let mut mol = smiles_to_molecule("CCO").unwrap();
+        clean_up_structure_preserving_stereo(&mut mol, &[], 14.4);
+        let mut doc =
+            InteractiveDocument::new_saved_seed("bg_test", DocumentSettings::acs_document_1996());
+        doc.scene.molecules.push(mol);
+
+        let dark_opts = ExportOptions {
+            copy_bg: CopyBackground::DarkSlide,
+            ..ExportOptions::default()
+        };
+        save_document_any_styled(&doc, &dark_path.to_string_lossy(), dark_opts, false, 0.45, 3.6)
+            .unwrap();
+        let dark_svg = fs::read_to_string(&dark_path).unwrap();
+        assert!(dark_svg.contains("fill=\"#1E222A\""), "DarkSlide must emit dark background");
+        assert!(dark_svg.contains("#F2F5F9"), "DarkSlide must emit light ink");
+
+        let white_opts = ExportOptions {
+            copy_bg: CopyBackground::White,
+            ..ExportOptions::default()
+        };
+        save_document_any_styled(&doc, &white_path.to_string_lossy(), white_opts, true, 0.45, 3.6)
+            .unwrap();
+        let white_svg = fs::read_to_string(&white_path).unwrap();
+        assert!(white_svg.contains("fill=\"white\""), "White must emit white background");
+        assert!(!white_svg.contains("#F2F5F9"), "White must override dark_ink to dark strokes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rxn_export_rtl_and_retrosynthetic_arrows() {
+        let dir = std::env::temp_dir().join(format!("cc_rxn_rtl_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let rtl_path = dir.join("rtl.rxn");
+        let retro_path = dir.join("retro.rxn");
+
+        let shift_mol = |smi: &str, x0: f64| {
+            let mut m = smiles_to_molecule(smi).unwrap();
+            clean_up_structure_preserving_stereo(&mut m, &[], 14.4);
+            let cx = m.atoms.iter().map(|a| a.x).sum::<f64>() / (m.atoms.len() as f64);
+            let cy = m.atoms.iter().map(|a| a.y).sum::<f64>() / (m.atoms.len() as f64);
+            for a in &mut m.atoms {
+                a.x += x0 - cx;
+                a.y += 100.0 - cy;
+            }
+            m
+        };
+
+        // RTL arrow: right-hand C6H6 (6 atoms) is reactant, left-hand CCO (3 atoms) is product.
+        let mut doc =
+            InteractiveDocument::new_saved_seed("rtl", DocumentSettings::acs_document_1996());
+        doc.scene.molecules.push(shift_mol("CCO", 60.0));
+        doc.scene.molecules.push(shift_mol("c1ccccc1", 260.0));
+        doc.scene.arrows.push(SceneArrow {
+            id: 90,
+            tail: (200.0, 100.0),
+            head: (120.0, 100.0),
+            arrowhead_head: "Full".to_string(),
+            arrowhead_tail: None,
+            no_go: None,
+            dipole: false,
+        });
+        save_document_any(&doc, &rtl_path.to_string_lossy()).unwrap();
+        let parsed = rxn_to_reaction(&fs::read_to_string(&rtl_path).unwrap()).unwrap();
+        assert_eq!(parsed.reactants.len(), 1);
+        assert_eq!(parsed.products.len(), 1);
+        assert_eq!(parsed.reactants[0].atoms.len(), 6, "right-side molecule must be reactant for RTL arrow");
+        assert_eq!(parsed.products[0].atoms.len(), 3, "left-side molecule must be product for RTL arrow");
+
+        // Retrosynthetic LTR arrow (Target => Synthon): left Target (3 atoms) is product, right Synthon (6 atoms) is reactant.
+        doc.scene.arrows[0].tail = (120.0, 100.0);
+        doc.scene.arrows[0].head = (200.0, 100.0);
+        doc.scene.arrows[0].arrowhead_head = "Retrosynthetic".to_string();
+        save_document_any(&doc, &retro_path.to_string_lossy()).unwrap();
+        let retro_parsed = rxn_to_reaction(&fs::read_to_string(&retro_path).unwrap()).unwrap();
+        assert_eq!(retro_parsed.reactants.len(), 1);
+        assert_eq!(retro_parsed.products.len(), 1);
+        assert_eq!(retro_parsed.reactants[0].atoms.len(), 6, "synthon at arrow head must be reactant");
+        assert_eq!(retro_parsed.products[0].atoms.len(), 3, "target at arrow tail must be product");
         let _ = fs::remove_dir_all(&dir);
     }
 }

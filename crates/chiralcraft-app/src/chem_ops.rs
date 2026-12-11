@@ -765,10 +765,10 @@ fn parse_inchi_h_segment(seg: &str, offset: usize, comp_end: usize, h_counts: &m
             '(' => {
                 // Mobile-H group: `(H,5,6)` or `(H2,5,6,7)` or `(H-,3,4)`
                 pos += 1;
-                let mut mob_h = 0i32;
+                let mut mob_h = 0usize;
                 if pos < chars.len() && chars[pos] == 'H' {
                     pos += 1;
-                    mob_h = read_num(&chars, &mut pos).unwrap_or(1) as i32;
+                    mob_h = read_num(&chars, &mut pos).unwrap_or(1);
                 }
                 let mut cands: Vec<usize> = Vec::new();
                 while pos < chars.len() && chars[pos] != ')' {
@@ -798,13 +798,13 @@ fn parse_inchi_h_segment(seg: &str, offset: usize, comp_end: usize, h_counts: &m
                     pos += 1;
                 }
                 if mob_h > 0 && !cands.is_empty() {
-                    let mut rem = mob_h;
-                    let mut ci = 0usize;
-                    while rem > 0 {
-                        let target = cands[ci % cands.len()];
-                        h_counts[target] = h_counts[target].saturating_add(1);
-                        rem -= 1;
-                        ci += 1;
+                    let max_mob_h = cands.len().saturating_mul(8);
+                    let clamped = mob_h.min(max_mob_h);
+                    let q = (clamped / cands.len()).min(i32::MAX as usize) as i32;
+                    let r = clamped % cands.len();
+                    for (idx, &target) in cands.iter().enumerate() {
+                        let add = q.saturating_add(if idx < r { 1 } else { 0 });
+                        h_counts[target] = h_counts[target].saturating_add(add);
                     }
                 }
             }
@@ -1282,5 +1282,11 @@ mod tests {
         });
         assert!(clean_up_reaction(&mut scene));
         assert!(scene.arrows[0].head.0 < scene.arrows[0].tail.0);
+    }
+
+    #[test]
+    fn test_inchi_malformed_mobile_h_count_returns_immediately() {
+        let mol = inchi_to_molecule("InChI=1S/C2H4O2/c1-2(3)4/h(H999999999,3,4)").unwrap();
+        assert_eq!(mol.atoms.len(), 4);
     }
 }

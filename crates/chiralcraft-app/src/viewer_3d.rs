@@ -166,7 +166,7 @@ pub fn measure_dihedral_y_down_deg(
     })
 }
 
-fn molecule_signature(mol: &ChemMolecule) -> String {
+pub fn molecule_signature(mol: &ChemMolecule) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -292,8 +292,13 @@ pub fn show_3d_viewer_window(
                             .fixed_decimals(1)
                             .text("Amp"),
                     );
+                    let vib_lbl_col = if ui.visuals().dark_mode {
+                        Color32::from_rgb(80, 210, 255)
+                    } else {
+                        Color32::from_rgb(0, 105, 165)
+                    };
                     ui.colored_label(
-                        Color32::from_rgb(50, 195, 255),
+                        vib_lbl_col,
                         format!("v = {:.1} cm^-1 ({})", anim.wavenumber_cm1, anim.label),
                     );
                     if ui.small_button("× Stop").clicked() {
@@ -308,7 +313,8 @@ pub fn show_3d_viewer_window(
                 state.vib_anim = None;
             }
 
-            let avail = Vec2::new(ui.available_width().max(260.0), (ui.available_height() - 36.0).max(200.0));
+            let footer_h = if state.last_opt_summary.is_empty() { 54.0 } else { 72.0 };
+            let avail = Vec2::new(ui.available_width().max(260.0), (ui.available_height() - footer_h).max(180.0));
             let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
             if resp.dragged() {
                 let d = resp.drag_delta();
@@ -438,6 +444,7 @@ pub fn show_3d_viewer_window(
                         zx.partial_cmp(&zy).unwrap_or(std::cmp::Ordering::Equal)
                     });
 
+                    let mut projected_atoms: Vec<(Pos2, f32)> = vec![(Pos2::ZERO, 0.0); mol.atoms.len()];
                     for item in items {
                         match item {
                             DrawItem::Bond { a, b, order, .. } => {
@@ -474,6 +481,7 @@ pub fn show_3d_viewer_window(
                                 let atom = &mol.atoms[idx];
                                 let (pos, persp) = project(rot_pts[idx]);
                                 if state.mode == RenderMode3d::Wireframe {
+                                    projected_atoms[idx] = (pos, 0.0);
                                     if state.show_labels {
                                         let sym = get_element(atom.z).map(|e| e.symbol).unwrap_or("?");
                                         let lcol = if state.dark_bg { Color32::WHITE } else { Color32::BLACK };
@@ -494,6 +502,7 @@ pub fn show_3d_viewer_window(
                                     RenderMode3d::SpaceFilling => 19.0 * vdw_radius_factor(atom.z) * persp * state.zoom.sqrt(),
                                     RenderMode3d::Wireframe => 0.0,
                                 };
+                                projected_atoms[idx] = (pos, rad);
                                 // Shaded sphere: dark rim + base fill + bright specular highlight
                                 let rim = Color32::from_rgb(
                                     (base_col.r() as f32 * 0.45) as u8,
@@ -522,7 +531,11 @@ pub fn show_3d_viewer_window(
                     // Draw vibrational displacement vectors when animating a quantum normal mode
                     if let Some(anim) = &state.vib_anim {
                         if anim.show_vectors {
-                            let vec_col = Color32::from_rgb(255, 205, 45);
+                            let vec_col = if state.dark_bg {
+                                Color32::from_rgb(255, 205, 45)
+                            } else {
+                                Color32::from_rgb(175, 95, 0)
+                            };
                             for (idx, pt) in rot_pts.iter().enumerate() {
                                 if let Some(v) = anim.mode_vectors.get(idx) {
                                     let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -544,15 +557,15 @@ pub fn show_3d_viewer_window(
                             }
                         }
                     }
-                    // Click-to-measure: pick front-most projected atom within hit radius on primary click!
+                    // Click-to-measure: pick front-most projected atom within rendered sphere (or 14px min) on primary click!
                     state.measure_atoms.retain(|&i| i < mol.atoms.len());
                     if resp.clicked() {
                         if let Some(cpos) = resp.interact_pointer_pos() {
                             let mut best: Option<(usize, f64, f32)> = None;
                             for (idx, pt) in rot_pts.iter().enumerate() {
-                                let sp = project(*pt).0;
+                                let (sp, rad) = projected_atoms[idx];
                                 let d = sp.distance(cpos);
-                                if d < 16.0 {
+                                if d < rad.max(14.0) {
                                     let better = match best {
                                         None => true,
                                         Some((_, bz, bd)) => pt.2 > bz + 1e-6 || ((pt.2 - bz).abs() <= 1e-6 && d < bd),
@@ -575,17 +588,22 @@ pub fn show_3d_viewer_window(
                         }
                     }
 
-                    // Highlight measured atoms in bright cyan rings
+                    // Highlight measured atoms in high-contrast cyan (dark stage) or dark teal (light stage)
+                    let meas_ring_col = if state.dark_bg {
+                        Color32::from_rgb(50, 230, 255)
+                    } else {
+                        Color32::from_rgb(0, 105, 130)
+                    };
                     for (ord_k, &mai) in state.measure_atoms.iter().enumerate() {
-                        if let Some(&pt) = rot_pts.get(mai) {
-                            let sp = project(pt).0;
-                            p.circle_stroke(sp, 11.0, Stroke::new(2.0_f32, Color32::from_rgb(50, 230, 255)));
+                        if let Some(&(sp, rad)) = projected_atoms.get(mai) {
+                            let ring_r = (rad + 2.5).max(11.0);
+                            p.circle_stroke(sp, ring_r, Stroke::new(2.0_f32, meas_ring_col));
                             p.text(
-                                sp + Vec2::new(11.0, -11.0),
+                                sp + Vec2::new(ring_r, -ring_r),
                                 egui::Align2::LEFT_BOTTOM,
                                 format!("M{}", ord_k + 1),
                                 FontId::proportional(9.5),
-                                Color32::from_rgb(50, 230, 255),
+                                meas_ring_col,
                             );
                         }
                     }
@@ -600,12 +618,17 @@ pub fn show_3d_viewer_window(
                         _ => None,
                     };
                     if let Some(mt) = meas_txt {
+                        let meas_txt_col = if state.dark_bg {
+                            Color32::from_rgb(80, 235, 255)
+                        } else {
+                            Color32::from_rgb(0, 105, 130)
+                        };
                         p.text(
                             Pos2::new(rect.min.x + 8.0, rect.min.y + 8.0),
                             egui::Align2::LEFT_TOP,
                             mt,
                             FontId::proportional(11.0),
-                            Color32::from_rgb(80, 235, 255),
+                            meas_txt_col,
                         );
                     }
 

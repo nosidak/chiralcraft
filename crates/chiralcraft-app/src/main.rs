@@ -660,6 +660,51 @@ fn merge_scene_into_doc_tx(
     total
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneObjRef {
+    Arrow(usize),
+    Curve(usize),
+    Graphic(usize),
+    Table(usize),
+    Tlc(usize),
+    EnergyProfile(usize),
+    GelPlate(usize),
+}
+
+#[inline]
+fn point_to_segment_dist(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let vx = x2 - x1;
+    let vy = y2 - y1;
+    let l2 = vx * vx + vy * vy;
+    if l2 <= 1e-12 {
+        return (px - x1).hypot(py - y1);
+    }
+    let t = (((px - x1) * vx + (py - y1) * vy) / l2).clamp(0.0, 1.0);
+    (x1 + t * vx - px).hypot(y1 + t * vy - py)
+}
+
+fn curve_hit(c: &SceneCurve, x: f64, y: f64, tol: f64) -> bool {
+    if c.points.is_empty() {
+        return false;
+    }
+    if c.points.len() == 1 {
+        return (c.points[0].0 - x).hypot(c.points[0].1 - y) <= tol;
+    }
+    for w in c.points.windows(2) {
+        if point_to_segment_dist(x, y, w[0].0, w[0].1, w[1].0, w[1].1) <= tol {
+            return true;
+        }
+    }
+    if c.closed && c.points.len() >= 3 {
+        let last = c.points[c.points.len() - 1];
+        let first = c.points[0];
+        if point_to_segment_dist(x, y, last.0, last.1, first.0, first.1) <= tol {
+            return true;
+        }
+    }
+    false
+}
+
 struct ChiralCraftApp {
     tabs: Vec<OpenDocTab>,
     active_tab: usize,
@@ -692,6 +737,7 @@ struct ChiralCraftApp {
     dragging_single_atom: Option<(usize, usize)>,
     dragging_selected_move: bool,
     dragging_caption: Option<usize>,
+    dragging_scene_obj: Option<SceneObjRef>,
     drag_ctrl_copy: bool,
     lasso_pts: Vec<(f64, f64)>,
     eraser_pts: Vec<(f64, f64)>,
@@ -887,6 +933,7 @@ impl ChiralCraftApp {
             dragging_single_atom: None,
             dragging_selected_move: false,
             dragging_caption: None,
+            dragging_scene_obj: None,
             drag_ctrl_copy: false,
             lasso_pts: Vec::new(),
             eraser_pts: Vec::new(),
@@ -2234,6 +2281,7 @@ impl ChiralCraftApp {
         self.dragging_single_atom = None;
         self.dragging_selected_move = false;
         self.dragging_caption = None;
+        self.dragging_scene_obj = None;
         self.drag_ctrl_copy = false;
         self.lasso_pts.clear();
         self.eraser_pts.clear();
@@ -2258,14 +2306,7 @@ impl ChiralCraftApp {
         self.active_tab = idx;
         self.viewer_3d.unit_cell = self.tabs[idx].unit_cell.clone();
         self.reset_transient_interaction_state();
-        if matches!(
-            self.dialog,
-            ActiveDialog::AtomProperties { .. }
-                | ActiveDialog::BondProperties { .. }
-                | ActiveDialog::EditCaption { .. }
-        ) {
-            self.dialog = ActiveDialog::None;
-        }
+        self.dialog = ActiveDialog::None;
         self.nmr_prediction = None;
         self.nmr_selected_atom = None;
         self.nmr_mol_sig.clear();
@@ -2806,6 +2847,7 @@ impl ChiralCraftApp {
                 };
                 self.ui_theme = th;
                 Self::apply_theme(ctx, th);
+                self.persist_user_config();
                 self.status_msg = format!("Switched theme to {t}");
             }
             PaletteCommandAction::CatalyticCycle(mode) => match mode {
@@ -2852,6 +2894,7 @@ impl ChiralCraftApp {
             },
             PaletteCommandAction::SetExportDpi(dpi) => {
                 self.export_opts.png_dpi = dpi.clamp(72, 1200);
+                self.persist_user_config();
                 self.status_msg = format!("Set PNG export resolution to {} DPI", self.export_opts.png_dpi);
             }
             PaletteCommandAction::InsertSpecialCore(core) => {
@@ -3047,6 +3090,10 @@ impl ChiralCraftApp {
             DockQuantumAction::RunLocalQc(backend) => {
                 self.launch_local_quantum_ir(backend);
             }
+            DockQuantumAction::CancelQcJob => {
+                self.qc_runner.cancel();
+                self.status_msg = "Cancelled local quantum IR calculation".to_string();
+            }
             DockQuantumAction::RedetectQcBinaries => {
                 self.qc_runner.redetect(
                     &self.user_config.xtb_path,
@@ -3191,6 +3238,10 @@ impl ChiralCraftApp {
                 vectors,
             } => {
                 self.viewer_3d.open = true;
+                self.viewer_3d.last_mol_sig = self
+                    .active_mol()
+                    .map(crate::viewer_3d::molecule_signature)
+                    .unwrap_or_default();
                 self.viewer_3d.vib_anim = Some(VibrationalAnimState {
                     base_mol_3d: geom_3d,
                     wavenumber_cm1,
@@ -3233,10 +3284,17 @@ impl ChiralCraftApp {
         );
         let lifted = lift_molecule_2d_to_3d(&mol);
         self.qc_runner.start_ir_job(backend, &lifted, cache_key, spec, bin_path);
+        let target_engine = match backend {
+            QcRunBackend::XtbGfn2 => IrEngineMode::XtbGfn2,
+            QcRunBackend::XtbGfnFf => IrEngineMode::XtbGfnFf,
+            QcRunBackend::OrcaDft | QcRunBackend::GaussianDft => IrEngineMode::QuantumImported,
+        };
+        self.omni_suite.show_spectroscopy = true;
+        self.omni_suite.spec_tab = SpecTab::FtIr;
+        self.omni_suite.ir_engine = target_engine;
         if let Some(hit) = self.qc_runner.last_outcome.clone().filter(|_| !self.qc_runner.running) {
             self.omni_suite.ir_render.scale_factor = hit.ir_prediction.default_scale_factor;
             self.omni_suite.ir_render.use_per_band_widths = false;
-            self.omni_suite.ir_engine = IrEngineMode::QuantumImported;
             self.omni_suite.ir_status_msg = format!(
                 "Cached {} ({} modes)",
                 hit.ir_prediction.source.label(),
@@ -3247,8 +3305,6 @@ impl ChiralCraftApp {
             self.quantum.parsed_report = Some(hit.report);
             self.status_msg = "Loaded cached quantum FTIR spectrum".into();
         } else {
-            self.omni_suite.show_spectroscopy = true;
-            self.omni_suite.spec_tab = SpecTab::FtIr;
             self.status_msg = format!("Running {} harmonic FTIR in background...", backend.label());
         }
     }
@@ -3477,19 +3533,121 @@ impl ChiralCraftApp {
 
     fn hit_caption(&self, dx: f64, dy: f64) -> Option<usize> {
         for (ci, c) in self.doc().scene.captions.iter().enumerate().rev() {
-            let w = (c.text.chars().count() as f64 * 5.6).max(24.0);
+            let max_chars = c.text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            let n_lines = c.text.lines().count().max(1) as f64;
+            let char_w = (self.doc().settings.caption_size_pt * 0.56).max(4.5);
+            let w = (max_chars as f64 * char_w).max(24.0);
+            let half_h = (n_lines * self.doc().settings.caption_size_pt * 0.65).max(9.0);
             let (x1, x2) = match c.justification {
                 LabelJustification::Center | LabelJustification::Above | LabelJustification::Below => {
                     (c.x - 0.5 * w - 5.0, c.x + 0.5 * w + 5.0)
                 }
                 LabelJustification::Right => (c.x - w - 5.0, c.x + 5.0),
-                LabelJustification::Left | LabelJustification::Auto => (c.x - 5.0, c.x + w + 5.0),
+                LabelJustification::Left | LabelJustification::Auto => match self.text_align {
+                    TextAlign::Center | TextAlign::StackedAbove => {
+                        (c.x - 0.5 * w - 5.0, c.x + 0.5 * w + 5.0)
+                    }
+                    TextAlign::Right => (c.x - w - 5.0, c.x + 5.0),
+                    TextAlign::Left | TextAlign::Justify | TextAlign::Automatic => {
+                        (c.x - 5.0, c.x + w + 5.0)
+                    }
+                },
             };
-            if dx >= x1 && dx <= x2 && (dy - c.y).abs() <= 9.0 {
+            if dx >= x1 && dx <= x2 && (dy - c.y).abs() <= half_h {
                 return Some(ci);
             }
         }
         None
+    }
+
+    fn hit_scene_obj(&self, x: f64, y: f64) -> Option<SceneObjRef> {
+        let s = &self.doc().scene;
+        for (i, a) in s.arrows.iter().enumerate().rev() {
+            if point_to_segment_dist(x, y, a.tail.0, a.tail.1, a.head.0, a.head.1) <= 7.0 {
+                return Some(SceneObjRef::Arrow(i));
+            }
+        }
+        for (i, c) in s.curves.iter().enumerate().rev() {
+            if curve_hit(c, x, y, 7.0) {
+                return Some(SceneObjRef::Curve(i));
+            }
+        }
+        let in_bbox = |b: (f64, f64, f64, f64)| -> bool {
+            let (x1, y1, x2, y2) = (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3));
+            x >= x1 - 4.0 && x <= x2 + 4.0 && y >= y1 - 4.0 && y <= y2 + 4.0
+        };
+        for (i, t) in s.tlc_plates.iter().enumerate().rev() {
+            if in_bbox(t.bbox) {
+                return Some(SceneObjRef::Tlc(i));
+            }
+        }
+        for (i, t) in s.tables.iter().enumerate().rev() {
+            if in_bbox(t.bbox) {
+                return Some(SceneObjRef::Table(i));
+            }
+        }
+        for (i, ep) in s.energy_profiles.iter().enumerate().rev() {
+            if in_bbox(ep.bbox) {
+                return Some(SceneObjRef::EnergyProfile(i));
+            }
+        }
+        for (i, gp) in s.gel_plates.iter().enumerate().rev() {
+            if in_bbox(gp.bbox) {
+                return Some(SceneObjRef::GelPlate(i));
+            }
+        }
+        for (i, g) in s.graphics.iter().enumerate().rev() {
+            if in_bbox(g.bbox) {
+                return Some(SceneObjRef::Graphic(i));
+            }
+        }
+        None
+    }
+
+    fn translate_scene_obj_tx(&mut self, obj: SceneObjRef, dx: f64, dy: f64) {
+        self.doc_mut().apply_scene_tx("Move Object", |scene, _| match obj {
+            SceneObjRef::Arrow(i) => {
+                if let Some(a) = scene.arrows.get_mut(i) {
+                    a.tail.0 += dx;
+                    a.tail.1 += dy;
+                    a.head.0 += dx;
+                    a.head.1 += dy;
+                }
+            }
+            SceneObjRef::Curve(i) => {
+                if let Some(c) = scene.curves.get_mut(i) {
+                    for pt in &mut c.points {
+                        pt.0 += dx;
+                        pt.1 += dy;
+                    }
+                }
+            }
+            SceneObjRef::Graphic(i) => {
+                if let Some(g) = scene.graphics.get_mut(i) {
+                    g.bbox = (g.bbox.0 + dx, g.bbox.1 + dy, g.bbox.2 + dx, g.bbox.3 + dy);
+                }
+            }
+            SceneObjRef::Table(i) => {
+                if let Some(t) = scene.tables.get_mut(i) {
+                    t.bbox = (t.bbox.0 + dx, t.bbox.1 + dy, t.bbox.2 + dx, t.bbox.3 + dy);
+                }
+            }
+            SceneObjRef::Tlc(i) => {
+                if let Some(t) = scene.tlc_plates.get_mut(i) {
+                    t.bbox = (t.bbox.0 + dx, t.bbox.1 + dy, t.bbox.2 + dx, t.bbox.3 + dy);
+                }
+            }
+            SceneObjRef::EnergyProfile(i) => {
+                if let Some(ep) = scene.energy_profiles.get_mut(i) {
+                    ep.bbox = (ep.bbox.0 + dx, ep.bbox.1 + dy, ep.bbox.2 + dx, ep.bbox.3 + dy);
+                }
+            }
+            SceneObjRef::GelPlate(i) => {
+                if let Some(gp) = scene.gel_plates.get_mut(i) {
+                    gp.bbox = (gp.bbox.0 + dx, gp.bbox.1 + dy, gp.bbox.2 + dx, gp.bbox.3 + dy);
+                }
+            }
+        });
     }
 
     fn expand_selection_with_groups(&mut self) {
@@ -4388,7 +4546,7 @@ impl ChiralCraftApp {
                 });
             }
             Tool::ChemSymbol | Tool::SymbolMinus | Tool::SymbolRadical | Tool::SymbolLonePair => {
-                if let Some((mi, ai)) = self.hit_atom(dx, dy, 6.0) {
+                if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
                     let t = self.tool;
                     self.doc_mut().apply_scene_tx("Atom Symbol", |scene, _| {
                         if let Some(a) = scene.molecules.get_mut(mi).and_then(|m| m.atoms.get_mut(ai)) {
@@ -4454,7 +4612,7 @@ impl ChiralCraftApp {
                 self.show_object_inspector = true;
             }
             Tool::Eraser => {
-                if let Some((mi, ai)) = self.hit_atom(dx, dy, 6.0) {
+                if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
                     let mut mol_removed = false;
                     let mut removed_bonds: Vec<usize> = Vec::new();
                     self.doc_mut().apply_scene_tx("Erase Atom", |scene, _| {
@@ -4492,7 +4650,7 @@ impl ChiralCraftApp {
                         self.tab_mut().remap_after_mol_removal(&[mi]);
                     }
                     self.sanitize_state();
-                } else if let Some((mi, bi)) = self.hit_bond(dx, dy, 5.0) {
+                } else if let Some((mi, bi)) = self.hit_bond(dx, dy, btol) {
                     self.doc_mut().apply_scene_tx("Erase Bond", |scene, _| {
                         if let Some(mol) = scene.molecules.get_mut(mi) {
                             if bi < mol.bonds.len() {
@@ -4510,23 +4668,22 @@ impl ChiralCraftApp {
                 } else {
                     // Only push an Undo transaction when an actual non-molecule object is hit!
                     let hit_arrow = self.doc().scene.arrows.iter().position(|a| {
-                        let (vx, vy) = (a.head.0 - a.tail.0, a.head.1 - a.tail.1);
-                        let l2 = (vx * vx + vy * vy).max(1e-6);
-                        let t = (((dx - a.tail.0) * vx + (dy - a.tail.1) * vy) / l2).clamp(0.0, 1.0);
-                        (a.tail.0 + t * vx - dx).hypot(a.tail.1 + t * vy - dy) <= 7.0
+                        point_to_segment_dist(dx, dy, a.tail.0, a.tail.1, a.head.0, a.head.1) <= 7.0
                     });
                     let hit_curve = self.doc().scene.curves.iter().position(|c| {
-                        c.points.iter().any(|&(px, py)| (px - dx).hypot(py - dy) <= 10.0)
+                        curve_hit(c, dx, dy, 7.0)
                     });
                     let hit_graphic = self.doc().scene.graphics.iter().position(|g| {
                         let (x1, y1, x2, y2) = (g.bbox.0.min(g.bbox.2), g.bbox.1.min(g.bbox.3), g.bbox.0.max(g.bbox.2), g.bbox.1.max(g.bbox.3));
                         dx >= x1 - 5.0 && dx <= x2 + 5.0 && dy >= y1 - 5.0 && dy <= y2 + 5.0
                     });
                     let hit_table = self.doc().scene.tables.iter().position(|t| {
-                        dx >= t.bbox.0 - 4.0 && dx <= t.bbox.2 + 4.0 && dy >= t.bbox.1 - 4.0 && dy <= t.bbox.3 + 4.0
+                        let (x1, y1, x2, y2) = (t.bbox.0.min(t.bbox.2), t.bbox.1.min(t.bbox.3), t.bbox.0.max(t.bbox.2), t.bbox.1.max(t.bbox.3));
+                        dx >= x1 - 4.0 && dx <= x2 + 4.0 && dy >= y1 - 4.0 && dy <= y2 + 4.0
                     });
                     let hit_tlc = self.doc().scene.tlc_plates.iter().position(|t| {
-                        dx >= t.bbox.0 - 4.0 && dx <= t.bbox.2 + 4.0 && dy >= t.bbox.1 - 4.0 && dy <= t.bbox.3 + 4.0
+                        let (x1, y1, x2, y2) = (t.bbox.0.min(t.bbox.2), t.bbox.1.min(t.bbox.3), t.bbox.0.max(t.bbox.2), t.bbox.1.max(t.bbox.3));
+                        dx >= x1 - 4.0 && dx <= x2 + 4.0 && dy >= y1 - 4.0 && dy <= y2 + 4.0
                     });
                     let hit_ep = self.doc().scene.energy_profiles.iter().position(|ep| {
                         let (x1, y1, x2, y2) = (ep.bbox.0.min(ep.bbox.2), ep.bbox.1.min(ep.bbox.3), ep.bbox.0.max(ep.bbox.2), ep.bbox.1.max(ep.bbox.3));
@@ -4535,6 +4692,9 @@ impl ChiralCraftApp {
                     let hit_gel = self.doc().scene.gel_plates.iter().position(|gp| {
                         let (x1, y1, x2, y2) = (gp.bbox.0.min(gp.bbox.2), gp.bbox.1.min(gp.bbox.3), gp.bbox.0.max(gp.bbox.2), gp.bbox.1.max(gp.bbox.3));
                         dx >= x1 - 4.0 && dx <= x2 + 4.0 && dy >= y1 - 4.0 && dy <= y2 + 4.0
+                    });
+                    let hit_arom = self.doc().scene.aromatic_circles.iter().position(|ac| {
+                        (ac.center_x - dx).hypot(ac.center_y - dy) <= ac.radius + 4.0
                     });
                     if let Some(ai) = hit_arrow {
                         self.doc_mut().apply_scene_tx("Erase Arrow", |s, _| { if ai < s.arrows.len() { s.arrows.remove(ai); } });
@@ -4551,6 +4711,8 @@ impl ChiralCraftApp {
                     } else if let Some(gi) = hit_gel {
                         self.doc_mut().apply_scene_tx("Erase Gel Plate", |s, _| { if gi < s.gel_plates.len() { s.gel_plates.remove(gi); } });
                         self.status_msg = "Erased Gel Electrophoresis Plate".to_string();
+                    } else if let Some(ri) = hit_arom {
+                        self.doc_mut().apply_scene_tx("Erase Aromatic Circle", |s, _| { if ri < s.aromatic_circles.len() { s.aromatic_circles.remove(ri); } });
                     }
                 }
             }
@@ -4830,6 +4992,23 @@ impl ChiralCraftApp {
             self.handle_canvas_click(sx, sy, shift);
             return;
         }
+        if self.active_element_z.is_some()
+            || matches!(
+                self.tool,
+                Tool::TextLabel
+                    | Tool::Orbital
+                    | Tool::OrbitalS
+                    | Tool::OrbitalD
+                    | Tool::ChemSymbol
+                    | Tool::SymbolMinus
+                    | Tool::SymbolRadical
+                    | Tool::SymbolLonePair
+                    | Tool::Templates
+            )
+        {
+            self.handle_canvas_click(sx, sy, shift);
+            return;
+        }
         let blen = self.doc().settings.bond_length_pt;
         let atol = self.atom_hit_tol();
         let btol = self.bond_hit_tol();
@@ -4911,6 +5090,10 @@ impl ChiralCraftApp {
                             cap.y += dy;
                         }
                     });
+                    return;
+                }
+                if let Some(obj) = self.dragging_scene_obj {
+                    self.translate_scene_obj_tx(obj, ex - sx, ey - sy);
                     return;
                 }
                 if self.dragging_selected_move && !self.tab().selected_mols.is_empty() {
@@ -5055,7 +5238,7 @@ impl ChiralCraftApp {
                 }
             }
             Tool::ReactionMap => {
-                if let (Some(a1), Some(a2)) = (self.drag_start_atom, self.hit_atom(ex, ey, 7.0)) {
+                if let (Some(a1), Some(a2)) = (self.drag_start_atom, self.hit_atom(ex, ey, atol)) {
                     if a1 != a2 {
                         let id = self.tab().next_rxn_map_id;
                         self.tab_mut().next_rxn_map_id += 1;
@@ -5066,15 +5249,42 @@ impl ChiralCraftApp {
                 }
             }
             Tool::Eraser => {
-                // Drag-to-erase: erase all atoms & bonds swept along the eraser stroke in one Undo transaction!
+                // Drag-to-erase: erase all atoms, bonds, and non-molecule objects swept along the eraser stroke in one Undo transaction!
                 let mut stroke = self.eraser_pts.clone();
                 if stroke.is_empty() {
                     stroke.push((sx, sy));
                     stroke.push((ex, ey));
                 }
+                let mut samples: Vec<(f64, f64)> = Vec::with_capacity(stroke.len() * 2);
+                for w in stroke.windows(2) {
+                    let (x0, y0) = w[0];
+                    let (x1, y1) = w[1];
+                    let dist = (x1 - x0).hypot(y1 - y0);
+                    let steps = (dist / 4.0).ceil().max(1.0) as usize;
+                    for s in 0..steps {
+                        let t = (s as f64) / (steps as f64);
+                        samples.push((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t));
+                    }
+                }
+                if let Some(&last) = stroke.last() {
+                    samples.push(last);
+                }
                 let mut hit_atoms: Vec<(usize, usize)> = Vec::new();
                 let mut hit_bonds: Vec<(usize, usize)> = Vec::new();
-                for &(px, py) in &stroke {
+                let mut hit_captions: Vec<usize> = Vec::new();
+                let mut hit_arrows: Vec<usize> = Vec::new();
+                let mut hit_curves: Vec<usize> = Vec::new();
+                let mut hit_graphics: Vec<usize> = Vec::new();
+                let mut hit_tables: Vec<usize> = Vec::new();
+                let mut hit_tlcs: Vec<usize> = Vec::new();
+                let mut hit_eps: Vec<usize> = Vec::new();
+                let mut hit_gels: Vec<usize> = Vec::new();
+                let mut hit_aroms: Vec<usize> = Vec::new();
+                let in_bbox = |b: (f64, f64, f64, f64), px: f64, py: f64| -> bool {
+                    let (x1, y1, x2, y2) = (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3));
+                    px >= x1 - 4.0 && px <= x2 + 4.0 && py >= y1 - 4.0 && py <= y2 + 4.0
+                };
+                for &(px, py) in &samples {
                     if let Some(a) = self.hit_atom(px, py, atol) {
                         if !hit_atoms.contains(&a) {
                             hit_atoms.push(a);
@@ -5084,13 +5294,81 @@ impl ChiralCraftApp {
                             hit_bonds.push(b);
                         }
                     }
+                    if let Some(ci) = self.hit_caption(px, py) {
+                        if !hit_captions.contains(&ci) {
+                            hit_captions.push(ci);
+                        }
+                    }
+                    let scene = &self.doc().scene;
+                    for (i, a) in scene.arrows.iter().enumerate() {
+                        if !hit_arrows.contains(&i)
+                            && point_to_segment_dist(px, py, a.tail.0, a.tail.1, a.head.0, a.head.1) <= 7.0
+                        {
+                            hit_arrows.push(i);
+                        }
+                    }
+                    for (i, c) in scene.curves.iter().enumerate() {
+                        if !hit_curves.contains(&i) && curve_hit(c, px, py, 7.0) {
+                            hit_curves.push(i);
+                        }
+                    }
+                    for (i, g) in scene.graphics.iter().enumerate() {
+                        if !hit_graphics.contains(&i) && in_bbox(g.bbox, px, py) {
+                            hit_graphics.push(i);
+                        }
+                    }
+                    for (i, t) in scene.tables.iter().enumerate() {
+                        if !hit_tables.contains(&i) && in_bbox(t.bbox, px, py) {
+                            hit_tables.push(i);
+                        }
+                    }
+                    for (i, t) in scene.tlc_plates.iter().enumerate() {
+                        if !hit_tlcs.contains(&i) && in_bbox(t.bbox, px, py) {
+                            hit_tlcs.push(i);
+                        }
+                    }
+                    for (i, ep) in scene.energy_profiles.iter().enumerate() {
+                        if !hit_eps.contains(&i) && in_bbox(ep.bbox, px, py) {
+                            hit_eps.push(i);
+                        }
+                    }
+                    for (i, gp) in scene.gel_plates.iter().enumerate() {
+                        if !hit_gels.contains(&i) && in_bbox(gp.bbox, px, py) {
+                            hit_gels.push(i);
+                        }
+                    }
+                    for (i, ac) in scene.aromatic_circles.iter().enumerate() {
+                        if !hit_aroms.contains(&i)
+                            && (ac.center_x - px).hypot(ac.center_y - py) <= ac.radius + 4.0
+                        {
+                            hit_aroms.push(i);
+                        }
+                    }
                 }
-                if !hit_atoms.is_empty() || !hit_bonds.is_empty() {
-                    let erased_cnt = hit_atoms.len() + hit_bonds.len();
+                let non_mol_cnt = hit_captions.len()
+                    + hit_arrows.len()
+                    + hit_curves.len()
+                    + hit_graphics.len()
+                    + hit_tables.len()
+                    + hit_tlcs.len()
+                    + hit_eps.len()
+                    + hit_gels.len()
+                    + hit_aroms.len();
+                if !hit_atoms.is_empty() || !hit_bonds.is_empty() || non_mol_cnt > 0 {
+                    let erased_cnt = hit_atoms.len() + hit_bonds.len() + non_mol_cnt;
                     hit_atoms.sort_by(|a, b| b.cmp(a));
                     let erased_atoms = hit_atoms.clone();
                     hit_bonds.sort_by(|a, b| b.cmp(a));
                     let erased_bonds = hit_bonds.clone();
+                    hit_captions.sort_by(|a, b| b.cmp(a));
+                    hit_arrows.sort_by(|a, b| b.cmp(a));
+                    hit_curves.sort_by(|a, b| b.cmp(a));
+                    hit_graphics.sort_by(|a, b| b.cmp(a));
+                    hit_tables.sort_by(|a, b| b.cmp(a));
+                    hit_tlcs.sort_by(|a, b| b.cmp(a));
+                    hit_eps.sort_by(|a, b| b.cmp(a));
+                    hit_gels.sort_by(|a, b| b.cmp(a));
+                    hit_aroms.sort_by(|a, b| b.cmp(a));
                     let mut emptied: Vec<usize> = Vec::new();
                     let mut removed_incident_bonds: Vec<(usize, usize)> = Vec::new();
                     self.doc_mut().apply_scene_tx("Erase Stroke", |scene, _| {
@@ -5132,6 +5410,15 @@ impl ChiralCraftApp {
                                 }
                             }
                         }
+                        for ci in hit_captions { if ci < scene.captions.len() { scene.captions.remove(ci); } }
+                        for ai in hit_arrows { if ai < scene.arrows.len() { scene.arrows.remove(ai); } }
+                        for ci in hit_curves { if ci < scene.curves.len() { scene.curves.remove(ci); } }
+                        for gi in hit_graphics { if gi < scene.graphics.len() { scene.graphics.remove(gi); } }
+                        for ti in hit_tables { if ti < scene.tables.len() { scene.tables.remove(ti); } }
+                        for ti in hit_tlcs { if ti < scene.tlc_plates.len() { scene.tlc_plates.remove(ti); } }
+                        for ei in hit_eps { if ei < scene.energy_profiles.len() { scene.energy_profiles.remove(ei); } }
+                        for gi in hit_gels { if gi < scene.gel_plates.len() { scene.gel_plates.remove(gi); } }
+                        for ri in hit_aroms { if ri < scene.aromatic_circles.len() { scene.aromatic_circles.remove(ri); } }
                         emptied = (0..scene.molecules.len()).filter(|&i| scene.molecules[i].atoms.is_empty()).collect();
                         scene.molecules.retain(|m| !m.atoms.is_empty());
                         remap_aromatic_circles_after_mol_removal(&mut scene.aromatic_circles, &emptied);
@@ -5147,7 +5434,7 @@ impl ChiralCraftApp {
                     }
                     self.tab_mut().remap_after_mol_removal(&emptied);
                     self.sanitize_state();
-                    self.status_msg = format!("Erased {erased_cnt} atom(s)/bond(s)");
+                    self.status_msg = format!("Erased {erased_cnt} item(s)");
                 }
             }
             Tool::AcyclicChain => {
@@ -5425,7 +5712,7 @@ impl ChiralCraftApp {
                         self.sanitize_state();
                         self.status_msg = "Connected structures with bond".to_string();
                     }
-                } else if let Some((emi, eai)) = self.hit_atom(ex, ey, 6.5) {
+                } else if let Some((emi, eai)) = self.hit_atom(ex, ey, atol) {
                     // Reverse drag from empty space onto an existing atom -> attach directly to that atom!
                     let (ax, ay) = self
                         .doc()
@@ -5709,12 +5996,58 @@ impl ChiralCraftApp {
         self.status_msg = format!("Repeated: {act}");
     }
 
+    fn open_save_as_dialog(&mut self) {
+        self.file_path_buf = self
+            .tab()
+            .file_path
+            .clone()
+            .unwrap_or_else(|| format!("{}.cdxml", self.doc().name.replace(' ', "_")));
+        self.dialog = ActiveDialog::SaveAs;
+    }
+
     fn apply_shortcuts(&mut self, ctx: &egui::Context) {
         if self.dialog != ActiveDialog::None
             || self.inline_atom_edit.is_some()
             || self.cmd_palette.open
             || ctx.wants_keyboard_input()
+            || ctx.is_context_menu_open()
+            || ctx.memory(|m| m.any_popup_open())
         {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let had_drag = self.sel_handle_drag.is_some()
+                || self.drag_start_canvas.is_some()
+                || !self.lasso_pts.is_empty()
+                || !self.eraser_pts.is_empty()
+                || self.dragging_scene_obj.is_some()
+                || self.dragging_caption.is_some();
+            if had_drag {
+                if self.sel_handle_drag.is_some() {
+                    if let Some(orig_mols) = self.sel_drag_start_mols.take() {
+                        self.doc_mut().scene.molecules = orig_mols;
+                    }
+                }
+                self.sel_handle_drag = None;
+                self.sel_drag_prev = None;
+                self.sel_drag_start_pt = None;
+                self.sel_drag_start_bbox = None;
+                self.sel_drag_start_mols = None;
+                self.drag_start_canvas = None;
+                self.drag_cur_canvas = None;
+                self.drag_start_atom = None;
+                self.dragging_single_atom = None;
+                self.dragging_selected_move = false;
+                self.dragging_caption = None;
+                self.dragging_scene_obj = None;
+                self.drag_ctrl_copy = false;
+                self.lasso_pts.clear();
+                self.eraser_pts.clear();
+                self.status_msg = "Cancelled drag".to_string();
+            } else {
+                self.active_flyout = ActiveFlyout::None;
+                self.active_element_z = None;
+            }
             return;
         }
         let open_palette = ctx.input(|i| {
@@ -5875,14 +6208,11 @@ impl ChiralCraftApp {
         if do_new { self.new_document_tab(DocumentSettings::acs_document_1996()); }
         if do_name_to_struct { self.dialog = ActiveDialog::PasteNameAsStructure; }
         if do_struct_to_name { self.do_structure_to_name_hybrid(ctx, false); }
-        if do_open { self.dialog = ActiveDialog::OpenFile; }
+        if do_open { self.dir_browser_cache = None; self.dialog = ActiveDialog::OpenFile; }
         if do_close { self.close_active_tab(); }
         if do_save { self.do_save_action(); }
         if do_save_as {
-            if self.file_path_buf.trim().is_empty() {
-                self.file_path_buf = format!("{}.cdxml", self.doc().name.replace(' ', "_"));
-            }
-            self.dialog = ActiveDialog::SaveAs;
+            self.open_save_as_dialog();
         }
         if do_print {
             self.file_path_buf = "print_export.pdf".to_string();
@@ -6014,12 +6344,8 @@ impl ChiralCraftApp {
             }
         }
         if let Some((nx, ny)) = nudge {
-            let targets: Vec<usize> = if self.tab().selected_mols.is_empty() {
-                (0..self.doc().scene.molecules.len()).collect()
-            } else {
-                self.tab().selected_mols.clone()
-            };
-            if !targets.is_empty() {
+            if !self.tab().selected_mols.is_empty() {
+                let targets = self.tab().selected_mols.clone();
                 self.doc_mut().apply_scene_tx("Nudge", |scene, _| {
                     for mi in targets {
                         if let Some(m) = scene.molecules.get_mut(mi) {
@@ -6404,12 +6730,6 @@ impl ChiralCraftApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let fname = std::path::Path::new(&rt_path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&rt_path);
-                        ui.strong(format!("Round-Trip Editable SVG: {fname}"));
-                        ui.label("— Save (Ctrl+S) or close window to apply edits back to host document.");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Save & Return").clicked() {
                                 match self.save_roundtrip_svg() {
@@ -6426,6 +6746,17 @@ impl ChiralCraftApp {
                                     self.status_msg = format!("Round-trip save failed: {e}");
                                 }
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let fname = std::path::Path::new(&rt_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&rt_path);
+                                let banner_txt = format!(
+                                    "Round-Trip Editable SVG: {fname} — Save (Ctrl+S) or close window to apply edits back to host document."
+                                );
+                                ui.add(egui::Label::new(egui::RichText::new(banner_txt).strong()).truncate())
+                                    .on_hover_text(&rt_path);
+                            });
                         });
                     });
                 });
@@ -6442,20 +6773,22 @@ impl ChiralCraftApp {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         if ui.button("New ACS Document 1996\tCtrl+N").clicked() {
                             self.new_document_tab(DocumentSettings::acs_document_1996());
                             ui.close_menu();
                         }
-                        if ui.button("Open...\tCtrl+O").clicked() { self.dialog = ActiveDialog::OpenFile; ui.close_menu(); }
+                        if ui.button("Open...\tCtrl+O").clicked() { self.dir_browser_cache = None; self.dialog = ActiveDialog::OpenFile; ui.close_menu(); }
                         ui.menu_button("Open Style Sheets", |ui| {
                             let styles = self.stylesheets.clone();
-                            for (lbl, settings) in styles {
-                                if ui.button(&lbl).clicked() {
-                                    self.new_document_tab(settings);
-                                    ui.close_menu();
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                for (lbl, settings) in styles {
+                                    if ui.button(&lbl).clicked() {
+                                        self.new_document_tab(settings);
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
+                            });
                         });
                         ui.menu_button("Open Templates", |ui| {
                             let names: Vec<String> = self.ctp_libraries.iter().map(|l| l.name.clone()).collect();
@@ -6498,9 +6831,16 @@ impl ChiralCraftApp {
                             ] {
                                 if ui.button(lbl).clicked() {
                                     if let Ok(mut m) = smiles_to_molecule(smi) {
-                                        let is_blank_untitled = self.doc().scene.molecules.is_empty()
-                                            && self.doc().scene.graphics.is_empty()
-                                            && self.doc().scene.captions.is_empty()
+                                        let s = &self.doc().scene;
+                                        let is_blank_untitled = s.molecules.is_empty()
+                                            && s.captions.is_empty()
+                                            && s.arrows.is_empty()
+                                            && s.curves.is_empty()
+                                            && s.graphics.is_empty()
+                                            && s.tables.is_empty()
+                                            && s.tlc_plates.is_empty()
+                                            && s.energy_profiles.is_empty()
+                                            && s.gel_plates.is_empty()
                                             && self.tab().file_path.is_none();
                                         if !is_blank_untitled {
                                             let d = InteractiveDocument::new_saved_seed(lbl, DocumentSettings::acs_document_1996());
@@ -6528,7 +6868,7 @@ impl ChiralCraftApp {
                             self.do_save_action();
                             ui.close_menu();
                         }
-                        if ui.button("Save As\tShift+Ctrl+S").clicked() { self.dialog = ActiveDialog::SaveAs; ui.close_menu(); }
+                        if ui.button("Save As\tShift+Ctrl+S").clicked() { self.open_save_as_dialog(); ui.close_menu(); }
                         if ui.button("Compare Documents (Chemical Diff)...").clicked() {
                             self.show_diff_window = true;
                             if self.tabs.len() >= 2 {
@@ -6586,19 +6926,21 @@ impl ChiralCraftApp {
                             ui.close_menu();
                         }
                         ui.menu_button("Apply Document Settings from", |ui| {
-                            if ui.button("Other...").clicked() {
-                                self.dialog = ActiveDialog::ApplyStylesheetFile;
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            let styles = self.stylesheets.clone();
-                            for (lbl, settings) in styles {
-                                if ui.button(format!("{} ({:.2} pt)", lbl, settings.bond_length_pt)).clicked() {
-                                    replace_settings_tx(self.doc_mut(), settings, "Apply Document Settings");
-                                    self.status_msg = format!("Applied document settings from {lbl}");
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                if ui.button("Other...").clicked() {
+                                    self.dialog = ActiveDialog::ApplyStylesheetFile;
                                     ui.close_menu();
                                 }
-                            }
+                                ui.separator();
+                                let styles = self.stylesheets.clone();
+                                for (lbl, settings) in styles {
+                                    if ui.button(format!("{} ({:.2} pt)", lbl, settings.bond_length_pt)).clicked() {
+                                        replace_settings_tx(self.doc_mut(), settings, "Apply Document Settings");
+                                        self.status_msg = format!("Applied document settings from {lbl}");
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         });
                         if ui.button("Preferences...").clicked() { self.dialog = ActiveDialog::Preferences; ui.close_menu(); }
                         if ui.button("List Nicknames...").clicked() { self.dialog = ActiveDialog::ListNicknames; ui.close_menu(); }
@@ -6612,7 +6954,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Edit", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         let u_raw = self.doc().undo_menu_label();
                         let r_raw = self.doc().redo_menu_label();
                         let can_undo = !u_raw.contains("not available");
@@ -6671,6 +7013,7 @@ impl ChiralCraftApp {
                         }
                         ui.separator();
                         ui.menu_button("Copy As", |ui| {
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                             if ui.add_enabled(has_any, egui::Button::new("Editable SVG (WordCraft / DeckCraft)")).clicked() {
                                 self.do_copy_editable_svg(ctx);
                                 ui.close_menu();
@@ -6773,8 +7116,10 @@ impl ChiralCraftApp {
                                 }
                                 ui.close_menu();
                             }
+                            });
                         });
                         ui.menu_button("Paste Special", |ui| {
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                             if ui.button("SMILES\tAlt+Ctrl+P").clicked() { self.dialog = ActiveDialog::PasteSmiles; ui.close_menu(); }
                             if ui.button("Name as Structure\tShift+Ctrl+N").clicked() { self.dialog = ActiveDialog::PasteNameAsStructure; ui.close_menu(); }
                             if ui.button("InChI").clicked() { self.dialog = ActiveDialog::PasteInchi; ui.close_menu(); }
@@ -6799,14 +7144,16 @@ impl ChiralCraftApp {
                             if ui.button("FASTA DNA").clicked() { self.dialog = ActiveDialog::PasteBiopolymer(PolymerKind::Dna); ui.close_menu(); }
                             if ui.button("FASTA RNA").clicked() { self.dialog = ActiveDialog::PasteBiopolymer(PolymerKind::Rna); ui.close_menu(); }
                             if ui.button("HELM").clicked() { self.dialog = ActiveDialog::PasteHelm; ui.close_menu(); }
+                            });
                         });
                         ui.separator();
-                        if ui.button("Insert File...").clicked() { self.dialog = ActiveDialog::InsertFile; ui.close_menu(); }
+                        if ui.button("Insert File...").clicked() { self.dir_browser_cache = None; self.dialog = ActiveDialog::InsertFile; ui.close_menu(); }
                         if ui.button("Insert Object...").clicked() { self.dialog = ActiveDialog::InsertObject; ui.close_menu(); }
                         let has_embedded_obj = !self.doc().scene.graphics.is_empty()
                             || !self.doc().scene.tables.is_empty()
                             || !self.doc().scene.tlc_plates.is_empty()
                             || !self.doc().scene.energy_profiles.is_empty()
+                            || !self.doc().scene.gel_plates.is_empty()
                             || !self.doc().scene.curves.is_empty()
                             || !self.doc().scene.captions.is_empty();
                         if has_embedded_obj {
@@ -6839,6 +7186,10 @@ impl ChiralCraftApp {
                                             ep.id = *nid; *nid += 1;
                                             ep.bbox = (ep.bbox.0 + 14.0, ep.bbox.1 + 14.0, ep.bbox.2 + 14.0, ep.bbox.3 + 14.0);
                                             s.energy_profiles.push(ep);
+                                        } else if let Some(mut gp) = s.gel_plates.last().cloned() {
+                                            gp.id = *nid; *nid += 1;
+                                            gp.bbox = (gp.bbox.0 + 14.0, gp.bbox.1 + 14.0, gp.bbox.2 + 14.0, gp.bbox.3 + 14.0);
+                                            s.gel_plates.push(gp);
                                         } else if let Some(mut c) = s.curves.last().cloned() {
                                             c.id = *nid; *nid += 1;
                                             for pt in &mut c.points { pt.0 += 14.0; pt.1 += 14.0; }
@@ -6859,6 +7210,7 @@ impl ChiralCraftApp {
                                             && s.tables.pop().is_none()
                                             && s.tlc_plates.pop().is_none()
                                             && s.energy_profiles.pop().is_none()
+                                            && s.gel_plates.pop().is_none()
                                             && s.curves.pop().is_none()
                                         {
                                             let _ = s.captions.pop();
@@ -6876,7 +7228,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("View", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         ui.checkbox(&mut self.show_crosshair, "Show Crosshair\tCtrl+H");
                         ui.checkbox(&mut self.show_rulers, "Show Rulers\tF11");
                         ui.separator();
@@ -6923,29 +7275,31 @@ impl ChiralCraftApp {
                             }
                         });
                         ui.menu_button("Other Toolbars", |ui| {
-                            for (lbl, fly) in [
-                                ("Accessories", ActiveFlyout::Accessories),
-                                ("Arrows", ActiveFlyout::Arrows),
-                                ("Brackets", ActiveFlyout::Brackets),
-                                ("Chains", ActiveFlyout::Chains),
-                                ("Chemical Symbols", ActiveFlyout::ChemSymbols),
-                                ("Chromatography Tools", ActiveFlyout::Chromatography),
-                                ("Colors", ActiveFlyout::Colors),
-                                ("Curves", ActiveFlyout::Curves),
-                                ("Dotted/Dashed Bond Tools", ActiveFlyout::DottedDashed),
-                                ("Drawing Elements", ActiveFlyout::Shapes),
-                                ("Fragmentation Tools", ActiveFlyout::Fragmentation),
-                                ("Multiple Bonds", ActiveFlyout::MultipleBonds),
-                                ("Orbitals", ActiveFlyout::Orbitals),
-                                ("Pen Tools", ActiveFlyout::PenTools),
-                                ("Windows", ActiveFlyout::Windows),
-                            ] {
-                                let checked = self.active_flyout == fly;
-                                if ui.selectable_label(checked, lbl).clicked() {
-                                    self.active_flyout = if checked { ActiveFlyout::None } else { fly };
-                                    ui.close_menu();
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                for (lbl, fly) in [
+                                    ("Accessories", ActiveFlyout::Accessories),
+                                    ("Arrows", ActiveFlyout::Arrows),
+                                    ("Brackets", ActiveFlyout::Brackets),
+                                    ("Chains", ActiveFlyout::Chains),
+                                    ("Chemical Symbols", ActiveFlyout::ChemSymbols),
+                                    ("Chromatography Tools", ActiveFlyout::Chromatography),
+                                    ("Colors", ActiveFlyout::Colors),
+                                    ("Curves", ActiveFlyout::Curves),
+                                    ("Dotted/Dashed Bond Tools", ActiveFlyout::DottedDashed),
+                                    ("Drawing Elements", ActiveFlyout::Shapes),
+                                    ("Fragmentation Tools", ActiveFlyout::Fragmentation),
+                                    ("Multiple Bonds", ActiveFlyout::MultipleBonds),
+                                    ("Orbitals", ActiveFlyout::Orbitals),
+                                    ("Pen Tools", ActiveFlyout::PenTools),
+                                    ("Windows", ActiveFlyout::Windows),
+                                ] {
+                                    let checked = self.active_flyout == fly;
+                                    if ui.selectable_label(checked, lbl).clicked() {
+                                        self.active_flyout = if checked { ActiveFlyout::None } else { fly };
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
+                            });
                         });
                         ui.menu_button("Templates", |ui| {
                             let names: Vec<String> = self.ctp_libraries.iter().map(|l| l.name.clone()).collect();
@@ -7007,31 +7361,33 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Object", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         let has_mols = !self.doc().scene.molecules.is_empty();
                         let can_group = self.tab().selected_mols.len() >= 2;
                         let can_ungroup = self.tab().groups.iter().any(|g| g.iter().any(|mi| self.tab().selected_mols.contains(mi)));
                         if ui.button("Object Settings...").clicked() { self.dialog = ActiveDialog::ObjectSettings; ui.close_menu(); }
                         ui.menu_button("Apply Object Settings from", |ui| {
-                            if ui.button("Other...").clicked() {
-                                self.dialog = ActiveDialog::ApplyStylesheetFile;
-                                ui.close_menu();
-                            }
-                            if ui.button("Current Document").clicked() {
-                                self.do_clean_up_structure();
-                                self.status_msg = "Applied Current Document object settings".to_string();
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            let styles = self.stylesheets.clone();
-                            for (lbl, settings) in styles {
-                                if ui.button(&lbl).clicked() {
-                                    replace_settings_tx(self.doc_mut(), settings, "Apply Object Settings");
-                                    self.do_clean_up_structure();
-                                    self.status_msg = format!("Applied object settings from {lbl}");
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                if ui.button("Other...").clicked() {
+                                    self.dialog = ActiveDialog::ApplyStylesheetFile;
                                     ui.close_menu();
                                 }
-                            }
+                                if ui.button("Current Document").clicked() {
+                                    self.do_clean_up_structure();
+                                    self.status_msg = "Applied Current Document object settings".to_string();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                let styles = self.stylesheets.clone();
+                                for (lbl, settings) in styles {
+                                    if ui.button(&lbl).clicked() {
+                                        replace_settings_tx(self.doc_mut(), settings, "Apply Object Settings");
+                                        self.do_clean_up_structure();
+                                        self.status_msg = format!("Applied object settings from {lbl}");
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         });
                         ui.checkbox(&mut self.doc_mut().settings.fixed_lengths, "Fixed Lengths\tCtrl+L");
                         ui.checkbox(&mut self.doc_mut().settings.fixed_angles, "Fixed Angles\tCtrl+E");
@@ -7159,7 +7515,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Structure", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         let has_mols = !self.doc().scene.molecules.is_empty();
                         if ui.add_enabled(has_mols, egui::Button::new("Atom Properties...")).clicked() {
                             if let Some((mi, ai)) = self.hovered_atom {
@@ -7554,7 +7910,7 @@ impl ChiralCraftApp {
                             self.dialog = ActiveDialog::AddToNameDict;
                             ui.close_menu();
                         }
-                        if ui.button("Define Nickname...").clicked() {
+                        if ui.add_enabled(has_mols, egui::Button::new("Define Nickname...")).clicked() {
                             self.nick_pending_collision = None;
                             self.nick_confirm_replace = false;
                             self.nick_confirm_override = false;
@@ -7578,7 +7934,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Text", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         ui.menu_button("Font", |ui| {
                             let mut chosen = self.doc().settings.label_font.clone();
                             for f in ["Arial", "Helvetica", "Symbol", "Times"] {
@@ -7651,7 +8007,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Curves", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         if ui.button("Plain").clicked() {
                             self.curve_dashed = false;
                             self.curve_bold = false;
@@ -7695,7 +8051,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Colors", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         for (name, col) in [
                             ("Foreground", Color32::BLACK),
                             ("Other # 1", Color32::from_rgb(255, 0, 0)),
@@ -7729,7 +8085,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Search", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         let has_mol = self.active_mol().is_some();
                         if ui.button("Search PubChem / ChEMBL...   Shift+Ctrl+F").clicked() {
                             self.show_chem_db = true;
@@ -7767,7 +8123,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Window", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         if ui.button("Cascade").clicked() {
                             for (i, t) in self.tabs.iter_mut().enumerate() {
                                 let c = ((i % 8) as f32) * 26.0;
@@ -7830,7 +8186,7 @@ impl ChiralCraftApp {
 
                     ui.menu_button("Help", |ui| {
                         // Tall menus (Structure) overflow an 860 px window: keep every item reachable.
-                        { let h = ui.ctx().screen_rect().height() - 48.0; egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                        { let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 12.0).max(120.0); egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                         if ui.button("Contents\tF1").clicked() {
                             self.dialog = ActiveDialog::Shortcuts;
                             ui.close_menu();
@@ -7887,15 +8243,16 @@ impl ChiralCraftApp {
         // ---- 2. Exact Unified General + Style Top Toolbar (`p08-opened.png`, 100% Vector Icons) ----
         if self.show_general_toolbar || self.show_style_toolbar {
             egui::TopBottomPanel::top("main_toolbar")
-                .frame(egui::Frame::side_top_panel(&ctx.style()).fill(CD_WINDOW_BG).inner_margin(egui::Margin::symmetric(4, 2)))
+                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(4, 2)))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if self.show_general_toolbar {
                             if toolbar_icon_button(ui, ToolbarIcon::NewDoc, false, "New Document (Ctrl+N)").clicked() {
                                 self.new_document_tab(DocumentSettings::acs_document_1996());
                             }
                             if toolbar_icon_button(ui, ToolbarIcon::Open, false, "Open...").clicked() {
+                                self.dir_browser_cache = None;
                                 self.dialog = ActiveDialog::OpenFile;
                             }
                             if toolbar_icon_button(ui, ToolbarIcon::Save, false, "Save (Ctrl+S)").clicked() {
@@ -8001,7 +8358,7 @@ impl ChiralCraftApp {
                             let br = crect.max - Vec2::new(1.0, 1.0);
                             ui.painter().add(egui::Shape::convex_polygon(
                                 vec![br, br - Vec2::new(4.0, 0.0), br - Vec2::new(0.0, 4.0)],
-                                Color32::BLACK,
+                                ui.visuals().text_color(),
                                 Stroke::NONE,
                             ));
                             let cresp = cresp.on_hover_text("Click for custom color picker (Right-click for By Element CPK)");
@@ -8018,9 +8375,9 @@ impl ChiralCraftApp {
         // ---- 2b. Optional Object Toolbar (`View > Show Object Toolbar`) ----
         if self.show_object_toolbar {
             egui::TopBottomPanel::top("object_toolbar")
-                .frame(egui::Frame::side_top_panel(&ctx.style()).fill(CD_WINDOW_BG).inner_margin(egui::Margin::symmetric(6, 2)))
+                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(6, 2)))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.small_button("Front").on_hover_text("Bring to Front (F2)").clicked() {
                             self.bring_selected_to_front();
                             if !self.tab().selected_mols.is_empty() {
@@ -8168,6 +8525,9 @@ impl ChiralCraftApp {
                 "charmap" => self.show_char_map = !self.show_char_map,
                 _ => {}
             },
+            PaletteCommand::HideTools => {
+                self.show_tools = false;
+            }
             PaletteCommand::None => {}
         }
 
@@ -8178,20 +8538,13 @@ impl ChiralCraftApp {
             .map(|m| self.compute_live_name(&m).0)
             .filter(|s| !s.is_empty());
         egui::TopBottomPanel::bottom("status_bar")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(CD_WINDOW_BG).inner_margin(egui::Margin::symmetric(8, 2)))
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 2)))
             .show(ctx, |ui| {
+                let name_col = match self.ui_theme {
+                    UiTheme::ClassicLight => Color32::from_rgb(20, 75, 145),
+                    UiTheme::DarkChrome | UiTheme::DarkSlide => Color32::from_rgb(110, 175, 255),
+                };
                 ui.horizontal(|ui| {
-                    ui.label(&self.status_msg);
-                    if let Some(ref nm) = status_live_name {
-                        ui.separator();
-                        let short: String = if nm.chars().count() > 54 {
-                            format!("{}…", nm.chars().take(53).collect::<String>())
-                        } else {
-                            nm.clone()
-                        };
-                        ui.label(egui::RichText::new(format!("Name: {short}")).strong().color(Color32::from_rgb(20, 75, 145)))
-                            .on_hover_text(nm);
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let warn_n = self.doc().check_structure_with_preferences().len();
                         ui.label(format!(
@@ -8201,6 +8554,34 @@ impl ChiralCraftApp {
                             self.doc().settings.bond_length_pt,
                             self.tabs.len()
                         ));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if let Some(ref nm) = status_live_name {
+                                let short: String = if nm.chars().count() > 54 {
+                                    format!("{}…", nm.chars().take(53).collect::<String>())
+                                } else {
+                                    nm.clone()
+                                };
+                                let left_text = if self.status_msg.is_empty() {
+                                    None
+                                } else {
+                                    Some(self.status_msg.as_str())
+                                };
+                                if let Some(msg) = left_text {
+                                    ui.add(egui::Label::new(msg).truncate()).on_hover_text(msg);
+                                    ui.separator();
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("Name: {short}")).strong().color(name_col),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(nm);
+                            } else {
+                                ui.add(egui::Label::new(&self.status_msg).truncate())
+                                    .on_hover_text(&self.status_msg);
+                            }
+                        });
                     });
                 });
             });
@@ -8247,7 +8628,7 @@ impl ChiralCraftApp {
                     live_nm_owned.as_deref(),
                     &mut self.quantum,
                     &mut self.user_config,
-                    &self.qc_runner.binaries,
+                    &self.qc_runner,
                     active_quantum_ir,
                     &mut doc.scene.tables,
                     &mut doc.scene.tlc_plates,
@@ -8285,22 +8666,29 @@ impl ChiralCraftApp {
                 let title_h = 22.0_f32;
                 let sb_w = 13.0_f32;
                 let border_w = 4.0_f32;
+                let modal_open = self.dialog != ActiveDialog::None;
+                let inline_was_open = self.inline_atom_edit.is_some();
 
-                // Draw inactive background MDI windows (click any to bring to front!)
+                // Draw non-minimized inactive background MDI windows (click any to bring to front!)
+                // Minimized tab strips are collected separately and painted AFTER the active frame
+                // (and hit-tested first) so they are never hidden behind a maximized active tab.
                 let mut bg_rects: Vec<(usize, Rect)> = Vec::new();
+                let mut min_rects: Vec<(usize, Rect, String)> = Vec::new();
                 let mut min_slot = 0usize;
                 for (ti, t) in self.tabs.iter().enumerate() {
                     if ti == self.active_tab {
                         continue;
                     }
-                    let fr = if t.minimized {
+                    if t.minimized {
                         let r = Rect::from_min_size(
                             Pos2::new(desk_rect.min.x + 8.0 + (min_slot as f32) * 190.0, desk_rect.max.y - 28.0),
                             Vec2::new(182.0, 24.0),
                         );
                         min_slot += 1;
-                        r
-                    } else if t.maximized {
+                        min_rects.push((ti, r, t.doc.name.clone()));
+                        continue;
+                    }
+                    let fr = if t.maximized {
                         desk_rect.shrink(1.0)
                     } else {
                         Rect::from_min_size(desk_rect.min + t.win_pos, t.win_size)
@@ -8310,20 +8698,22 @@ impl ChiralCraftApp {
                     painter.rect_stroke(fr, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
                     let tr = Rect::from_min_size(fr.min + Vec2::new(1.0, 1.0), Vec2::new((fr.width() - 2.0).max(10.0), title_h));
                     painter.rect_filled(tr, 1.0, Color32::from_rgb(212, 222, 234));
-                    painter.text(
+                    let tr_clip = Rect::from_min_max(
+                        Pos2::new(tr.min.x + 6.0, tr.min.y),
+                        Pos2::new((tr.max.x - 6.0).max(tr.min.x + 8.0), tr.max.y),
+                    );
+                    ui.painter_at(tr_clip).text(
                         tr.left_center() + Vec2::new(8.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         &t.doc.name,
                         FontId::proportional(11.0),
                         Color32::from_gray(70),
                     );
-                    if !t.minimized {
-                        let vr = Rect::from_min_max(
-                            Pos2::new(fr.min.x + border_w, fr.min.y + title_h + 2.0),
-                            Pos2::new((fr.max.x - border_w).max(fr.min.x + 12.0), (fr.max.y - border_w).max(fr.min.y + title_h + 12.0)),
-                        );
-                        painter.rect_filled(vr, 0.0, Color32::from_gray(248));
-                    }
+                    let vr = Rect::from_min_max(
+                        Pos2::new(fr.min.x + border_w, fr.min.y + title_h + 2.0),
+                        Pos2::new((fr.max.x - border_w).max(fr.min.x + 12.0), (fr.max.y - border_w).max(fr.min.y + title_h + 12.0)),
+                    );
+                    painter.rect_filled(vr, 0.0, Color32::from_gray(248));
                     bg_rects.push((ti, fr));
                 }
 
@@ -8367,7 +8757,11 @@ impl ChiralCraftApp {
                 let ico_r = Rect::from_min_size(title_rect.min + Vec2::new(5.0, 4.0), Vec2::new(11.0, 13.0));
                 painter.rect_filled(ico_r, 0.0, Color32::WHITE);
                 painter.rect_stroke(ico_r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(90)), egui::StrokeKind::Inside);
-                painter.text(
+                let title_text_rect = Rect::from_min_max(
+                    Pos2::new(title_rect.min.x + 19.0, title_rect.min.y),
+                    Pos2::new((min_r.min.x - 4.0).max(title_rect.min.x + 20.0), title_rect.max.y),
+                );
+                ui.painter_at(title_text_rect).text(
                     title_rect.left_center() + Vec2::new(20.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     format!("{}{}", self.doc().name, if self.doc().is_dirty() { " *" } else { "" }),
@@ -8384,11 +8778,33 @@ impl ChiralCraftApp {
                     painter.text(r.center(), egui::Align2::CENTER_CENTER, lbl, FontId::proportional(10.5), fg);
                 }
 
-                // If minimized, allow clicking the minimized strip to restore
+                // If minimized, paint other minimized strips and allow clicking any strip or bg window to restore
                 if is_min {
-                    if response.clicked() {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            if close_r.contains(pos) {
+                    for &(_, fr, ref name) in &min_rects {
+                        painter.rect_filled(fr.translate(Vec2::splat(2.0)), 2.0, Color32::from_black_alpha(40));
+                        painter.rect_filled(fr, 2.0, Color32::from_rgb(205, 215, 226));
+                        painter.rect_stroke(fr, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
+                        let tr = Rect::from_min_size(fr.min + Vec2::new(1.0, 1.0), Vec2::new((fr.width() - 2.0).max(10.0), title_h));
+                        painter.rect_filled(tr, 1.0, Color32::from_rgb(212, 222, 234));
+                        let tr_clip = Rect::from_min_max(
+                            Pos2::new(tr.min.x + 6.0, tr.min.y),
+                            Pos2::new((tr.max.x - 6.0).max(tr.min.x + 8.0), tr.max.y),
+                        );
+                        ui.painter_at(tr_clip).text(
+                            tr.left_center() + Vec2::new(8.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            name,
+                            FontId::proportional(11.0),
+                            Color32::from_gray(70),
+                        );
+                    }
+                    if !modal_open && (response.clicked() || response.drag_started_by(egui::PointerButton::Primary)) {
+                        let press = ctx.input(|i| i.pointer.press_origin());
+                        if let Some(pos) = press.or_else(|| response.interact_pointer_pos()) {
+                            if let Some(&(ti, _, _)) = min_rects.iter().rev().find(|(_, r, _)| r.contains(pos)) {
+                                self.switch_active_tab(ti);
+                                self.tab_mut().minimized = false;
+                            } else if close_r.contains(pos) {
                                 self.close_active_tab();
                             } else if frame_rect.contains(pos) {
                                 self.tab_mut().minimized = false;
@@ -8545,9 +8961,17 @@ impl ChiralCraftApp {
                 let classify_mdi_zone = |pos: Pos2| -> MdiDragMode {
                     if !is_max {
                         let edge = 7.0;
-                        if grip_rect.expand(4.0).contains(pos) { return MdiDragMode::ResizeSE; }
-                        let near_r = (pos.x - frame_rect.max.x).abs() <= edge && pos.y >= frame_rect.min.y && pos.y <= frame_rect.max.y;
-                        let near_b = (pos.y - frame_rect.max.y).abs() <= edge && pos.x >= frame_rect.min.x && pos.x <= frame_rect.max.x;
+                        if grip_rect.expand(2.0).contains(pos) && !v_sb.contains(pos) && !h_sb.contains(pos) {
+                            return MdiDragMode::ResizeSE;
+                        }
+                        let near_r = pos.x >= frame_rect.max.x - border_w
+                            && pos.x <= frame_rect.max.x + 3.0
+                            && pos.y >= frame_rect.min.y
+                            && pos.y <= frame_rect.max.y;
+                        let near_b = pos.y >= frame_rect.max.y - border_w
+                            && pos.y <= frame_rect.max.y + 3.0
+                            && pos.x >= frame_rect.min.x
+                            && pos.x <= frame_rect.max.x;
                         let near_l = (pos.x - frame_rect.min.x).abs() <= edge && pos.y >= frame_rect.min.y && pos.y <= frame_rect.max.y;
                         let near_t = (pos.y - frame_rect.min.y).abs() <= 4.0 && pos.x >= frame_rect.min.x && pos.x <= frame_rect.max.x;
                         if near_r && near_b { return MdiDragMode::ResizeSE; }
@@ -8565,67 +8989,101 @@ impl ChiralCraftApp {
                 };
 
                 // Hover detection + cursor feedback + wheel scroll / Ctrl+wheel zoom
-                if let Some(pos) = response.hover_pos() {
-                    let zone = if self.mdi_drag != MdiDragMode::None { self.mdi_drag } else { classify_mdi_zone(pos) };
-                    match zone {
-                        MdiDragMode::ResizeSE => ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe),
-                        MdiDragMode::ResizeE | MdiDragMode::ResizeW => ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
-                        MdiDragMode::ResizeS | MdiDragMode::ResizeN => ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical),
-                        MdiDragMode::MoveTitle => ctx.set_cursor_icon(if self.mdi_drag == MdiDragMode::MoveTitle { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }),
-                        _ => {}
-                    }
-                    if view_rect.contains(pos) && self.mdi_drag == MdiDragMode::None {
-                        let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                        let atol = self.atom_hit_tol();
-                        let btol = self.bond_hit_tol();
-                        self.cursor_doc_pos = Some((dx, dy));
-                        self.hovered_atom = self.hit_atom(dx, dy, atol);
-                        self.hovered_bond = if self.hovered_atom.is_none() {
-                            self.hit_bond(dx, dy, btol)
+                if !modal_open {
+                    if let Some(pos) = response.hover_pos() {
+                        let over_min_strip = min_rects.iter().any(|(_, r, _)| r.contains(pos));
+                        let zone = if self.mdi_drag != MdiDragMode::None {
+                            self.mdi_drag
+                        } else if over_min_strip {
+                            MdiDragMode::None
                         } else {
-                            None
+                            classify_mdi_zone(pos)
                         };
-                        let (scroll_delta, ctrl_down) = ctx.input(|i| (i.raw_scroll_delta, i.modifiers.ctrl || i.modifiers.command));
-                        if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
-                            if ctrl_down {
-                                // Smooth Zoom-to-Cursor: keep document point (dx, dy) anchored under pointer `pos`!
-                                let old_z = self.zoom;
-                                let new_z = (old_z * (1.0 + scroll_delta.y * 0.0025)).clamp(0.4, 6.0);
-                                self.zoom = new_z;
-                                let new_scroll_x = (dx as f32) * new_z - (pos.x - view_rect.min.x);
-                                let new_scroll_y = (dy as f32) * new_z - (pos.y - view_rect.min.y);
-                                let t = self.tab_mut();
-                                t.scroll.x = new_scroll_x.max(0.0);
-                                t.scroll.y = new_scroll_y.max(0.0);
+                        match zone {
+                            MdiDragMode::ResizeSE => ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe),
+                            MdiDragMode::ResizeE | MdiDragMode::ResizeW => ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                            MdiDragMode::ResizeS | MdiDragMode::ResizeN => ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical),
+                            MdiDragMode::MoveTitle => ctx.set_cursor_icon(if self.mdi_drag == MdiDragMode::MoveTitle { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }),
+                            _ => {}
+                        }
+                        if !over_min_strip && view_rect.contains(pos) && self.mdi_drag == MdiDragMode::None {
+                            let (dx, dy) = self.screen_to_doc(page_origin, pos);
+                            let atol = self.atom_hit_tol();
+                            let btol = self.bond_hit_tol();
+                            self.cursor_doc_pos = Some((dx, dy));
+                            self.hovered_atom = self.hit_atom(dx, dy, atol);
+                            self.hovered_bond = if self.hovered_atom.is_none() {
+                                self.hit_bond(dx, dy, btol)
                             } else {
-                                let t = self.tab_mut();
-                                t.scroll.y = (t.scroll.y - scroll_delta.y).clamp(0.0, max_scroll_y);
-                                t.scroll.x = (t.scroll.x - scroll_delta.x).clamp(0.0, max_scroll_x);
+                                None
+                            };
+                            let (scroll_delta, ctrl_down) = ctx.input(|i| (i.raw_scroll_delta, i.modifiers.ctrl || i.modifiers.command));
+                            if scroll_delta.y.abs() > 0.1 || scroll_delta.x.abs() > 0.1 {
+                                if ctrl_down {
+                                    // Smooth Zoom-to-Cursor: keep document point (dx, dy) anchored under pointer `pos`!
+                                    let old_z = self.zoom;
+                                    let new_z = (old_z * (1.0 + scroll_delta.y * 0.0025)).clamp(0.4, 6.0);
+                                    self.zoom = new_z;
+                                    let new_scroll_x = (dx as f32) * new_z - (pos.x - view_rect.min.x);
+                                    let new_scroll_y = (dy as f32) * new_z - (pos.y - view_rect.min.y);
+                                    let t = self.tab_mut();
+                                    t.scroll.x = new_scroll_x.max(0.0);
+                                    t.scroll.y = new_scroll_y.max(0.0);
+                                } else {
+                                    let t = self.tab_mut();
+                                    t.scroll.y = (t.scroll.y - scroll_delta.y).clamp(0.0, max_scroll_y);
+                                    t.scroll.x = (t.scroll.x - scroll_delta.x).clamp(0.0, max_scroll_x);
+                                }
                             }
+                        } else {
+                            self.hovered_atom = None;
+                            self.hovered_bond = None;
+                            self.cursor_doc_pos = None;
                         }
                     } else {
                         self.hovered_atom = None;
                         self.hovered_bond = None;
+                        self.cursor_doc_pos = None;
                     }
-                }
-                if response.dragged_by(egui::PointerButton::Middle) {
-                    let delta = response.drag_delta();
-                    let t = self.tab_mut();
-                    t.scroll.x = (t.scroll.x - delta.x).clamp(0.0, max_scroll_x);
-                    t.scroll.y = (t.scroll.y - delta.y).clamp(0.0, max_scroll_y);
+                    if response.dragged_by(egui::PointerButton::Middle) {
+                        let delta = response.drag_delta();
+                        let t = self.tab_mut();
+                        t.scroll.x = (t.scroll.x - delta.x).clamp(0.0, max_scroll_x);
+                        t.scroll.y = (t.scroll.y - delta.y).clamp(0.0, max_scroll_y);
+                    }
+                } else {
+                    self.hovered_atom = None;
+                    self.hovered_bond = None;
+                    self.cursor_doc_pos = None;
                 }
 
                 // Right-click context menu on atom / bond / canvas!
-                // Capture the target at right-click time: hover keeps updating while the menu is open.
+                // Capture the target & OS SVG clipboard availability ONCE at right-click time
+                // (never probing the OS clipboard at 60 FPS) and gate the menu strictly to `view_rect`.
                 let ctx_target_id = egui::Id::new("cc_canvas_context_target");
-                if response.secondary_clicked() {
-                    let tgt = (self.hovered_atom, self.hovered_bond);
+                if !modal_open && response.secondary_clicked() {
+                    let in_view = response
+                        .interact_pointer_pos()
+                        .map(|p| view_rect.contains(p) && !min_rects.iter().any(|(_, r, _)| r.contains(p)))
+                        .unwrap_or(false);
+                    let has_os_svg = if in_view {
+                        paste_svg_from_os_clipboard().is_some()
+                    } else {
+                        false
+                    };
+                    let tgt = (self.hovered_atom, self.hovered_bond, has_os_svg, in_view);
                     ctx.data_mut(|d| d.insert_temp(ctx_target_id, tgt));
                 }
-                let (ctx_atom, ctx_bond): (Option<(usize, usize)>, Option<(usize, usize)>) = ctx
+                let (ctx_atom, ctx_bond, ctx_has_os_svg, ctx_in_view): (
+                    Option<(usize, usize)>,
+                    Option<(usize, usize)>,
+                    bool,
+                    bool,
+                ) = ctx
                     .data_mut(|d| d.get_temp(ctx_target_id))
-                    .unwrap_or((self.hovered_atom, self.hovered_bond));
-                response.context_menu(|ui| {
+                    .unwrap_or((self.hovered_atom, self.hovered_bond, false, false));
+                if !modal_open && ctx_in_view {
+                    response.context_menu(|ui| {
                     if let Some((mi, ai)) = ctx_atom {
                         ui.label(egui::RichText::new("Atom").strong());
                         if ui.button("Edit Label / Nickname... (Enter)").clicked() {
@@ -8701,7 +9159,7 @@ impl ChiralCraftApp {
                         if ui.button("Cut\tCtrl+X").clicked() { self.do_cut_action(); ui.close_menu(); }
                         if ui.button("Copy\tCtrl+C").clicked() { self.do_copy_action(); ui.close_menu(); }
                     }
-                    if !self.clipboard_mols.is_empty() || paste_svg_from_os_clipboard().is_some() {
+                    if !self.clipboard_mols.is_empty() || ctx_has_os_svg {
                         if ui.button("Paste\tCtrl+V").clicked() {
                             self.do_paste_action();
                             ui.close_menu();
@@ -8727,7 +9185,8 @@ impl ChiralCraftApp {
                         self.dialog = ActiveDialog::CheckStructureDialog;
                         ui.close_menu();
                     }
-                });
+                    });
+                }
 
                 // Compute interactive 8 selection resize handles + top rotation knob when selection is active
                 let sel_handles_screen: Option<(Rect, [Pos2; 8], Pos2)> = if !self.tab().selected_mols.is_empty() {
@@ -8751,18 +9210,27 @@ impl ChiralCraftApp {
                 let alt_held = ctx.input(|i| i.modifiers.alt);
                 let atol = self.atom_hit_tol();
                 let mut double_click_consumed = false;
+                if !modal_open {
                 if response.double_clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if title_rect.contains(pos) && !close_r.contains(pos) && !max_r.contains(pos) && !min_r.contains(pos) {
-                            self.tab_mut().maximized = !self.tab().maximized;
-                            double_click_consumed = true;
-                        } else if view_rect.contains(pos)
-                            && matches!(self.tool, Tool::Marquee | Tool::Lasso | Tool::TextLabel)
-                        {
-                            let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                            if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
-                                self.open_inline_atom_edit(mi, ai);
+                        let over_min_strip = min_rects.iter().any(|(_, r, _)| r.contains(pos));
+                        if !over_min_strip {
+                            if title_rect.contains(pos) && !close_r.contains(pos) && !max_r.contains(pos) && !min_r.contains(pos) {
+                                self.tab_mut().maximized = !self.tab().maximized;
                                 double_click_consumed = true;
+                            } else if !inline_was_open
+                                && view_rect.contains(pos)
+                                && matches!(self.tool, Tool::Marquee | Tool::Lasso | Tool::TextLabel)
+                            {
+                                let (dx, dy) = self.screen_to_doc(page_origin, pos);
+                                if let Some((mi, ai)) = self.hit_atom(dx, dy, atol) {
+                                    self.open_inline_atom_edit(mi, ai);
+                                    double_click_consumed = true;
+                                } else if let Some(ci) = self.hit_caption(dx, dy) {
+                                    self.label_input = self.doc().scene.captions[ci].text.clone();
+                                    self.dialog = ActiveDialog::EditCaption { cap_idx: ci };
+                                    double_click_consumed = true;
+                                }
                             }
                         }
                     }
@@ -8772,108 +9240,97 @@ impl ChiralCraftApp {
                     // down, or a drag begun on an atom/handle starts beside it.
                     let press = ctx.input(|i| i.pointer.press_origin());
                     if let Some(pos) = press.or_else(|| response.interact_pointer_pos()) {
-                        let zone = classify_mdi_zone(pos);
-                        if zone != MdiDragMode::None {
-                            self.mdi_drag = zone;
-                        } else if let Some((_, hs, rot_knob)) = sel_handles_screen {
-                            let mut hit_h = None;
-                            if pos.distance(rot_knob) <= 7.0 {
-                                hit_h = Some(8usize);
-                            } else {
-                                for (hi, &hp) in hs.iter().enumerate() {
-                                    if pos.distance(hp) <= 6.5 {
-                                        hit_h = Some(hi);
-                                        break;
+                        if let Some(&(ti, _, _)) = min_rects.iter().rev().find(|(_, r, _)| r.contains(pos)) {
+                            self.switch_active_tab(ti);
+                            self.tab_mut().minimized = false;
+                        } else if !frame_rect.contains(pos) {
+                            if let Some(&(ti, _)) = bg_rects.iter().rev().find(|(_, r)| r.contains(pos)) {
+                                self.switch_active_tab(ti);
+                                self.tab_mut().minimized = false;
+                            }
+                        } else {
+                            let zone = classify_mdi_zone(pos);
+                            if zone != MdiDragMode::None {
+                                self.mdi_drag = zone;
+                            } else if !inline_was_open {
+                                let mut started_sel_handle = false;
+                                if matches!(self.tool, Tool::Marquee | Tool::Lasso) && view_rect.contains(pos) {
+                                    if let Some((_, hs, rot_knob)) = sel_handles_screen {
+                                        let mut hit_h = None;
+                                        if pos.distance(rot_knob) <= 7.0 {
+                                            hit_h = Some(8usize);
+                                        } else {
+                                            for (hi, &hp) in hs.iter().enumerate() {
+                                                if pos.distance(hp) <= 6.5 {
+                                                    hit_h = Some(hi);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(hi) = hit_h {
+                                            let start_pt = self.screen_to_doc(page_origin, pos);
+                                            self.sel_handle_drag = Some(hi);
+                                            self.sel_drag_prev = Some(start_pt);
+                                            self.sel_drag_start_pt = Some(start_pt);
+                                            self.sel_drag_start_bbox = self.selection_bbox();
+                                            self.sel_drag_start_mols = Some(self.doc().scene.molecules.clone());
+                                            started_sel_handle = true;
+                                        }
                                     }
                                 }
-                            }
-                            if let Some(hi) = hit_h {
-                                let start_pt = self.screen_to_doc(page_origin, pos);
-                                self.sel_handle_drag = Some(hi);
-                                self.sel_drag_prev = Some(start_pt);
-                                self.sel_drag_start_pt = Some(start_pt);
-                                self.sel_drag_start_bbox = self.selection_bbox();
-                                self.sel_drag_start_mols = Some(self.doc().scene.molecules.clone());
-                            } else if view_rect.contains(pos) {
-                                let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                                self.drag_start_canvas = Some((dx, dy));
-                                self.drag_cur_canvas = Some((dx, dy));
-                                self.drag_start_atom = self.hit_atom(dx, dy, atol);
-                                self.dragging_single_atom = None;
-                                self.dragging_caption = None;
-                                self.eraser_pts.clear();
-                                if self.tool == Tool::Eraser {
-                                    self.eraser_pts.push((dx, dy));
-                                }
-                                if matches!(self.tool, Tool::Marquee | Tool::Lasso) {
-                                    if alt_held && self.drag_start_atom.is_some() {
-                                        self.dragging_single_atom = self.drag_start_atom;
-                                        self.dragging_selected_move = false;
-                                    } else if self.hit_selected_molecule(dx, dy) {
-                                        self.dragging_selected_move = true;
-                                    } else if let Some((mi, ai)) = self.drag_start_atom {
-                                        // Dragging an unselected atom vertex directly reshapes that vertex!
-                                        self.dragging_single_atom = Some((mi, ai));
-                                        self.dragging_selected_move = false;
-                                    } else if let Some(mi) = self.hit_molecule_bbox(dx, dy) {
-                                        if !shift_held {
-                                            self.tab_mut().selected_mols = vec![mi];
-                                        } else if !self.tab().selected_mols.contains(&mi) {
-                                            self.tab_mut().selected_mols.push(mi);
+                                if !started_sel_handle && view_rect.contains(pos) {
+                                    let (dx, dy) = self.screen_to_doc(page_origin, pos);
+                                    self.drag_start_canvas = Some((dx, dy));
+                                    self.drag_cur_canvas = Some((dx, dy));
+                                    self.drag_start_atom = self.hit_atom(dx, dy, atol);
+                                    self.dragging_single_atom = None;
+                                    self.dragging_caption = None;
+                                    self.dragging_scene_obj = None;
+                                    self.eraser_pts.clear();
+                                    if self.tool == Tool::Eraser {
+                                        self.eraser_pts.push((dx, dy));
+                                    }
+                                    if matches!(self.tool, Tool::Marquee | Tool::Lasso) {
+                                        if alt_held && self.drag_start_atom.is_some() {
+                                            self.dragging_single_atom = self.drag_start_atom;
+                                            self.dragging_selected_move = false;
+                                        } else if self.hit_selected_molecule(dx, dy) {
+                                            self.dragging_selected_move = true;
+                                        } else if let Some((mi, ai)) = self.drag_start_atom {
+                                            // Dragging an unselected atom vertex directly reshapes that vertex!
+                                            self.dragging_single_atom = Some((mi, ai));
+                                            self.dragging_selected_move = false;
+                                        } else if let Some(mi) = self.hit_molecule_bbox(dx, dy) {
+                                            if !shift_held {
+                                                self.tab_mut().selected_mols = vec![mi];
+                                            } else if !self.tab().selected_mols.contains(&mi) {
+                                                self.tab_mut().selected_mols.push(mi);
+                                            }
+                                            self.expand_selection_with_groups();
+                                            self.dragging_selected_move = true;
+                                        } else if let Some(ci) = self.hit_caption(dx, dy) {
+                                            self.dragging_selected_move = false;
+                                            self.dragging_caption = Some(ci);
+                                        } else if let Some(obj) = self.hit_scene_obj(dx, dy) {
+                                            self.dragging_selected_move = false;
+                                            self.dragging_scene_obj = Some(obj);
+                                        } else {
+                                            self.dragging_selected_move = false;
                                         }
-                                        self.expand_selection_with_groups();
-                                        self.dragging_selected_move = true;
-                                    } else if let Some(ci) = self.hit_caption(dx, dy) {
-                                        self.dragging_selected_move = false;
-                                        self.dragging_caption = Some(ci);
                                     } else {
                                         self.dragging_selected_move = false;
                                     }
-                                } else {
-                                    self.dragging_selected_move = false;
-                                }
-                                self.drag_ctrl_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                                self.lasso_pts.clear();
-                                if self.tool == Tool::Lasso && !self.dragging_selected_move && self.dragging_caption.is_none() && self.dragging_single_atom.is_none() {
-                                    self.lasso_pts.push((dx, dy));
-                                }
-                            }
-                        } else if view_rect.contains(pos) {
-                            let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                            self.drag_start_canvas = Some((dx, dy));
-                            self.drag_cur_canvas = Some((dx, dy));
-                            self.drag_start_atom = self.hit_atom(dx, dy, atol);
-                            self.dragging_single_atom = None;
-                            self.dragging_caption = None;
-                            self.eraser_pts.clear();
-                            if self.tool == Tool::Eraser {
-                                self.eraser_pts.push((dx, dy));
-                            }
-                            if matches!(self.tool, Tool::Marquee | Tool::Lasso) {
-                                if let Some((mi, ai)) = self.drag_start_atom {
-                                    self.dragging_single_atom = Some((mi, ai));
-                                    self.dragging_selected_move = false;
-                                } else if let Some(mi) = self.hit_molecule_bbox(dx, dy) {
-                                    if !shift_held {
-                                        self.tab_mut().selected_mols = vec![mi];
-                                    } else if !self.tab().selected_mols.contains(&mi) {
-                                        self.tab_mut().selected_mols.push(mi);
+                                    self.drag_ctrl_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                    self.lasso_pts.clear();
+                                    if self.tool == Tool::Lasso
+                                        && !self.dragging_selected_move
+                                        && self.dragging_caption.is_none()
+                                        && self.dragging_scene_obj.is_none()
+                                        && self.dragging_single_atom.is_none()
+                                    {
+                                        self.lasso_pts.push((dx, dy));
                                     }
-                                    self.expand_selection_with_groups();
-                                    self.dragging_selected_move = true;
-                                } else if let Some(ci) = self.hit_caption(dx, dy) {
-                                    self.dragging_selected_move = false;
-                                    self.dragging_caption = Some(ci);
-                                } else {
-                                    self.dragging_selected_move = false;
                                 }
-                            } else {
-                                self.dragging_selected_move = false;
-                            }
-                            self.drag_ctrl_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                            self.lasso_pts.clear();
-                            if self.tool == Tool::Lasso && !self.dragging_selected_move && self.dragging_caption.is_none() && self.dragging_single_atom.is_none() {
-                                self.lasso_pts.push((dx, dy));
                             }
                         }
                     }
@@ -8923,9 +9380,16 @@ impl ChiralCraftApp {
                         match self.mdi_drag {
                             MdiDragMode::MoveTitle => {
                                 if self.tab().maximized && delta.length() > 3.0 {
-                                    self.tab_mut().maximized = false;
+                                    let ptr = response.interact_pointer_pos();
+                                    let t = self.tab_mut();
+                                    t.maximized = false;
+                                    if let Some(pos) = ptr {
+                                        t.win_pos.x = (pos.x - desk_rect.min.x - t.win_size.x * 0.5).max(0.0);
+                                        t.win_pos.y = (pos.y - desk_rect.min.y - 11.0).max(0.0);
+                                    }
+                                } else {
+                                    self.tab_mut().win_pos += delta;
                                 }
-                                self.tab_mut().win_pos += delta;
                             }
                             MdiDragMode::ResizeE => {
                                 self.tab_mut().win_size.x = (self.tab().win_size.x + delta.x).max(260.0);
@@ -8963,7 +9427,12 @@ impl ChiralCraftApp {
                                 if let Some(pos) = response.interact_pointer_pos() {
                                     let pt = self.screen_to_doc(page_origin, pos);
                                     self.drag_cur_canvas = Some(pt);
-                                    if self.tool == Tool::Lasso && !self.dragging_selected_move && self.dragging_single_atom.is_none() {
+                                    if self.tool == Tool::Lasso
+                                        && !self.dragging_selected_move
+                                        && self.dragging_caption.is_none()
+                                        && self.dragging_scene_obj.is_none()
+                                        && self.dragging_single_atom.is_none()
+                                    {
                                         if self.lasso_pts.last().map(|&(lx, ly)| (lx - pt.0).hypot(ly - pt.1) > 2.0).unwrap_or(true) {
                                             self.lasso_pts.push(pt);
                                         }
@@ -9004,19 +9473,41 @@ impl ChiralCraftApp {
                     self.eraser_pts.clear();
                     self.dragging_selected_move = false;
                     self.dragging_caption = None;
+                    self.dragging_scene_obj = None;
                     self.drag_ctrl_copy = false;
                     self.lasso_pts.clear();
                 } else if response.clicked() && !double_click_consumed {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if close_r.contains(pos) {
+                        if let Some(&(ti, _, _)) = min_rects.iter().rev().find(|(_, r, _)| r.contains(pos)) {
+                            self.switch_active_tab(ti);
+                            self.tab_mut().minimized = false;
+                        } else if close_r.contains(pos) {
                             self.close_active_tab();
                         } else if max_r.contains(pos) {
                             self.tab_mut().maximized = !self.tab().maximized;
                         } else if min_r.contains(pos) {
                             self.tab_mut().minimized = true;
+                        } else if v_sb.contains(pos) {
+                            let page_step = (view_rect.height() * 0.85).max(32.0);
+                            let t = self.tab_mut();
+                            if pos.y < v_thumb.min.y {
+                                t.scroll.y = (t.scroll.y - page_step).clamp(0.0, max_scroll_y);
+                            } else if pos.y > v_thumb.max.y {
+                                t.scroll.y = (t.scroll.y + page_step).clamp(0.0, max_scroll_y);
+                            }
+                        } else if h_sb.contains(pos) {
+                            let page_step = (view_rect.width() * 0.85).max(32.0);
+                            let t = self.tab_mut();
+                            if pos.x < h_thumb.min.x {
+                                t.scroll.x = (t.scroll.x - page_step).clamp(0.0, max_scroll_x);
+                            } else if pos.x > h_thumb.max.x {
+                                t.scroll.x = (t.scroll.x + page_step).clamp(0.0, max_scroll_x);
+                            }
                         } else if view_rect.contains(pos) {
-                            let (dx, dy) = self.screen_to_doc(page_origin, pos);
-                            self.handle_canvas_click(dx, dy, shift_held);
+                            if !inline_was_open {
+                                let (dx, dy) = self.screen_to_doc(page_origin, pos);
+                                self.handle_canvas_click(dx, dy, shift_held);
+                            }
                         } else if !frame_rect.contains(pos) {
                             if let Some(&(ti, _)) = bg_rects.iter().rev().find(|(_, r)| r.contains(pos)) {
                                 self.switch_active_tab(ti);
@@ -9024,6 +9515,7 @@ impl ChiralCraftApp {
                             }
                         }
                     }
+                }
                 }
 
                 // Clip drawing strictly inside the MDI viewport (`view_rect`)
@@ -9036,12 +9528,18 @@ impl ChiralCraftApp {
                 };
 
                 // Header / Footer
+                let dark_slide = self.ui_theme == UiTheme::DarkSlide;
+                let hf_col = if dark_slide { Color32::from_gray(185) } else { Color32::DARK_GRAY };
+                let stereo_col = if dark_slide { Color32::from_rgb(100, 225, 120) } else { Color32::from_rgb(0, 100, 0) };
+                let atom_num_col = if dark_slide { Color32::from_gray(185) } else { Color32::from_gray(95) };
+                let rxn_map_col = if dark_slide { Color32::from_rgb(100, 175, 255) } else { Color32::from_rgb(0, 80, 200) };
+                let enh_stereo_col = if dark_slide { Color32::from_rgb(215, 130, 240) } else { Color32::from_rgb(145, 25, 165) };
                 let (eff_pw, eff_ph) = self.tab().effective_page_size_pt();
                 if let Some(hdr) = &self.doc().scene.header_footer.header {
-                    pp.text(self.doc_to_screen(page_origin, eff_pw * 0.5, 22.0), egui::Align2::CENTER_CENTER, hdr, FontId::proportional(10.0 * self.zoom * 0.6), Color32::DARK_GRAY);
+                    pp.text(self.doc_to_screen(page_origin, eff_pw * 0.5, 22.0), egui::Align2::CENTER_CENTER, hdr, FontId::proportional(10.0 * self.zoom * 0.6), hf_col);
                 }
                 if let Some(ftr) = &self.doc().scene.header_footer.footer {
-                    pp.text(self.doc_to_screen(page_origin, eff_pw * 0.5, (eff_ph - 19.75).max(32.0)), egui::Align2::CENTER_CENTER, ftr, FontId::proportional(10.0 * self.zoom * 0.6), Color32::DARK_GRAY);
+                    pp.text(self.doc_to_screen(page_origin, eff_pw * 0.5, (eff_ph - 19.75).max(32.0)), egui::Align2::CENTER_CENTER, ftr, FontId::proportional(10.0 * self.zoom * 0.6), hf_col);
                 }
 
                 // Render molecules (with Ring Fills, Highlights, Crossing-Bond Clearance, 3D Depth Cueing, Ring-Interior Double Bonds, IUPAC Labels, Enhanced Stereo & NMR glow!)
@@ -9268,7 +9766,7 @@ impl ChiralCraftApp {
                             if let Some(&bcode) = st.bond_stereo.get(&bi) {
                                 let btag = match bcode { 1 => Some("(E)"), 2 => Some("(Z)"), _ => None };
                                 if let Some(t) = btag {
-                                    pp.text(p1 + d * 0.5 + n * (7.0 * self.zoom), egui::Align2::CENTER_CENTER, t, FontId::proportional(7.5 * self.zoom), Color32::from_rgb(0, 100, 0));
+                                    pp.text(p1 + d * 0.5 + n * (7.0 * self.zoom), egui::Align2::CENTER_CENTER, t, FontId::proportional(7.5 * self.zoom), stereo_col);
                                 }
                             }
                         }
@@ -9391,16 +9889,16 @@ impl ChiralCraftApp {
                             }
                         }
                         if self.tab().show_atom_numbers {
-                            pp.text(pos + Vec2::new(-7.0 * self.zoom, -6.5 * self.zoom), egui::Align2::RIGHT_BOTTOM, format!("{}", ai + 1), FontId::proportional(6.5 * self.zoom), Color32::from_gray(95));
+                            pp.text(pos + Vec2::new(-7.0 * self.zoom, -6.5 * self.zoom), egui::Align2::RIGHT_BOTTOM, format!("{}", ai + 1), FontId::proportional(6.5 * self.zoom), atom_num_col);
                         }
                         if let Some(&map_num) = self.tab().reaction_atom_maps.get(&(mi, ai)) {
-                            pp.text(pos + Vec2::new(6.0 * self.zoom, -6.0 * self.zoom), egui::Align2::LEFT_BOTTOM, format!("{map_num}"), FontId::proportional(6.5 * self.zoom), Color32::from_rgb(0, 80, 200));
+                            pp.text(pos + Vec2::new(6.0 * self.zoom, -6.0 * self.zoom), egui::Align2::LEFT_BOTTOM, format!("{map_num}"), FontId::proportional(6.5 * self.zoom), rxn_map_col);
                         }
                         if let Some(st) = &stereo {
                             if let Some(&code) = st.atom_stereo.get(&ai) {
                                 let tag = match code { 2 => Some("(R)"), 3 => Some("(S)"), 4 => Some("(r)"), 5 => Some("(s)"), _ => None };
                                 if let Some(t) = tag {
-                                    pp.text(pos + Vec2::new(8.0 * self.zoom, -8.0 * self.zoom), egui::Align2::CENTER_CENTER, t, FontId::proportional(7.5 * self.zoom), Color32::from_rgb(0, 100, 0));
+                                    pp.text(pos + Vec2::new(8.0 * self.zoom, -8.0 * self.zoom), egui::Align2::CENTER_CENTER, t, FontId::proportional(7.5 * self.zoom), stereo_col);
                                 }
                             }
                         }
@@ -9411,7 +9909,7 @@ impl ChiralCraftApp {
                                 egui::Align2::LEFT_CENTER,
                                 es.display_label(),
                                 FontId::proportional(7.5 * self.zoom),
-                                Color32::from_rgb(145, 25, 165),
+                                enh_stereo_col,
                             );
                         }
                         // Live PAINS / Brenk structural alert atom highlight halo!
@@ -9840,7 +10338,8 @@ impl ChiralCraftApp {
                         }
                     }
                     if !tlc.solvent_label.is_empty() {
-                        pp.text(Pos2::new(r.center().x, r.min.y - 3.0 * self.zoom), egui::Align2::CENTER_BOTTOM, &tlc.solvent_label, FontId::proportional(lbl_fs), Color32::from_gray(120));
+                        let tlc_solv_col = if dark_slide { Color32::from_gray(185) } else { Color32::from_gray(120) };
+                        pp.text(Pos2::new(r.center().x, r.min.y - 3.0 * self.zoom), egui::Align2::CENTER_BOTTOM, &tlc.solvent_label, FontId::proportional(lbl_fs), tlc_solv_col);
                     }
                 }
                 // Render Reaction Energy Profiles (ΔG‡ free-energy coordinate diagrams) live on canvas!
@@ -9923,7 +10422,8 @@ impl ChiralCraftApp {
                             pp.text(Pos2::new(c.x, c.y - 3.0 * self.zoom), egui::Align2::CENTER_BOTTOM, format!("{} ({:.1})", st.label, st.energy), FontId::proportional(fs), col);
                         }
                     };
-                    draw_ep(&ep.pathway_a, &ep.pathway_b, Color32::from_rgb(22, 87, 184), false, false);
+                    let ep_a_col = if dark_slide { Color32::from_rgb(100, 175, 255) } else { Color32::from_rgb(22, 87, 184) };
+                    draw_ep(&ep.pathway_a, &ep.pathway_b, ep_a_col, false, false);
                     draw_ep(&ep.pathway_b, &ep.pathway_a, Color32::from_rgb(200, 50, 50), true, true);
                 }
                 for arr in &self.doc().scene.arrows {
@@ -10094,6 +10594,9 @@ impl ChiralCraftApp {
                                 Color32::from_rgba_unmultiplied(0, 110, 215, 175),
                             );
                         }
+                    } else if self.dragging_scene_obj.is_some() {
+                        pp.line_segment([p1, p2], Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0, 120, 215, 165)));
+                        pp.circle_stroke(p2, 4.0 * self.zoom, Stroke::new(1.2_f32, Color32::from_rgb(0, 120, 215)));
                     } else if self.tool == Tool::Lasso && !self.dragging_selected_move && self.lasso_pts.len() >= 2 {
                         let spts: Vec<Pos2> = self.lasso_pts.iter().map(|&(x, y)| self.doc_to_screen(page_origin, x, y)).collect();
                         for w in spts.windows(2) {
@@ -10186,35 +10689,67 @@ impl ChiralCraftApp {
                     }
                 }
 
+                // Paint minimized MDI tab strips AFTER the active frame & canvas so they are never hidden behind maximized tabs
+                for &(_, fr, ref name) in &min_rects {
+                    painter.rect_filled(fr.translate(Vec2::splat(2.0)), 2.0, Color32::from_black_alpha(40));
+                    painter.rect_filled(fr, 2.0, Color32::from_rgb(205, 215, 226));
+                    painter.rect_stroke(fr, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
+                    let tr = Rect::from_min_size(fr.min + Vec2::new(1.0, 1.0), Vec2::new((fr.width() - 2.0).max(10.0), title_h));
+                    painter.rect_filled(tr, 1.0, Color32::from_rgb(212, 222, 234));
+                    let tr_clip = Rect::from_min_max(
+                        Pos2::new(tr.min.x + 6.0, tr.min.y),
+                        Pos2::new((tr.max.x - 6.0).max(tr.min.x + 8.0), tr.max.y),
+                    );
+                    ui.painter_at(tr_clip).text(
+                        tr.left_center() + Vec2::new(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        FontId::proportional(11.0),
+                        Color32::from_gray(70),
+                    );
+                }
+
                 // Inline On-Canvas Atom Label Editing Box (signature ChiralCraft UX!)
                 if let Some((mi, ai)) = self.inline_atom_edit {
                     if let Some(a) = self.doc().scene.molecules.get(mi).and_then(|m| m.atoms.get(ai)) {
                         let spos = self.doc_to_screen(page_origin, a.x, a.y);
-                        let mut commit = false;
-                        let mut cancel = false;
-                        egui::Area::new(egui::Id::new("inline_atom_box"))
-                            .fixed_pos(spos - Vec2::new(26.0, 11.0))
-                            .order(egui::Order::Foreground)
-                            .show(ctx, |ui| {
-                                let te = ui.add(
-                                    egui::TextEdit::singleline(&mut self.inline_label_buf)
-                                        .desired_width(56.0)
-                                        .font(FontId::proportional(12.0)),
-                                );
-                                if self.inline_just_opened {
-                                    te.request_focus();
-                                    self.inline_just_opened = false;
-                                } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    commit = true;
-                                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel = true;
-                                }
-                            });
-                        if commit {
+                        if !view_rect.contains(spos) {
                             self.commit_inline_atom_edit();
-                        } else if cancel {
-                            self.inline_atom_edit = None;
+                        } else {
+                            let mut commit = false;
+                            let mut cancel = false;
+                            egui::Area::new(egui::Id::new("inline_atom_box"))
+                                .fixed_pos(spos - Vec2::new(26.0, 11.0))
+                                .order(egui::Order::Foreground)
+                                .show(ctx, |ui| {
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut self.inline_label_buf)
+                                            .desired_width(56.0)
+                                            .font(FontId::proportional(12.0)),
+                                    );
+                                    if self.inline_just_opened {
+                                        te.request_focus();
+                                        self.inline_just_opened = false;
+                                    } else {
+                                        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if (te.has_focus() || te.lost_focus()) && esc_pressed {
+                                            cancel = true;
+                                        } else if (te.has_focus() || te.lost_focus()) && enter_pressed {
+                                            commit = true;
+                                        } else if te.lost_focus() && !cancel {
+                                            commit = true;
+                                        }
+                                    }
+                                });
+                            if commit {
+                                self.commit_inline_atom_edit();
+                            } else if cancel {
+                                self.inline_atom_edit = None;
+                            }
                         }
+                    } else {
+                        self.inline_atom_edit = None;
                     }
                 }
             });
@@ -10402,10 +10937,13 @@ impl ChiralCraftApp {
             self.crossing_clearance_pt = cross_gap;
             self.export_opts = exp_opts;
             if tables_edit != self.doc().scene.tables || tlc_edit != self.doc().scene.tlc_plates {
-                self.doc_mut().apply_scene_tx("Object Inspector Edit", |s, _| {
+                let key = egui::Id::new(("cc_object_inspector", self.tab().tab_id));
+                let (gesture, mut last) = (undo_gesture_token(ctx), self.undo_coalesce);
+                coalesced_scene_tx(self.doc_mut(), gesture, &mut last, key, "Object Inspector Edit", |s| {
                     s.tables = tables_edit;
                     s.tlc_plates = tlc_edit;
                 });
+                self.undo_coalesce = last;
             }
             if changed {
                 self.persist_user_config();
@@ -10585,7 +11123,7 @@ impl ChiralCraftApp {
             &mut self.quantum,
             active_mol_clone.as_ref(),
             &mut self.user_config,
-            &self.qc_runner.binaries,
+            &self.qc_runner,
         );
         self.handle_dock_quantum_action(ctx, q_win_act);
 
@@ -10620,12 +11158,43 @@ impl ChiralCraftApp {
         }
 
         // ---- 7. Modal Dialogs ----
-        match self.dialog.clone() {
+        if self.dialog != ActiveDialog::None && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let tid = self.tab().tab_id;
+            ctx.data_mut(|d| {
+                d.remove::<(String, String, String, String, bool)>(egui::Id::new(("cc_doc_props_draft", tid)));
+                d.remove::<f64>(egui::Id::new(("cc_font_size_other_draft", tid)));
+                d.remove::<f32>(egui::Id::new(("cc_line_spacing_draft", tid)));
+                d.remove::<(String, String, String)>(egui::Id::new(("cc_bracket_props_draft", tid)));
+                d.remove::<String>(egui::Id::new("cc_save_as_overwrite_confirm"));
+            });
+            self.dialog = ActiveDialog::None;
+        }
+        let mut backdrop_interacted = false;
+        if self.dialog != ActiveDialog::None {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("modal_dialog_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(90));
+                    if resp.clicked() || resp.drag_started() || resp.is_pointer_button_down_on() {
+                        backdrop_interacted = true;
+                    }
+                });
+        }
+        let modal_bounds = ctx.available_rect();
+        let modal_ir = match self.dialog.clone() {
             ActiveDialog::ScaleDialog => {
-                egui::Window::new("Scale Objects").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Scale (%):"); ui.text_edit_singleline(&mut self.scale_pct_input); });
+                egui::Window::new("Scale Objects").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Scale").clicked() {
+                        ui.label("Scale (%):");
+                        let te = ui.text_edit_singleline(&mut self.scale_pct_input);
+                        enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Scale").clicked() || enter {
                             if let Ok(pct) = self.scale_pct_input.trim().parse::<f64>() {
                                 if pct > 5.0 && pct < 2000.0 { self.do_scale_targets(pct / 100.0); }
                             }
@@ -10633,13 +11202,18 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::RotateDialog => {
-                egui::Window::new("Rotate Objects").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Angle (degrees CW):"); ui.text_edit_singleline(&mut self.rotate_deg_input); });
+                egui::Window::new("Rotate Objects").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Rotate").clicked() {
+                        ui.label("Angle (degrees CW):");
+                        let te = ui.text_edit_singleline(&mut self.rotate_deg_input);
+                        enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Rotate").clicked() || enter {
                             if let Ok(deg) = self.rotate_deg_input.trim().parse::<f64>() {
                                 self.do_rotate_targets(deg);
                             }
@@ -10647,29 +11221,32 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::NewCaption { x_tenths, y_tenths } => {
-                egui::Window::new("Insert Text Caption").collapsible(false).show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.label_input);
+                egui::Window::new("Insert Text Caption").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let te = ui.text_edit_singleline(&mut self.label_input);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if ui.button("OK").clicked() || enter {
                             let t = self.label_input.clone();
-                            self.doc_mut().apply_scene_tx("Caption", |s, nid| {
-                                let id = *nid; *nid += 1;
-                                s.captions.push(CaptionNode {
-                                    id, text: t, x: (x_tenths as f64) / 10.0, y: (y_tenths as f64) / 10.0,
-                                    element: None, generic_nickname: None, warning: None, justification: LabelJustification::Left,
+                            if !t.trim().is_empty() {
+                                self.doc_mut().apply_scene_tx("Caption", |s, nid| {
+                                    let id = *nid; *nid += 1;
+                                    s.captions.push(CaptionNode {
+                                        id, text: t, x: (x_tenths as f64) / 10.0, y: (y_tenths as f64) / 10.0,
+                                        element: None, generic_nickname: None, warning: None, justification: LabelJustification::Left,
+                                    });
                                 });
-                            });
+                            }
                             self.dialog = ActiveDialog::None;
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteNameAsStructure => {
-                egui::Window::new("Convert Name to Structure").collapsible(false).default_width(380.0).show(ctx, |ui| {
+                egui::Window::new("Convert Name to Structure").collapsible(false).default_width(380.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Enter IUPAC or common chemical name (e.g. Aspirin, 4-nitrobenzoic acid, 2-chlorobutane, ethyl propanoate):");
                     let te = ui.text_edit_singleline(&mut self.name_input);
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -10683,7 +11260,7 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteBiopolymer(kind) => {
                 let title = match kind {
@@ -10691,9 +11268,11 @@ impl ChiralCraftApp {
                     PolymerKind::Dna => "Paste Special — FASTA DNA",
                     PolymerKind::Rna => "Paste Special — FASTA RNA",
                 };
-                egui::Window::new(title).collapsible(false).default_width(380.0).show(ctx, |ui| {
+                egui::Window::new(title).collapsible(false).default_width(380.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Enter 1-letter sequence or FASTA block (e.g. >Seq1\\nACDEFGHIK):");
-                    ui.text_edit_multiline(&mut self.helm_seq_buf);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.text_edit_multiline(&mut self.helm_seq_buf);
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("Paste").clicked() {
                             let seq = self.helm_seq_buf.clone();
@@ -10702,14 +11281,15 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteHelm => {
-                egui::Window::new("Paste Special — HELM").collapsible(false).default_width(400.0).show(ctx, |ui| {
+                egui::Window::new("Paste Special — HELM").collapsible(false).default_width(400.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Enter HELM v1/v2 notation (e.g. PEPTIDE1{A.C.D.E.F}$$$$V2.0):");
-                    ui.text_edit_singleline(&mut self.helm_input);
+                    let te = ui.text_edit_singleline(&mut self.helm_input);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("Paste").clicked() {
+                        if ui.button("Paste").clicked() || enter {
                             let blen = self.doc().settings.bond_length_pt;
                             match helm_to_molecule(&self.helm_input, blen) {
                                 Ok(m) => {
@@ -10723,13 +11303,18 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::AddToNameDict => {
-                egui::Window::new("Add Structure to Name Dictionary").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Name:"); ui.text_edit_singleline(&mut self.dict_name_input); });
+                egui::Window::new("Add Structure to Name Dictionary").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Add").clicked() {
+                        ui.label("Name:");
+                        let te = ui.text_edit_singleline(&mut self.dict_name_input);
+                        enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() || enter {
                             if let Some(m) = self.active_mol() {
                                 let smi = molecule_to_smiles(m);
                                 let nm = self.dict_name_input.trim().to_string();
@@ -10742,13 +11327,14 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteSmiles => {
-                egui::Window::new("Paste Special — SMILES").collapsible(false).show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.smiles_input);
+                egui::Window::new("Paste Special — SMILES").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let te = ui.text_edit_singleline(&mut self.smiles_input);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("Paste").clicked() {
+                        if ui.button("Paste").clicked() || enter {
                             match smiles_to_molecule(self.smiles_input.trim()) {
                                 Ok(mut m) => {
                                     let blen = self.doc().settings.bond_length_pt;
@@ -10762,10 +11348,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteMolText => {
-                egui::Window::new("Paste Special — MOL / SDF Text").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Paste Special — MOL / SDF Text").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                         ui.text_edit_multiline(&mut self.multiline_input);
                     });
@@ -10792,10 +11378,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteEditableSvg => {
-                egui::Window::new("Paste Special — Editable ChiralCraft SVG").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Paste Special — Editable ChiralCraft SVG").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                         ui.text_edit_multiline(&mut self.multiline_input);
                     });
@@ -10812,10 +11398,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteCdxml => {
-                egui::Window::new("Paste Special — CDXML").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Paste Special — CDXML").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                         ui.text_edit_multiline(&mut self.multiline_input);
                     });
@@ -10833,10 +11419,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::OpenFile => {
-                egui::Window::new("Open").collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new("Open").collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Up ..").clicked() {
                             if let Some(p) = self.browser_dir.parent() {
@@ -10847,7 +11433,7 @@ impl ChiralCraftApp {
                         if ui.button("Refresh").clicked() {
                             self.dir_browser_cache = None;
                         }
-                        ui.label(self.browser_dir.display().to_string());
+                        ui.add(egui::Label::new(self.browser_dir.display().to_string()).truncate());
                     });
                     let cache_hit = self
                         .dir_browser_cache
@@ -10879,7 +11465,8 @@ impl ChiralCraftApp {
                     });
                     ui.separator();
                     ui.label("File path (.cdxml, .cdx, .mol, .sdf, .smi, .xyz, .cif, .pdb, POSCAR, .jdx, .out/.log, .svg, .png, .pdf):");
-                    ui.text_edit_singleline(&mut self.file_path_buf);
+                    let te = ui.text_edit_singleline(&mut self.file_path_buf);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
                             if let Some(p) = native_dialogs::pick_open_file(
@@ -10893,7 +11480,7 @@ impl ChiralCraftApp {
                                 }
                             }
                         }
-                        if ui.button("Open").clicked() {
+                        if ui.button("Open").clicked() || enter {
                             let path = self.file_path_buf.trim().to_string();
                             if !path.is_empty() {
                                 self.open_path_into_new_tab(&path);
@@ -10904,13 +11491,14 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::EditCaption { cap_idx } => {
-                egui::Window::new("Edit Text Caption").collapsible(false).show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.label_input);
+                egui::Window::new("Edit Text Caption").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let te = ui.text_edit_singleline(&mut self.label_input);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if ui.button("OK").clicked() || enter {
                             let t = self.label_input.clone();
                             self.doc_mut().apply_scene_tx("Edit Caption", |s, _| {
                                 if let Some(c) = s.captions.get_mut(cap_idx) { c.text = t; }
@@ -10919,13 +11507,14 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::PasteInchi => {
-                egui::Window::new("Paste Special — InChI").collapsible(false).show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.inchi_input);
+                egui::Window::new("Paste Special — InChI").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let te = ui.text_edit_singleline(&mut self.inchi_input);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("Paste").clicked() {
+                        if ui.button("Paste").clicked() || enter {
                             match inchi_to_molecule(self.inchi_input.trim()) {
                                 Ok(mut m) => {
                                     let blen = self.doc().settings.bond_length_pt;
@@ -10939,10 +11528,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::InsertFile => {
-                egui::Window::new("Insert File into Active Document").collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new("Insert File into Active Document").collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Up ..").clicked() {
                             if let Some(p) = self.browser_dir.parent() {
@@ -10953,7 +11542,7 @@ impl ChiralCraftApp {
                         if ui.button("Refresh").clicked() {
                             self.dir_browser_cache = None;
                         }
-                        ui.label(self.browser_dir.display().to_string());
+                        ui.add(egui::Label::new(self.browser_dir.display().to_string()).truncate());
                     });
                     let cache_hit = self
                         .dir_browser_cache
@@ -10985,7 +11574,8 @@ impl ChiralCraftApp {
                     });
                     ui.separator();
                     ui.label("File path (.cdxml, .cdx, .mol, .sdf, .rxn, .ct, .cml, .tgf, .skc):");
-                    ui.text_edit_singleline(&mut self.file_path_buf);
+                    let te = ui.text_edit_singleline(&mut self.file_path_buf);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Browse OS...").clicked() {
                             if let Some(p) = native_dialogs::pick_open_file(
@@ -10995,7 +11585,7 @@ impl ChiralCraftApp {
                                 self.file_path_buf = p;
                             }
                         }
-                        if ui.button("Insert").clicked() {
+                        if ui.button("Insert").clicked() || enter {
                             match load_document_any(&self.file_path_buf) {
                                 Ok(d) => {
                                     let cnt = merge_scene_into_doc_tx(self.doc_mut(), d.scene, "Insert File");
@@ -11007,10 +11597,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::AtomProperties { mol_idx, atom_idx } => {
-                egui::Window::new("Atom Properties").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Atom Properties").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     let orig = self
                         .doc()
                         .scene
@@ -11048,13 +11638,21 @@ impl ChiralCraftApp {
                         ui.label("No atom selected.");
                     }
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::BracketProperties => {
-                egui::Window::new("Bracket Properties").collapsible(false).show(ctx, |ui| {
-                    let mut usage = self.tab().bracket_usage.clone();
-                    let mut pat = self.tab().bracket_repeat_pattern.clone();
-                    let mut cnt = self.tab().bracket_repeat_count.clone();
+                let draft_id = egui::Id::new(("cc_bracket_props_draft", self.tab().tab_id));
+                let (mut usage, mut pat, mut cnt): (String, String, String) = ctx
+                    .data_mut(|d| d.get_temp(draft_id))
+                    .unwrap_or_else(|| {
+                        let t = self.tab();
+                        (
+                            t.bracket_usage.clone(),
+                            t.bracket_repeat_pattern.clone(),
+                            t.bracket_repeat_count.clone(),
+                        )
+                    });
+                egui::Window::new("Bracket Properties").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     egui::ComboBox::from_label("Bracket Usage").selected_text(&usage).show_ui(ui, |ui| {
                         for u in ["SRU", "Component", "Mixture", "Racemic", "Anomeric", "Multiple Group"] {
                             ui.selectable_value(&mut usage, u.to_string(), u);
@@ -11065,40 +11663,46 @@ impl ChiralCraftApp {
                             ui.selectable_value(&mut pat, p.to_string(), p);
                         }
                     });
-                    ui.horizontal(|ui| { ui.label("Repeat Count:"); ui.text_edit_singleline(&mut cnt); });
-                    self.tab_mut().bracket_usage = usage;
-                    self.tab_mut().bracket_repeat_pattern = pat;
-                    self.tab_mut().bracket_repeat_count = cnt;
-                    if ui.button("OK").clicked() {
-                        let repeat_lbl = {
-                            let c = self.tab().bracket_repeat_count.trim();
-                            if !c.is_empty() {
-                                c.to_string()
-                            } else {
-                                self.tab().bracket_usage.clone()
+                    let mut enter = false;
+                    ui.horizontal(|ui| {
+                        ui.label("Repeat Count:");
+                        let te = ui.text_edit_singleline(&mut cnt);
+                        enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ctx.data_mut(|d| d.insert_temp(draft_id, (usage.clone(), pat.clone(), cnt.clone())));
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || enter {
+                            self.tab_mut().bracket_usage = usage;
+                            self.tab_mut().bracket_repeat_pattern = pat;
+                            self.tab_mut().bracket_repeat_count = cnt;
+                            let repeat_lbl = self.tab().bracket_repeat_count.trim().to_string();
+                            if self.doc().scene.graphics.iter().any(|g| g.graphic_type == "Bracket") {
+                                self.doc_mut().apply_scene_tx("Bracket Properties", |s, _| {
+                                    if let Some(bg) = s.graphics.iter_mut().rev().find(|g| g.graphic_type == "Bracket") {
+                                        let shape = bg
+                                            .sub_type
+                                            .as_deref()
+                                            .and_then(|st| st.split('|').next())
+                                            .unwrap_or("Square")
+                                            .to_string();
+                                        bg.sub_type = Some(format!("{shape}|{repeat_lbl}"));
+                                    }
+                                });
                             }
-                        };
-                        if self.doc().scene.graphics.iter().any(|g| g.graphic_type == "Bracket") {
-                            self.doc_mut().apply_scene_tx("Bracket Properties", |s, _| {
-                                if let Some(bg) = s.graphics.iter_mut().rev().find(|g| g.graphic_type == "Bracket") {
-                                    let shape = bg
-                                        .sub_type
-                                        .as_deref()
-                                        .and_then(|st| st.split('|').next())
-                                        .unwrap_or("Square")
-                                        .to_string();
-                                    bg.sub_type = Some(format!("{shape}|{repeat_lbl}"));
-                                }
-                            });
+                            ctx.data_mut(|d| d.remove::<(String, String, String)>(draft_id));
+                            self.status_msg = format!("Bracket: {} ({}, {})", self.tab().bracket_usage, self.tab().bracket_repeat_pattern, self.tab().bracket_repeat_count);
+                            self.dialog = ActiveDialog::None;
                         }
-                        self.status_msg = format!("Bracket: {} ({}, {})", self.tab().bracket_usage, self.tab().bracket_repeat_pattern, self.tab().bracket_repeat_count);
-                        self.dialog = ActiveDialog::None;
-                    }
-                });
+                        if ui.button("Cancel").clicked() {
+                            ctx.data_mut(|d| d.remove::<(String, String, String)>(draft_id));
+                            self.dialog = ActiveDialog::None;
+                        }
+                    });
+                })
             }
             ActiveDialog::CheckStructureDialog => {
                 let warns = self.doc().check_structure_with_preferences();
-                egui::Window::new("Check Structure").collapsible(false).default_width(360.0).show(ctx, |ui| {
+                egui::Window::new("Check Structure").collapsible(false).default_width(360.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     if warns.is_empty() {
                         ui.label("No chemical errors were found.");
                         if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
@@ -11128,7 +11732,10 @@ impl ChiralCraftApp {
                                     });
                                 }
                             }
-                            if ui.button("Next").clicked() && idx + 1 < warns.len() {
+                            if ui.add_enabled(idx > 0, egui::Button::new("Previous")).clicked() {
+                                self.check_warn_idx = idx.saturating_sub(1);
+                            }
+                            if ui.add_enabled(idx + 1 < warns.len(), egui::Button::new("Next")).clicked() {
                                 self.check_warn_idx = idx + 1;
                             }
                             if ui.button("Stop").clicked() {
@@ -11136,19 +11743,20 @@ impl ChiralCraftApp {
                             }
                         });
                     }
-                });
+                })
             }
             ActiveDialog::ColorPicker => {
-                egui::Window::new("Colors — Custom Foreground").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Colors — Custom Foreground").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.color_edit_button_srgba(&mut self.active_color);
                     ui.checkbox(&mut self.color_by_element, "Color By Element (CPK)");
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::SaveAs => {
-                egui::Window::new("Save As").collapsible(false).default_width(460.0).show(ctx, |ui| {
+                egui::Window::new("Save As").collapsible(false).default_width(460.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Format (.cdxml, .cdx, .mol, .sdf, .rxn, .smi, .xyz, .svg, .png, .pdf, .eps, .emf, .cml, .ct, .tgf, .skc, .sln, .inchi):");
-                    ui.text_edit_singleline(&mut self.file_path_buf);
+                    let te = ui.text_edit_singleline(&mut self.file_path_buf);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal_wrapped(|ui| {
                         for ext in [".cdxml", ".cdx", ".mol", ".sdf", ".rxn", ".smi", ".xyz", ".svg", ".png", ".pdf", ".eps", ".emf", ".cml", ".ct", ".tgf", ".skc", ".sln", ".inchi", ".cds"] {
                             if ui.small_button(ext).clicked() {
@@ -11183,7 +11791,7 @@ impl ChiralCraftApp {
                             && std::path::Path::new(&typed).exists()
                             && self.tab().file_path.as_deref() != Some(typed.as_str())
                             && !is_confirmed;
-                        let save_clicked = ui.button(if is_confirmed { "Overwrite" } else { "Save" }).clicked();
+                        let save_clicked = ui.button(if is_confirmed { "Overwrite" } else { "Save" }).clicked() || enter;
                         if save_clicked && needs_confirm {
                             ctx.data_mut(|d| d.insert_temp(overwrite_id, typed.clone()));
                             self.status_msg = format!("{typed} already exists — click Overwrite to replace it");
@@ -11200,6 +11808,7 @@ impl ChiralCraftApp {
                             ) {
                                 Ok(()) if save_as_format_is_lossy(self.doc(), &self.file_path_buf) => {
                                     // Export only: keep the tab's real file and dirty state (see save_as_format_is_lossy).
+                                    self.dir_browser_cache = None;
                                     self.status_msg = format!(
                                         "Exported {} (format cannot hold the whole drawing; document still unsaved)",
                                         self.file_path_buf
@@ -11216,6 +11825,7 @@ impl ChiralCraftApp {
                                         self.doc_mut().name = fname.to_string();
                                     }
                                     self.tab_mut().mark_saved();
+                                    self.dir_browser_cache = None;
                                     if !cfg!(test) {
                                         self.user_config.push_recent(&path);
                                     }
@@ -11225,12 +11835,15 @@ impl ChiralCraftApp {
                                 Err(e) => self.status_msg = format!("Save failed: {e}"),
                             }
                         }
-                        if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
+                        if ui.button("Cancel").clicked() {
+                            ctx.data_mut(|d| d.remove::<String>(overwrite_id));
+                            self.dialog = ActiveDialog::None;
+                        }
                     });
-                });
+                })
             }
             ActiveDialog::PageSetup => {
-                egui::Window::new("Page Setup").collapsible(false).default_width(340.0).show(ctx, |ui| {
+                egui::Window::new("Page Setup").collapsible(false).default_width(340.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     let mut paper = self.tab().paper_size.clone();
                     egui::ComboBox::from_label("Paper Size").selected_text(&paper).show_ui(ui, |ui| {
                         for (name, w, h) in [
@@ -11273,7 +11886,7 @@ impl ChiralCraftApp {
                         );
                         self.dialog = ActiveDialog::None;
                     }
-                });
+                })
             }
             ActiveDialog::DocumentProperties => {
                 let draft_id = egui::Id::new(("cc_doc_props_draft", self.tab().tab_id));
@@ -11289,7 +11902,7 @@ impl ChiralCraftApp {
                             false,
                         )
                     });
-                egui::Window::new("Document Properties").collapsible(false).default_width(380.0).show(ctx, |ui| {
+                egui::Window::new("Document Properties").collapsible(false).default_width(380.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     let n_mols = self.doc().scene.molecules.len();
                     let n_atoms: usize = self.doc().scene.molecules.iter().map(|m| m.atoms.len()).sum();
                     let n_bonds: usize = self.doc().scene.molecules.iter().map(|m| m.bonds.len()).sum();
@@ -11310,7 +11923,9 @@ impl ChiralCraftApp {
                     ui.horizontal(|ui| { ui.label("Author:  "); ui.text_edit_singleline(&mut author); });
                     ui.horizontal(|ui| { ui.label("Subject: "); ui.text_edit_singleline(&mut subject); });
                     ui.label("Comments:");
-                    ui.text_edit_multiline(&mut comments);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.text_edit_multiline(&mut comments);
+                    });
                     ui.checkbox(&mut apply_hf, "Apply Title / Author to Page Header / Footer");
                     ctx.data_mut(|d| {
                         d.insert_temp(
@@ -11329,17 +11944,25 @@ impl ChiralCraftApp {
                             self.tab_mut().meta_author = author.clone();
                             self.tab_mut().meta_subject = subject;
                             self.tab_mut().meta_comments = comments;
-                            if meta_changed || apply_hf {
+                            let cur_hdr = self.doc().scene.header_footer.header.clone();
+                            let cur_ftr = self.doc().scene.header_footer.footer.clone();
+                            let mut next_hdr = cur_hdr.clone();
+                            let mut next_ftr = cur_ftr.clone();
+                            if apply_hf || (title_changed && !title.trim().is_empty() && cur_hdr.is_none()) {
+                                if !title.trim().is_empty() {
+                                    next_hdr = Some(title.trim().to_string());
+                                }
+                            }
+                            if apply_hf && !author.trim().is_empty() {
+                                next_ftr = Some(author.trim().to_string());
+                            }
+                            if next_hdr != cur_hdr || next_ftr != cur_ftr {
                                 self.doc_mut().apply_scene_tx("Document Properties", |s, _| {
-                                    if apply_hf || (title_changed && !title.trim().is_empty() && s.header_footer.header.is_none()) {
-                                        if !title.trim().is_empty() {
-                                            s.header_footer.header = Some(title.trim().to_string());
-                                        }
-                                    }
-                                    if apply_hf && !author.trim().is_empty() {
-                                        s.header_footer.footer = Some(author.trim().to_string());
-                                    }
+                                    s.header_footer.header = next_hdr;
+                                    s.header_footer.footer = next_ftr;
                                 });
+                            }
+                            if meta_changed || apply_hf {
                                 self.status_msg = format!("Updated Document Properties ({})", title.trim());
                             }
                             ctx.data_mut(|d| d.remove::<(String, String, String, String, bool)>(draft_id));
@@ -11350,10 +11973,10 @@ impl ChiralCraftApp {
                             self.dialog = ActiveDialog::None;
                         }
                     });
-                });
+                })
             }
             ActiveDialog::ObjectSettings => {
-                egui::Window::new("Object Settings").collapsible(false).default_width(340.0).show(ctx, |ui| {
+                egui::Window::new("Object Settings").collapsible(false).default_width(340.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     let settings_before = self.doc().settings.clone();
                     ui.add(egui::DragValue::new(&mut self.doc_mut().settings.bond_length_pt).speed(0.2).range(4.0..=72.0).prefix("Fixed Length (pt): "));
                     ui.add(egui::DragValue::new(&mut self.doc_mut().settings.bond_spacing_pct).speed(0.5).range(5.0..=50.0).prefix("Bond Spacing (%): "));
@@ -11372,10 +11995,10 @@ impl ChiralCraftApp {
                         self.status_msg = format!("Updated Object Settings (Fixed Length {:.2} pt)", self.doc().settings.bond_length_pt);
                         self.dialog = ActiveDialog::None;
                     }
-                });
+                })
             }
             ActiveDialog::DocumentSettings => {
-                egui::Window::new("Document Settings").collapsible(false).default_width(360.0).show(ctx, |ui| {
+                egui::Window::new("Document Settings").collapsible(false).default_width(360.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.strong("Drawing");
                     let settings_before = self.doc().settings.clone();
                     ui.add(egui::DragValue::new(&mut self.doc_mut().settings.bond_length_pt).speed(0.2).range(4.0..=72.0).prefix("Fixed Length (pt): "));
@@ -11419,10 +12042,10 @@ impl ChiralCraftApp {
                         self.undo_coalesce = last;
                     }
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::Preferences => {
-                egui::Window::new("Preferences — Warnings").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Preferences — Warnings").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     if ui.checkbox(&mut self.doc_mut().preferences.show_chemical_warnings, "Show Chemical Warnings").changed() {
                         self.show_warnings = self.doc().preferences.show_chemical_warnings;
                     }
@@ -11440,14 +12063,26 @@ impl ChiralCraftApp {
                         self.show_warnings = self.doc().preferences.show_chemical_warnings;
                         self.dialog = ActiveDialog::None;
                     }
-                });
+                })
             }
             ActiveDialog::ListNicknames => {
                 let ncount = self.doc().nicknames.len();
-                egui::Window::new(format!("List Nicknames ({ncount})")).show(ctx, |ui| {
+                egui::Window::new(format!("List Nicknames ({ncount})"))
+                    .id(egui::Id::new("list_nicknames_dlg"))
+                    .collapsible(false)
+                    .order(egui::Order::Foreground)
+                    .constrain_to(modal_bounds)
+                    .show(ctx, |ui| {
                     ui.horizontal(|ui| { ui.label("Filter:"); ui.text_edit_singleline(&mut self.nick_search); });
                     let q = self.nick_search.to_lowercase();
-                    let names: Vec<String> = self.doc().nicknames.list_names().into_iter().filter(|n| q.is_empty() || n.to_lowercase().contains(&q)).take(60).collect();
+                    let names: Vec<String> = self
+                        .doc()
+                        .nicknames
+                        .list_names()
+                        .into_iter()
+                        .filter(|n| q.is_empty() || n.to_lowercase().contains(&q))
+                        .collect();
+                    ui.small(format!("Showing {} of {ncount} nickname(s)", names.len()));
                     let mut to_delete = None;
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         for n in names {
@@ -11462,12 +12097,25 @@ impl ChiralCraftApp {
                         self.status_msg = format!("Deleted nickname \"{d}\"");
                     }
                     if ui.button("Done").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::DefineNickname => {
-                egui::Window::new("Define Nickname").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Define Nickname").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Nickname:");
-                    ui.text_edit_singleline(&mut self.nick_def_name);
+                    let te = ui.text_edit_singleline(&mut self.nick_def_name);
+                    if te.changed() {
+                        self.nick_pending_collision = None;
+                        self.nick_confirm_replace = false;
+                        self.nick_confirm_override = false;
+                    }
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let has_mol = self.active_mol().is_some();
+                    let blank_name = self.nick_def_name.trim().is_empty();
+                    if !has_mol {
+                        ui.colored_label(Color32::from_rgb(190, 60, 40), "Draw or select a molecule on the canvas before defining a nickname.");
+                    } else if blank_name {
+                        ui.colored_label(Color32::from_rgb(180, 100, 0), "Enter a non-empty nickname.");
+                    }
                     if let Some(col) = &self.nick_pending_collision {
                         match col {
                             NicknameCollision::ExistingNickname | NicknameCollision::BothNicknameAndElement(_) if !self.nick_confirm_replace => {
@@ -11482,27 +12130,43 @@ impl ChiralCraftApp {
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        let can_ok = has_mol && !blank_name;
+                        if ui.add_enabled(can_ok, egui::Button::new("OK")).clicked() || (enter && can_ok) {
                             if let Some(mol) = self.active_mol().cloned() {
                                 let nm = self.nick_def_name.trim().to_string();
                                 let rep = self.nick_confirm_replace;
                                 let ovr = self.nick_confirm_override;
                                 match self.doc_mut().nicknames.define_nickname(&nm, mol, 0, rep, ovr) {
-                                    Ok(()) => { self.status_msg = format!("Defined \"{nm}\""); self.dialog = ActiveDialog::None; }
+                                    Ok(()) => {
+                                        self.nick_pending_collision = None;
+                                        self.nick_confirm_replace = false;
+                                        self.nick_confirm_override = false;
+                                        self.status_msg = format!("Defined \"{nm}\"");
+                                        self.dialog = ActiveDialog::None;
+                                    }
                                     Err(c) => self.nick_pending_collision = Some(c),
                                 }
                             }
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::AttachData => {
-                egui::Window::new("Attach Data").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Field Name:"); ui.text_edit_singleline(&mut self.data_key_input); });
-                    ui.horizontal(|ui| { ui.label("Data Value:"); ui.text_edit_singleline(&mut self.data_val_input); });
+                egui::Window::new("Attach Data").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Attach").clicked() {
+                        ui.label("Field Name:");
+                        let te = ui.text_edit_singleline(&mut self.data_key_input);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Data Value:");
+                        let te = ui.text_edit_singleline(&mut self.data_val_input);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Attach").clicked() || enter {
                             let k = self.data_key_input.clone();
                             let v = self.data_val_input.clone();
                             self.tab_mut().attached_data.push((k.clone(), v.clone()));
@@ -11511,14 +12175,23 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::Annotate => {
-                egui::Window::new("Annotate").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Keyword:"); ui.text_edit_singleline(&mut self.data_key_input); });
-                    ui.horizontal(|ui| { ui.label("Content:"); ui.text_edit_singleline(&mut self.data_val_input); });
+                egui::Window::new("Annotate").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        ui.label("Keyword:");
+                        let te = ui.text_edit_singleline(&mut self.data_key_input);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Content:");
+                        let te = ui.text_edit_singleline(&mut self.data_val_input);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || enter {
                             let k = self.data_key_input.clone();
                             let v = self.data_val_input.clone();
                             self.tab_mut().annotations.insert(k.clone(), v.clone());
@@ -11527,13 +12200,18 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::FindElement => {
-                egui::Window::new("Find Element on Canvas").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("Element Symbol:"); ui.text_edit_singleline(&mut self.find_elem_input); });
+                egui::Window::new("Find Element on Canvas").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Find").clicked() {
+                        ui.label("Element Symbol:");
+                        let te = ui.text_edit_singleline(&mut self.find_elem_input);
+                        enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Find").clicked() || enter {
                             let sym = self.find_elem_input.trim();
                             if let Some(el) = get_element_by_symbol(sym) {
                                 let matches: Vec<usize> = self
@@ -11553,22 +12231,22 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::Shortcuts => {
-                egui::Window::new("ChiralCraft Shortcuts").collapsible(false).show(ctx, |ui| {
-                    ui.label("• Hover Atom + O/N/C/F/S/P/I/H/B(Br)/L(Cl): Change element");
+                egui::Window::new("ChiralCraft Shortcuts").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    ui.label("• Hover Atom + o/n/c/f/s/p/i/h/b(Br)/l(Cl): Change element (O=OMe, N=NO2, F=CF3, P=Ph, A=Ac)");
                     ui.label("• Hover Atom + Enter: Open inline label/nickname box");
                     ui.label("• Hover Bond + 1/2/3: Set Single / Double / Triple");
-                    ui.label("• 3/4/5/6/7/8 / A: Select 3..8-ring / Benzene tool");
+                    ui.label("• 3/4/5/6/7/8 / j / J: Select 3..8-ring / Benzene / Cyclopentadiene tool");
                     ui.label("• Space: Marquee tool | Shift+Ctrl+K: Clean Up Structure");
                     ui.label("• Alt+K: Toggle Aromatic Display | Ctrl+J: Join close atoms");
                     ui.label("• Right-click any flyout tool: Open tear-off sub-palette");
                     if ui.button("Close").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::InsertObject => {
-                egui::Window::new("Insert Object").collapsible(false).default_width(340.0).show(ctx, |ui| {
+                egui::Window::new("Insert Object").collapsible(false).default_width(340.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Object Type:");
                     for (idx, lbl) in [
                         (0, "ChiralCraft Data Table"),
@@ -11651,20 +12329,30 @@ impl ChiralCraftApp {
                                     self.dialog = ActiveDialog::None;
                                 }
                                 _ => {
+                                    self.dir_browser_cache = None;
                                     self.dialog = ActiveDialog::InsertFile;
                                 }
                             }
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::ApplyStylesheetFile => {
-                egui::Window::new("Apply Settings From Stylesheet / Document").collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new("Apply Settings From Stylesheet / Document").collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label("Path to .cds, .cdx, or .cdxml file:");
-                    ui.text_edit_singleline(&mut self.file_path_buf);
+                    let te = ui.text_edit_singleline(&mut self.file_path_buf);
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
+                        if ui.button("Browse OS...").clicked() {
+                            if let Some(p) = native_dialogs::pick_open_file(
+                                "Apply Stylesheet / Document Settings",
+                                &["cds", "cdx", "cdxml"],
+                            ) {
+                                self.file_path_buf = p;
+                            }
+                        }
+                        if ui.button("Apply").clicked() || enter {
                             match load_document_any(&self.file_path_buf) {
                                 Ok(d) => {
                                     replace_settings_tx(self.doc_mut(), d.settings, "Apply Settings");
@@ -11676,10 +12364,10 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::BondProperties { mol_idx, bond_idx } => {
-                egui::Window::new("Bond Properties").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Bond Properties").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     let orig = self
                         .doc()
                         .scene
@@ -11727,15 +12415,24 @@ impl ChiralCraftApp {
                         ui.label("No bond selected.");
                     }
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::RLogicQuery => {
-                egui::Window::new("R-Logic Query").collapsible(false).show(ctx, |ui| {
-                    ui.horizontal(|ui| { ui.label("R-Group Label:"); ui.text_edit_singleline(&mut self.rlogic_group); });
-                    ui.horizontal(|ui| { ui.label("Occurrence (e.g. 1, >0, 1-2):"); ui.text_edit_singleline(&mut self.rlogic_occurrence); });
+                egui::Window::new("R-Logic Query").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    let mut enter = false;
+                    ui.horizontal(|ui| {
+                        ui.label("R-Group Label:");
+                        let te = ui.text_edit_singleline(&mut self.rlogic_group);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Occurrence (e.g. 1, >0, 1-2):");
+                        let te = ui.text_edit_singleline(&mut self.rlogic_occurrence);
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { enter = true; }
+                    });
                     ui.checkbox(&mut self.rlogic_rest_h, "Rest H (unoccupied sites are H)");
                     ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
+                        if ui.button("Apply").clicked() || enter {
                             let tag = format!(
                                 "R-Logic: {} occ={} restH={}",
                                 self.rlogic_group,
@@ -11749,26 +12446,36 @@ impl ChiralCraftApp {
                         }
                         if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
                     });
-                });
+                })
             }
             ActiveDialog::LineSpacing => {
-                egui::Window::new("Line Spacing").collapsible(false).show(ctx, |ui| {
-                    ui.add(egui::DragValue::new(&mut self.line_spacing_pct).range(50.0..=300.0).suffix("%").prefix("Line Spacing: "));
+                let draft_id = egui::Id::new(("cc_line_spacing_draft", self.tab().tab_id));
+                let mut ls_draft: f32 = ctx
+                    .data_mut(|d| d.get_temp(draft_id))
+                    .unwrap_or(self.line_spacing_pct);
+                egui::Window::new("Line Spacing").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
+                    ui.add(egui::DragValue::new(&mut ls_draft).range(50.0..=300.0).suffix("%").prefix("Line Spacing: "));
+                    ctx.data_mut(|d| d.insert_temp(draft_id, ls_draft));
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
+                            self.line_spacing_pct = ls_draft;
+                            ctx.data_mut(|d| d.remove::<f32>(draft_id));
                             self.status_msg = format!("Set caption line spacing to {:.0}%", self.line_spacing_pct);
                             self.dialog = ActiveDialog::None;
                         }
-                        if ui.button("Cancel").clicked() { self.dialog = ActiveDialog::None; }
+                        if ui.button("Cancel").clicked() {
+                            ctx.data_mut(|d| d.remove::<f32>(draft_id));
+                            self.dialog = ActiveDialog::None;
+                        }
                     });
-                });
+                })
             }
             ActiveDialog::FontSizeOther => {
                 let draft_id = egui::Id::new(("cc_font_size_other_draft", self.tab().tab_id));
                 let mut sz_draft: f64 = ctx
                     .data_mut(|d| d.get_temp(draft_id))
                     .unwrap_or(self.doc().settings.label_size_pt);
-                egui::Window::new("Other Font Size").collapsible(false).show(ctx, |ui| {
+                egui::Window::new("Other Font Size").collapsible(false).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.add(
                         egui::DragValue::new(&mut sz_draft)
                             .range(4.0..=144.0)
@@ -11791,23 +12498,23 @@ impl ChiralCraftApp {
                             self.dialog = ActiveDialog::None;
                         }
                     });
-                });
+                })
             }
             ActiveDialog::HelpTopic { title, body } => {
-                egui::Window::new(&title).collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new(&title).collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.label(&body);
                     ui.add_space(6.0);
                     if ui.button("Close").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::Licensing => {
-                egui::Window::new("ChiralCraft Licensing").collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new("ChiralCraft Licensing").collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.strong(format!("ChiralCraft {} — GNU Affero General Public License v3.0", env!("CARGO_PKG_VERSION")));
                     ui.label("License: AGPL-3.0-or-later");
                     ui.label("Copyright (c) 2026 nosidak (https://github.com/nosidak/chiralcraft)");
                     ui.label("Full pure-Rust chemistry drawing, spectroscopy, MedChem, 3D/quantum, and 19-tool MCP studio.");
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::About => {
                 if self.app_icon_tex.is_none() {
@@ -11816,7 +12523,7 @@ impl ChiralCraftApp {
                         self.app_icon_tex = Some(ctx.load_texture("chiralcraft_app_icon", img, egui::TextureOptions::LINEAR));
                     }
                 }
-                egui::Window::new("About ChiralCraft").collapsible(false).default_width(420.0).show(ctx, |ui| {
+                egui::Window::new("About ChiralCraft").collapsible(false).default_width(420.0).order(egui::Order::Foreground).constrain_to(modal_bounds).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(ref tex) = self.app_icon_tex {
                             ui.image((tex.id(), Vec2::splat(72.0)));
@@ -11830,11 +12537,17 @@ impl ChiralCraftApp {
                     });
                     ui.add_space(6.0);
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
-                });
+                })
             }
             ActiveDialog::ConfirmCloseTab => {
                 let title = self.doc().name.clone();
-                egui::Window::new("Unsaved Changes").collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Window::new("Unsaved Changes")
+                    .id(egui::Id::new("confirm_close_tab_dlg"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .order(egui::Order::Foreground)
+                    .constrain_to(modal_bounds)
+                    .show(ctx, |ui| {
                     ui.label(format!("Save changes to \"{title}\" before closing?"));
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
@@ -11853,15 +12566,23 @@ impl ChiralCraftApp {
                             self.dialog = ActiveDialog::None;
                         }
                     });
-                });
+                })
             }
             ActiveDialog::ConfirmExit => {
                 let dirty: Vec<String> = self.tabs.iter().filter(|t| t.doc.is_dirty()).map(|t| t.doc.name.clone()).collect();
-                egui::Window::new("Unsaved Changes").collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Window::new("Unsaved Changes")
+                    .id(egui::Id::new("confirm_exit_dlg"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .order(egui::Order::Foreground)
+                    .constrain_to(modal_bounds)
+                    .show(ctx, |ui| {
                     ui.label(format!("{} document(s) have unsaved changes:", dirty.len()));
-                    for n in &dirty {
-                        ui.label(format!("• {n}"));
-                    }
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for n in &dirty {
+                            ui.label(format!("• {n}"));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("Discard Changes & Exit").clicked() {
                             self.exit_confirmed = true;
@@ -11872,9 +12593,14 @@ impl ChiralCraftApp {
                             self.dialog = ActiveDialog::None;
                         }
                     });
-                });
+                })
             }
-            ActiveDialog::None => {}
+            ActiveDialog::None => None,
+        };
+        if backdrop_interacted {
+            if let Some(ir) = modal_ir {
+                ctx.move_to_top(ir.response.layer_id);
+            }
         }
     }
 }
@@ -12381,15 +13107,22 @@ fn replace_settings_tx(doc: &mut InteractiveDocument, settings: DocumentSettings
 /// retargeted to that file nor marked clean, or closing silently loses the rest of the drawing.
 fn save_as_format_is_lossy(doc: &InteractiveDocument, path: &str) -> bool {
     let low = path.to_ascii_lowercase();
-    let full = [".cdxml", ".cdx", ".cds", ".svg", ".png", ".pdf"];
+    let full = [".cdxml", ".svg", ".png", ".pdf"];
     if full.iter().any(|e| low.ends_with(e)) {
         return false;
+    }
+    let s = &doc.scene;
+    if [".cdx", ".cds"].iter().any(|e| low.ends_with(e)) {
+        return !s.curves.is_empty()
+            || !s.tables.is_empty()
+            || !s.tlc_plates.is_empty()
+            || !s.energy_profiles.is_empty()
+            || !s.gel_plates.is_empty();
     }
     let write_only = [".eps", ".emf", ".sln", ".inchi", ".xyz", ".smi", ".smiles"];
     if write_only.iter().any(|e| low.ends_with(e)) {
         return true;
     }
-    let s = &doc.scene;
     let has_non_molecule = !s.arrows.is_empty()
         || !s.captions.is_empty()
         || !s.curves.is_empty()
@@ -13847,5 +14580,470 @@ echo "normal termination of xtb"
         assert!(app.nmr_mol_sig.is_empty(), "NMR molecule signature must clear on tab switch");
         assert!(app.pro_suite.last_toc_bbox.is_none(), "TOC bbox must clear on tab switch");
         assert!(app.stoich_rows.is_empty(), "Stoichiometry rows must clear on tab switch");
+    }
+
+    #[test]
+    fn test_gui_full_interactability_navigation_themes_and_modals() {
+        fn collect_texts_from_shape(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_from_shape(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_texts(full: &egui::FullOutput) -> Vec<String> {
+            let mut texts = Vec::new();
+            for cs in &full.shapes {
+                collect_texts_from_shape(&cs.shape, &mut texts);
+            }
+            texts
+        }
+
+        let ctx = egui::Context::default();
+        let run_frame = |app: &mut ChiralCraftApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+            input.events = events;
+            ctx.run(input, |c| app.render_ui_frame(c))
+        };
+
+        // (a) All 3 themes render cleanly with all studios, palettes, all 5 dock tabs, 3D viewer,
+        // Command Palette, and PubChem modal open with zero panics
+        let mut app = ChiralCraftApp::new();
+        let bl = app.doc().settings.bond_length_pt;
+        app.doc_mut().stamp_molecule_tx(stamp_template(BuiltinTemplate::Benzene, 180.0, 150.0, bl), "Benzene");
+        app.doc_mut().apply_scene_tx("Seed overlays", |s, nid| {
+            s.header_footer.header = Some("Header Test".to_string());
+            s.header_footer.footer = Some("Footer Test".to_string());
+            let id1 = *nid; *nid += 1;
+            s.tlc_plates.push(SceneTlcPlate {
+                id: id1,
+                bbox: (260.0, 110.0, 306.0, 194.0),
+                origin_fraction: 0.15,
+                spot_rfs: vec![0.3, 0.7],
+                spot_labels: vec!["A".into(), "B".into()],
+                spot_colors: vec![(20, 20, 20), (20, 90, 200)],
+                solvent_label: "EtOAc/Hex".into(),
+            });
+            let id2 = *nid; *nid += 1;
+            s.energy_profiles.push(chiralcraft_doc::EnergyProfile::starter(id2, 60.0, 260.0));
+            let id3 = *nid; *nid += 1;
+            s.gel_plates.push(SceneGelPlate::default_at(id3, 340.0, 110.0));
+        });
+        app.tab_mut().show_atom_numbers = true;
+        app.show_analysis = true;
+        app.show_properties = true;
+        app.show_periodic_table = true;
+        app.show_info_window = true;
+        app.show_char_map = true;
+        app.show_nmr_window = true;
+        app.show_helm_toolbar = true;
+        app.show_biographics_toolbar = true;
+        app.show_ring_fill_toolbar = true;
+        app.show_stoichiometry = true;
+        app.show_object_inspector = true;
+        app.show_object_toolbar = true;
+        app.show_structure_toolbar = true;
+        app.show_rulers = true;
+        app.show_crosshair = true;
+        app.show_reaction_interp = true;
+        app.show_diff_window = true;
+        app.show_chem_db = true;
+        app.show_right_dock = true;
+        app.viewer_3d.open = true;
+        app.pro_suite.show_medchem = true;
+        app.pro_suite.show_hrms = true;
+        app.pro_suite.show_isomers = true;
+        app.pro_suite.show_markush = true;
+        app.pro_suite.show_retro = true;
+        app.pro_suite.show_pub_composer = true;
+        app.omni_suite.show_spectroscopy = true;
+        app.omni_suite.show_ino_poly = true;
+        app.omni_suite.show_energy_profile = true;
+        app.omni_suite.show_eln_safety = true;
+        app.omni_suite.show_latex_export = true;
+        app.omni_suite.show_screening = true;
+        app.quantum.show_window = true;
+        app.cmd_palette.open_fresh();
+
+        for theme in [UiTheme::ClassicLight, UiTheme::DarkChrome, UiTheme::DarkSlide] {
+            app.ui_theme = theme;
+            ChiralCraftApp::apply_theme(&ctx, theme);
+            for dtab in [
+                DockTab::Analysis,
+                DockTab::MedChem,
+                DockTab::Spectra,
+                DockTab::Quantum,
+                DockTab::Inspector,
+            ] {
+                app.dock_tab = dtab;
+                let out = run_frame(&mut app, Vec::new());
+                assert!(!out.shapes.is_empty(), "Theme {:?} / dock {:?} must render shapes", theme, dtab);
+            }
+        }
+        app.cmd_palette.open = false;
+        app.show_chem_db = false;
+
+        // (b) Modal dialog Escape key closes ActiveDialog cleanly, and LineSpacing Cancel/Escape
+        // does not mutate `line_spacing_pct`
+        app.dialog = ActiveDialog::ScaleDialog;
+        let _ = run_frame(&mut app, Vec::new());
+        assert_eq!(app.dialog, ActiveDialog::ScaleDialog);
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&mut app, vec![esc_event.clone()]);
+        assert_eq!(app.dialog, ActiveDialog::None, "Escape must dismiss modal dialog");
+
+        let orig_ls = app.line_spacing_pct;
+        let ls_draft_id = egui::Id::new(("cc_line_spacing_draft", app.tab().tab_id));
+        app.dialog = ActiveDialog::LineSpacing;
+        let _ = run_frame(&mut app, Vec::new());
+        ctx.data_mut(|d| d.insert_temp(ls_draft_id, 185.0_f32));
+        let _ = run_frame(&mut app, Vec::new());
+        assert!(
+            (app.line_spacing_pct - orig_ls).abs() < 1e-6,
+            "Editing LineSpacing draft must not mutate live line_spacing_pct before OK"
+        );
+        let _ = run_frame(&mut app, vec![esc_event]);
+        assert_eq!(app.dialog, ActiveDialog::None);
+        assert!(
+            (app.line_spacing_pct - orig_ls).abs() < 1e-6,
+            "Cancelling LineSpacing must leave line_spacing_pct untouched"
+        );
+        assert!(
+            ctx.data_mut(|d| d.get_temp::<f32>(ls_draft_id)).is_none(),
+            "LineSpacing draft must be cleared on dismiss"
+        );
+
+        // (c) ListNicknames exposes all >500 nicknames (not truncated to 60)
+        let ncount = app.doc().nicknames.len();
+        assert!(ncount > 500);
+        app.nick_search.clear();
+        app.dialog = ActiveDialog::ListNicknames;
+        let _ = run_frame(&mut app, Vec::new()); // sizing pass for newly opened Window
+        let nick_out = run_frame(&mut app, Vec::new());
+        let nick_texts = collect_texts(&nick_out);
+        let expected_banner = format!("Showing {ncount} of {ncount} nickname(s)");
+        assert!(
+            nick_texts.iter().any(|t| t == &expected_banner),
+            "ListNicknames must expose all {ncount} nicknames without .take(60) truncation (texts: {:?})",
+            nick_texts.iter().filter(|t| t.contains("Showing") || t.contains("Delete")).take(10).collect::<Vec<_>>()
+        );
+        assert!(
+            nick_texts.iter().any(|t| t == "Delete"),
+            "ListNicknames must paint interactive Delete buttons"
+        );
+        app.dialog = ActiveDialog::None;
+
+        // (d) hit_caption hits centered and right-aligned captions accurately
+        let mut cap_app = ChiralCraftApp::new();
+        cap_app.doc_mut().apply_scene_tx("Add Captions", |s, nid| {
+            let id1 = *nid; *nid += 1;
+            s.captions.push(CaptionNode {
+                id: id1,
+                text: "Centered Caption".to_string(),
+                x: 200.0,
+                y: 200.0,
+                element: None,
+                generic_nickname: None,
+                warning: None,
+                justification: LabelJustification::Center,
+            });
+            let id2 = *nid; *nid += 1;
+            s.captions.push(CaptionNode {
+                id: id2,
+                text: "Right Aligned".to_string(),
+                x: 320.0,
+                y: 260.0,
+                element: None,
+                generic_nickname: None,
+                warning: None,
+                justification: LabelJustification::Right,
+            });
+        });
+        assert_eq!(cap_app.hit_caption(200.0, 200.0), Some(0));
+        assert_eq!(cap_app.hit_caption(175.0, 200.0), Some(0));
+        assert_eq!(cap_app.hit_caption(225.0, 200.0), Some(0));
+        assert_eq!(cap_app.hit_caption(200.0, 235.0), None);
+        assert_eq!(cap_app.hit_caption(295.0, 260.0), Some(1));
+        assert_eq!(cap_app.hit_caption(350.0, 260.0), None);
+
+        // (e) Marquee drag via hit_scene_obj + translate_scene_obj_tx moves arrows, tables,
+        // TLC plates, and gel plates with full Undo/Redo
+        let mut drag_app = ChiralCraftApp::new();
+        drag_app.tool = Tool::Marquee;
+        drag_app.doc_mut().apply_scene_tx("Seed Scene Objects", |s, nid| {
+            let a_id = *nid; *nid += 1;
+            s.arrows.push(SceneArrow {
+                id: a_id,
+                tail: (80.0, 80.0),
+                head: (160.0, 80.0),
+                arrowhead_head: "Full".to_string(),
+                arrowhead_tail: None,
+                no_go: None,
+                dipole: false,
+            });
+            let t_id = *nid; *nid += 1;
+            s.tables.push(SceneTable {
+                id: t_id,
+                rows: 2,
+                cols: 2,
+                bbox: (80.0, 140.0, 180.0, 200.0),
+                cells: vec![vec![String::new(); 2]; 2],
+            });
+            let tlc_id = *nid; *nid += 1;
+            s.tlc_plates.push(SceneTlcPlate {
+                id: tlc_id,
+                bbox: (230.0, 140.0, 280.0, 220.0),
+                origin_fraction: 0.15,
+                spot_rfs: vec![0.4],
+                spot_labels: vec!["S".into()],
+                spot_colors: vec![(20, 20, 20)],
+                solvent_label: "Hex".into(),
+            });
+            let gel_id = *nid; *nid += 1;
+            s.gel_plates.push(SceneGelPlate::default_at(gel_id, 330.0, 140.0));
+        });
+        // Arrow
+        let arr_hit = drag_app.hit_scene_obj(120.0, 80.0);
+        assert!(matches!(arr_hit, Some(SceneObjRef::Arrow(0))));
+        drag_app.dragging_scene_obj = arr_hit;
+        drag_app.handle_canvas_drag_release(120.0, 80.0, 150.0, 100.0, false);
+        drag_app.dragging_scene_obj = None;
+        assert!((drag_app.doc().scene.arrows[0].tail.0 - 110.0).abs() < 1e-6);
+        assert!((drag_app.doc().scene.arrows[0].head.1 - 100.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(false);
+        assert!((drag_app.doc().scene.arrows[0].tail.0 - 80.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(true);
+        assert!((drag_app.doc().scene.arrows[0].tail.0 - 110.0).abs() < 1e-6);
+
+        // Table
+        let tbl_hit = drag_app.hit_scene_obj(130.0, 170.0);
+        assert!(matches!(tbl_hit, Some(SceneObjRef::Table(0))));
+        drag_app.dragging_scene_obj = tbl_hit;
+        drag_app.handle_canvas_drag_release(130.0, 170.0, 155.0, 195.0, false);
+        drag_app.dragging_scene_obj = None;
+        assert!((drag_app.doc().scene.tables[0].bbox.0 - 105.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(false);
+        assert!((drag_app.doc().scene.tables[0].bbox.0 - 80.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(true);
+        assert!((drag_app.doc().scene.tables[0].bbox.0 - 105.0).abs() < 1e-6);
+
+        // TLC plate
+        let tlc_hit = drag_app.hit_scene_obj(255.0, 180.0);
+        assert!(matches!(tlc_hit, Some(SceneObjRef::Tlc(0))));
+        drag_app.dragging_scene_obj = tlc_hit;
+        drag_app.handle_canvas_drag_release(255.0, 180.0, 275.0, 210.0, false);
+        drag_app.dragging_scene_obj = None;
+        assert!((drag_app.doc().scene.tlc_plates[0].bbox.0 - 250.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(false);
+        assert!((drag_app.doc().scene.tlc_plates[0].bbox.0 - 230.0).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(true);
+        assert!((drag_app.doc().scene.tlc_plates[0].bbox.0 - 250.0).abs() < 1e-6);
+
+        // Gel plate
+        let gel_orig_x = drag_app.doc().scene.gel_plates[0].bbox.0;
+        let gel_orig_y = drag_app.doc().scene.gel_plates[0].bbox.1;
+        let gel_hit = drag_app.hit_scene_obj(gel_orig_x + 20.0, gel_orig_y + 20.0);
+        assert!(matches!(gel_hit, Some(SceneObjRef::GelPlate(0))));
+        drag_app.dragging_scene_obj = gel_hit;
+        drag_app.handle_canvas_drag_release(gel_orig_x + 20.0, gel_orig_y + 20.0, gel_orig_x + 45.0, gel_orig_y + 35.0, false);
+        drag_app.dragging_scene_obj = None;
+        assert!((drag_app.doc().scene.gel_plates[0].bbox.0 - (gel_orig_x + 25.0)).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(false);
+        assert!((drag_app.doc().scene.gel_plates[0].bbox.0 - gel_orig_x).abs() < 1e-6);
+        drag_app.tab_mut().undo_redo(true);
+        assert!((drag_app.doc().scene.gel_plates[0].bbox.0 - (gel_orig_x + 25.0)).abs() < 1e-6);
+
+        // (f) OmniSuiteAction::Animate3dVibMode after switching molecules keeps viewer_3d.vib_anim
+        // alive across show_3d_viewer_window frame 1
+        let mut vib_app = ChiralCraftApp::new();
+        let ethanol = smiles_to_molecule("CCO").unwrap();
+        let water = smiles_to_molecule("O").unwrap();
+        vib_app.doc_mut().stamp_molecule_tx(ethanol, "Ethanol");
+        vib_app.viewer_3d.open = true;
+        let _ = run_frame(&mut vib_app, Vec::new());
+        vib_app.doc_mut().stamp_molecule_tx(water.clone(), "Water");
+        vib_app.tab_mut().selected_mols = vec![1];
+        let water_3d = lift_molecule_2d_to_3d(&water);
+        let n_atoms = water_3d.atoms.len();
+        vib_app.handle_omni_suite_action(
+            &ctx,
+            OmniSuiteAction::Animate3dVibMode {
+                geom_3d: water_3d,
+                wavenumber_cm1: 1595.1,
+                label: "H-O-H bend".to_string(),
+                vectors: vec![[0.0, 0.0, 0.1]; n_atoms],
+            },
+        );
+        assert!(vib_app.viewer_3d.vib_anim.is_some());
+        let _ = run_frame(&mut vib_app, Vec::new());
+        assert!(
+            vib_app.viewer_3d.vib_anim.is_some(),
+            "vib_anim must survive frame 1 of show_3d_viewer_window after molecule switch"
+        );
+
+        // (g) Empty-canvas FT-IR Studio displays imported Quantum IR without being blocked by active_mol.is_none()
+        let mut ir_app = ChiralCraftApp::new();
+        assert!(ir_app.active_mol().is_none());
+        ir_app.omni_suite.show_spectroscopy = true;
+        ir_app.omni_suite.spec_tab = SpecTab::FtIr;
+        ir_app.omni_suite.ir_engine = IrEngineMode::QuantumImported;
+        ir_app.omni_suite.ir_quantum_pred = Some(chiralcraft_chem::IrPrediction {
+            source: chiralcraft_chem::IrSpectrumSource::OrcaDft,
+            bands: vec![chiralcraft_chem::IrBand {
+                wavenumber_cm1: 1715.0,
+                intensity: 0.95,
+                intensity_km_mol: Some(240.0),
+                width_cm1: 18.0,
+                strength: "vs".to_string(),
+                assignment: "C=O stretch (DFT)".to_string(),
+                symmetry: Some("A'".to_string()),
+                is_imaginary: false,
+                mode_index: Some(1),
+                atom_indices: Vec::new(),
+                atom_weights: Vec::new(),
+                normal_mode_vectors: None,
+            }],
+            imaginary_count: 0,
+            default_scale_factor: 0.96,
+            report_text: "ORCA DFT IR: 1715 cm-1".to_string(),
+            mode_geometry_3d: None,
+        });
+        let ir_out = run_frame(&mut ir_app, Vec::new());
+        let ir_texts = collect_texts(&ir_out);
+        assert!(
+            ir_texts.iter().any(|t| t.contains("C=O stretch (DFT)")),
+            "Empty-canvas FT-IR Studio must display imported Quantum IR bands"
+        );
+
+        // (h) PaletteCommand::HideTools hides the Tools palette via clicking its minimize button
+        let mut tools_app = ChiralCraftApp::new();
+        let tools_ctx = egui::Context::default();
+        assert!(tools_app.show_tools);
+        let run_tools = |app: &mut ChiralCraftApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+            input.events = events;
+            tools_ctx.run(input, |c| app.render_ui_frame(c))
+        };
+        let tools_out = run_tools(&mut tools_app, Vec::new());
+        fn find_text_rect(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(ts) if ts.galley.text() == needle => Some(ts.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find_text_rect(s, needle)),
+                _ => None,
+            }
+        }
+        let tools_lbl_rect = tools_out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_rect(&cs.shape, "Tools"))
+            .expect("Tools palette header label must render");
+        let min_btn_center = Pos2::new(tools_lbl_rect.min.x + 47.0, tools_lbl_rect.center().y);
+        let _ = run_tools(
+            &mut tools_app,
+            vec![
+                egui::Event::PointerMoved(min_btn_center),
+                egui::Event::PointerButton {
+                    pos: min_btn_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_tools(
+            &mut tools_app,
+            vec![
+                egui::Event::PointerMoved(min_btn_center),
+                egui::Event::PointerButton {
+                    pos: min_btn_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!tools_app.show_tools, "Clicking Tools minimize button (PaletteCommand::HideTools) must hide Tools palette");
+
+        // (i) save_as_format_is_lossy flags .cdx/.cds as lossy when curves/tables/tlc_plates/
+        // energy_profiles/gel_plates are present, and lossless for plain molecule+arrow+caption docs
+        let mut plain_doc = InteractiveDocument::new_saved_seed("plain", DocumentSettings::acs_document_1996());
+        plain_doc.scene.molecules.push(smiles_to_molecule("CCO").unwrap());
+        plain_doc.scene.arrows.push(SceneArrow {
+            id: 10,
+            tail: (10.0, 10.0),
+            head: (60.0, 10.0),
+            arrowhead_head: "Full".to_string(),
+            arrowhead_tail: None,
+            no_go: None,
+            dipole: false,
+        });
+        plain_doc.scene.captions.push(CaptionNode {
+            id: 11,
+            text: "EtOH".to_string(),
+            x: 20.0,
+            y: 30.0,
+            element: None,
+            generic_nickname: None,
+            warning: None,
+            justification: LabelJustification::Left,
+        });
+        assert!(!save_as_format_is_lossy(&plain_doc, "plain.cdx"));
+        assert!(!save_as_format_is_lossy(&plain_doc, "plain.cds"));
+
+        let mut d_curve = plain_doc.clone();
+        d_curve.scene.curves.push(SceneCurve {
+            id: 20,
+            points: vec![(0.0, 0.0), (10.0, 10.0)],
+            closed: false,
+            is_bezier: false,
+        });
+        assert!(save_as_format_is_lossy(&d_curve, "c.cdx"));
+        assert!(save_as_format_is_lossy(&d_curve, "c.cds"));
+
+        let mut d_tbl = plain_doc.clone();
+        d_tbl.scene.tables.push(SceneTable {
+            id: 21,
+            rows: 1,
+            cols: 1,
+            bbox: (0.0, 0.0, 40.0, 20.0),
+            cells: vec![vec![String::new()]],
+        });
+        assert!(save_as_format_is_lossy(&d_tbl, "t.cdx"));
+        assert!(save_as_format_is_lossy(&d_tbl, "t.cds"));
+
+        let mut d_tlc = plain_doc.clone();
+        d_tlc.scene.tlc_plates.push(SceneTlcPlate {
+            id: 22,
+            bbox: (0.0, 0.0, 40.0, 80.0),
+            origin_fraction: 0.15,
+            spot_rfs: vec![0.5],
+            spot_labels: vec!["A".into()],
+            spot_colors: vec![(0, 0, 0)],
+            solvent_label: "Hex".into(),
+        });
+        assert!(save_as_format_is_lossy(&d_tlc, "tlc.cdx"));
+        assert!(save_as_format_is_lossy(&d_tlc, "tlc.cds"));
+
+        let mut d_ep = plain_doc.clone();
+        d_ep.scene.energy_profiles.push(chiralcraft_doc::EnergyProfile::starter(23, 50.0, 150.0));
+        assert!(save_as_format_is_lossy(&d_ep, "ep.cdx"));
+        assert!(save_as_format_is_lossy(&d_ep, "ep.cds"));
+
+        let mut d_gel = plain_doc.clone();
+        d_gel.scene.gel_plates.push(SceneGelPlate::default_at(24, 10.0, 10.0));
+        assert!(save_as_format_is_lossy(&d_gel, "gel.cdx"));
+        assert!(save_as_format_is_lossy(&d_gel, "gel.cds"));
     }
 }

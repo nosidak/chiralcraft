@@ -394,15 +394,8 @@ pub fn show_spectroscopy_window(
             });
             ui.separator();
 
-            let Some(mol) = active_mol.filter(|m| !m.atoms.is_empty()) else {
-                state.last_spec_mol_sig.clear();
-                state.ir_selected_band = None;
-                state.highlighted_spec_atoms.clear();
-                ui.weak("Draw or select a molecule to simulate IR, UV-Vis, and 2D NMR spectra.");
-                return;
-            };
-
-            let cur_mol_sig = molecule_to_smiles(mol);
+            let mol_opt = active_mol.filter(|m| !m.atoms.is_empty());
+            let cur_mol_sig = mol_opt.map(molecule_to_smiles).unwrap_or_default();
             if state.last_spec_mol_sig != cur_mol_sig {
                 state.last_spec_mol_sig = cur_mol_sig.clone();
                 state.ir_selected_band = None;
@@ -449,20 +442,25 @@ pub fn show_spectroscopy_window(
                             state.highlighted_spec_atoms.clear();
                         }
 
-                        if matches!(state.ir_engine, IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf) {
+                        if qc_runner.running {
+                            ui.spinner();
+                            let run_lbl = if qc_runner.running_label.is_empty() {
+                                format!("{:.1}s", qc_runner.elapsed_secs())
+                            } else {
+                                format!("{} ({:.1}s)", qc_runner.running_label, qc_runner.elapsed_secs())
+                            };
+                            ui.label(run_lbl);
+                            if ui.small_button("Cancel").clicked() {
+                                act = OmniSuiteAction::CancelQuantumIr;
+                            }
+                        } else if matches!(state.ir_engine, IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf) {
                             let backend = if state.ir_engine == IrEngineMode::XtbGfnFf {
                                 QcRunBackend::XtbGfnFf
                             } else {
                                 QcRunBackend::XtbGfn2
                             };
-                            if qc_runner.running {
-                                ui.spinner();
-                                ui.label(format!("{:.1}s", qc_runner.elapsed_secs()));
-                                if ui.small_button("Cancel").clicked() {
-                                    act = OmniSuiteAction::CancelQuantumIr;
-                                }
-                            } else if qc_runner.binaries.xtb_path.is_some() {
-                                if ui.button("Run xTB --ohess").clicked() {
+                            if qc_runner.binaries.xtb_path.is_some() {
+                                if ui.add_enabled(mol_opt.is_some(), egui::Button::new("Run xTB --ohess")).clicked() {
                                     act = OmniSuiteAction::RunQuantumIr(backend);
                                 }
                             } else {
@@ -478,7 +476,7 @@ pub fn show_spectroscopy_window(
                     });
 
                     // Import QC file bar (visible in QuantumImported or when user wants to load any QC output)
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.small("QC Output:");
                         ui.add(
                             egui::TextEdit::singleline(&mut state.ir_quantum_path)
@@ -497,12 +495,12 @@ pub fn show_spectroscopy_window(
                         if ui.small_button("Import").clicked() && !state.ir_quantum_path.trim().is_empty() {
                             act = OmniSuiteAction::ImportQuantumIrFile(state.ir_quantum_path.trim().to_string());
                         }
-                        if qc_runner.binaries.orca_path.is_some() && !qc_runner.running {
+                        if qc_runner.binaries.orca_path.is_some() && !qc_runner.running && mol_opt.is_some() {
                             if ui.small_button("Run ORCA Freq").clicked() {
                                 act = OmniSuiteAction::RunQuantumIr(QcRunBackend::OrcaDft);
                             }
                         }
-                        if qc_runner.binaries.gaussian_path.is_some() && !qc_runner.running {
+                        if qc_runner.binaries.gaussian_path.is_some() && !qc_runner.running && mol_opt.is_some() {
                             if ui.small_button("Run Gaussian Freq").clicked() {
                                 act = OmniSuiteAction::RunQuantumIr(QcRunBackend::GaussianDft);
                             }
@@ -514,9 +512,10 @@ pub fn show_spectroscopy_window(
                         ui.label(RichText::new(&state.ir_status_msg).small().color(Color32::from_rgb(20, 120, 65)));
                     }
 
-                    // Select active IrPrediction
-                    let active_ir: IrPrediction = match state.ir_engine {
-                        IrEngineMode::RuleBased => predict_ir_spectrum(mol),
+                    // Select active IrPrediction (and track whether a non-RuleBased engine fell back to rules)
+                    let mut used_rule_fallback = false;
+                    let active_ir_opt: Option<IrPrediction> = match state.ir_engine {
+                        IrEngineMode::RuleBased => mol_opt.map(predict_ir_spectrum),
                         IrEngineMode::XtbGfn2 | IrEngineMode::XtbGfnFf => {
                             if let Some(qp) = state.ir_quantum_pred.as_ref().filter(|qp| {
                                 quantum_ir_matches_active(
@@ -524,10 +523,10 @@ pub fn show_spectroscopy_window(
                                     qp,
                                     &state.ir_quantum_mol_sig,
                                     &cur_mol_sig,
-                                )
+                                ) || (mol_opt.is_none() && ir_source_matches_engine(state.ir_engine, &qp.source))
                             }) {
-                                qp.clone()
-                            } else {
+                                Some(qp.clone())
+                            } else if let Some(mol) = mol_opt {
                                 let warn_msg = match &state.ir_quantum_pred {
                                     Some(qp) if !ir_source_matches_engine(state.ir_engine, &qp.source) => {
                                         let target = if state.ir_engine == IrEngineMode::XtbGfnFf {
@@ -550,24 +549,43 @@ pub fn show_spectroscopy_window(
                                             .color(Color32::from_rgb(195, 115, 15)),
                                     );
                                 }
-                                predict_ir_spectrum(mol)
+                                used_rule_fallback = true;
+                                Some(predict_ir_spectrum(mol))
+                            } else {
+                                None
                             }
                         }
                         IrEngineMode::QuantumImported => {
                             if let Some(qp) = &state.ir_quantum_pred {
-                                if !state.ir_quantum_mol_sig.is_empty() && state.ir_quantum_mol_sig != cur_mol_sig {
+                                if mol_opt.is_some()
+                                    && !state.ir_quantum_mol_sig.is_empty()
+                                    && state.ir_quantum_mol_sig != cur_mol_sig
+                                {
                                     ui.label(
                                         RichText::new("⚠ Active molecule changed since this quantum IR was loaded — re-run or switch to Instant Rules")
                                             .small()
                                             .color(Color32::from_rgb(195, 115, 15)),
                                     );
                                 }
-                                qp.clone()
+                                Some(qp.clone())
+                            } else if let Some(mol) = mol_opt {
+                                used_rule_fallback = true;
+                                Some(predict_ir_spectrum(mol))
                             } else {
-                                predict_ir_spectrum(mol)
+                                None
                             }
                         }
                     };
+                    let has_calc_ir = active_ir_opt.is_some();
+                    let active_ir = active_ir_opt.unwrap_or_else(|| IrPrediction {
+                        source: IrSpectrumSource::RuleBased,
+                        bands: Vec::new(),
+                        imaginary_count: 0,
+                        default_scale_factor: 1.0,
+                        report_text: String::new(),
+                        mode_geometry_3d: None,
+                    });
+                    let has_any_ir = has_calc_ir || state.ir_exp_overlay.is_some();
                     if state.ir_selected_band.is_some_and(|bi| bi >= active_ir.bands.len()) {
                         state.ir_selected_band = None;
                         state.highlighted_spec_atoms.clear();
@@ -584,260 +602,305 @@ pub fn show_spectroscopy_window(
                         );
                     }
 
-                    // 1b. Plot rendering controls (Y-axis, Lineshape, FWHM, Scale factor, Zoom presets)
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut state.ir_render.y_axis, IrYAxis::TransmittancePct, "%T");
-                        ui.selectable_value(&mut state.ir_render.y_axis, IrYAxis::Absorbance, "Abs");
-                        ui.separator();
-                        ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::Lorentzian, "Lorentz");
-                        ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::Gaussian, "Gauss");
-                        ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::PseudoVoigt, "Voigt");
-                        ui.separator();
-                        ui.small("FWHM:");
-                        ui.add(
-                            egui::DragValue::new(&mut state.ir_render.fwhm_cm1)
-                                .speed(0.5)
-                                .range(4.0..=60.0)
-                                .fixed_decimals(0),
-                        );
-                        ui.small("Scale:");
-                        ui.add(
-                            egui::DragValue::new(&mut state.ir_render.scale_factor)
-                                .speed(0.002)
-                                .range(0.85..=1.10)
-                                .fixed_decimals(3),
-                        );
-                        egui::ComboBox::from_id_salt("ir_scale_preset")
-                            .width(70.0)
-                            .selected_text("Preset")
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(false, "1.000 Unscaled / Rule").clicked() {
-                                    state.ir_render.scale_factor = 1.000;
-                                }
-                                if ui.selectable_label(false, "0.970 GFN2-xTB").clicked() {
-                                    state.ir_render.scale_factor = 0.970;
-                                }
-                                if ui.selectable_label(false, "0.967 B3LYP/def2-TZVP").clicked() {
-                                    state.ir_render.scale_factor = 0.967;
-                                }
-                                if ui.selectable_label(false, "0.975 r²SCAN-3c").clicked() {
-                                    state.ir_render.scale_factor = 0.975;
-                                }
-                                if ui.selectable_label(false, "0.950 ωB97X-D").clicked() {
-                                    state.ir_render.scale_factor = 0.950;
-                                }
-                            });
-                        ui.checkbox(&mut state.ir_show_sticks, "Sticks");
-                    });
+                    let mut abs_curve: Vec<(f64, f64)> = Vec::new();
+                    let mut effective_render = if used_rule_fallback {
+                        IrRenderParams {
+                            scale_factor: 1.0,
+                            use_per_band_widths: true,
+                            ..state.ir_render.clone()
+                        }
+                    } else {
+                        state.ir_render.clone()
+                    };
+                    let mut x_max = state.ir_render.x_max_cm1.max(state.ir_render.x_min_cm1 + 40.0);
+                    let mut x_min = state.ir_render.x_min_cm1.min(x_max - 40.0);
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small("Window:");
-                        if ui.small_button("Full").clicked() {
-                            state.ir_render.x_max_cm1 = 4000.0;
-                            state.ir_render.x_min_cm1 = 400.0;
-                        }
-                        if ui.small_button("4000–1500").clicked() {
-                            state.ir_render.x_max_cm1 = 4000.0;
-                            state.ir_render.x_min_cm1 = 1500.0;
-                        }
-                        if ui.small_button("1500–400").clicked() {
-                            state.ir_render.x_max_cm1 = 1500.0;
-                            state.ir_render.x_min_cm1 = 400.0;
-                        }
-                        if ui.small_button("C=O 1900–1500").clicked() {
-                            state.ir_render.x_max_cm1 = 1900.0;
-                            state.ir_render.x_min_cm1 = 1500.0;
-                        }
-                        ui.add_space(12.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.small(format!("Source: {}", active_ir.source.label()));
+                    if !has_any_ir {
+                        ui.weak("Draw or select a molecule to simulate FT-IR spectra, or import a Quantum / Experimental IR file.");
+                    } else {
+                        // 1b. Plot rendering controls (Y-axis, Lineshape, FWHM, Scale factor, Zoom presets)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut state.ir_render.y_axis, IrYAxis::TransmittancePct, "%T");
+                            ui.selectable_value(&mut state.ir_render.y_axis, IrYAxis::Absorbance, "Abs");
+                            ui.separator();
+                            ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::Lorentzian, "Lorentz");
+                            ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::Gaussian, "Gauss");
+                            ui.selectable_value(&mut state.ir_render.line_shape, IrLineShape::PseudoVoigt, "Voigt");
+                            ui.separator();
+                            ui.small("FWHM:");
+                            ui.add(
+                                egui::DragValue::new(&mut state.ir_render.fwhm_cm1)
+                                    .speed(0.5)
+                                    .range(4.0..=60.0)
+                                    .fixed_decimals(0),
+                            );
+                            ui.small("Scale:");
+                            ui.add(
+                                egui::DragValue::new(&mut state.ir_render.scale_factor)
+                                    .speed(0.002)
+                                    .range(0.85..=1.10)
+                                    .fixed_decimals(3),
+                            );
+                            egui::ComboBox::from_id_salt("ir_scale_preset")
+                                .width(70.0)
+                                .selected_text("Preset")
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(false, "1.000 Unscaled / Rule").clicked() {
+                                        state.ir_render.scale_factor = 1.000;
+                                    }
+                                    if ui.selectable_label(false, "0.970 GFN2-xTB").clicked() {
+                                        state.ir_render.scale_factor = 0.970;
+                                    }
+                                    if ui.selectable_label(false, "0.967 B3LYP/def2-TZVP").clicked() {
+                                        state.ir_render.scale_factor = 0.967;
+                                    }
+                                    if ui.selectable_label(false, "0.975 r²SCAN-3c").clicked() {
+                                        state.ir_render.scale_factor = 0.975;
+                                    }
+                                    if ui.selectable_label(false, "0.950 ωB97X-D").clicked() {
+                                        state.ir_render.scale_factor = 0.950;
+                                    }
+                                });
+                            ui.checkbox(&mut state.ir_show_sticks, "Sticks");
                         });
-                    });
 
-                    // 1c. Interactive FT-IR Plot Canvas
-                    let plot_w = ui.available_width().max(540.0);
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(plot_w, 185.0), Sense::click());
-                    let p = ui.painter();
-                    p.rect_filled(rect, 2.0, Color32::WHITE);
-                    p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(145)), egui::StrokeKind::Inside);
-
-                    let plot = rect.shrink2(Vec2::new(30.0, 20.0));
-                    let x_max = state.ir_render.x_max_cm1.max(state.ir_render.x_min_cm1 + 40.0);
-                    let x_min = state.ir_render.x_min_cm1.min(x_max - 40.0);
-                    let wn_to_x = |wn: f64| plot.min.x + (((x_max - wn) / (x_max - x_min)).clamp(0.0, 1.0) as f32) * plot.width();
-                    let x_to_wn = |x: f32| x_max - (((x - plot.min.x) / plot.width()).clamp(0.0, 1.0) as f64) * (x_max - x_min);
-
-                    let curve = active_ir.simulate_curve(&state.ir_render, 440);
-                    let abs_curve = active_ir.simulate_absorbance(&state.ir_render, 440);
-                    let exp_curve_opt: Option<Vec<(f64, f64)>> = state.ir_exp_overlay.as_ref().map(|ex| {
-                        match state.ir_render.y_axis {
-                            IrYAxis::TransmittancePct => ex.ir_transmittance_curve(),
-                            IrYAxis::Absorbance => ex.ir_absorbance_curve(),
-                        }
-                    });
-                    let max_abs_y = {
-                        let c_max = curve.iter().map(|q| q.1).fold(0.5_f64, f64::max);
-                        let e_max = exp_curve_opt
-                            .as_ref()
-                            .map(|ec| ec.iter().filter(|&&(wn, _)| wn >= x_min && wn <= x_max).map(|q| q.1).fold(0.0_f64, f64::max))
-                            .unwrap_or(0.0);
-                        c_max.max(e_max).max(0.2) * 1.08
-                    };
-                    let y_to_px = |y: f64| match state.ir_render.y_axis {
-                        IrYAxis::TransmittancePct => plot.max.y - ((y / 100.0).clamp(0.0, 1.0) as f32) * plot.height(),
-                        IrYAxis::Absorbance => plot.max.y - ((y / max_abs_y).clamp(0.0, 1.0) as f32) * plot.height(),
-                    };
-
-                    // Gridlines & axes
-                    p.rect_stroke(plot, 0.0, Stroke::new(0.9_f32, Color32::from_gray(80)), egui::StrokeKind::Inside);
-                    let x_span = x_max - x_min;
-                    let tick_step = if x_span > 2200.0 { 500.0 } else if x_span > 900.0 { 200.0 } else { 100.0 };
-                    let mut tk = (x_min / tick_step).ceil() * tick_step;
-                    while tk <= x_max + 0.1 {
-                        let tx = wn_to_x(tk);
-                        p.line_segment([Pos2::new(tx, plot.min.y), Pos2::new(tx, plot.max.y)], Stroke::new(0.5_f32, Color32::from_gray(232)));
-                        p.line_segment([Pos2::new(tx, plot.max.y), Pos2::new(tx, plot.max.y + 4.0)], Stroke::new(1.0_f32, Color32::BLACK));
-                        p.text(Pos2::new(tx, plot.max.y + 5.0), egui::Align2::CENTER_TOP, format!("{tk:.0}"), FontId::proportional(8.5), Color32::BLACK);
-                        tk += tick_step;
-                    }
-                    // Y axis labels
-                    let (y_top_lbl, y_bot_lbl) = match state.ir_render.y_axis {
-                        IrYAxis::TransmittancePct => ("100%".to_string(), "0%".to_string()),
-                        IrYAxis::Absorbance => (format!("{max_abs_y:.1}"), "0.0".to_string()),
-                    };
-                    p.text(Pos2::new(plot.min.x - 3.0, plot.min.y), egui::Align2::RIGHT_TOP, y_top_lbl, FontId::proportional(8.0), Color32::DARK_GRAY);
-                    p.text(Pos2::new(plot.min.x - 3.0, plot.max.y), egui::Align2::RIGHT_BOTTOM, y_bot_lbl, FontId::proportional(8.0), Color32::DARK_GRAY);
-
-                    // Optional discrete stick bars
-                    if state.ir_show_sticks {
-                        for (bi, b) in active_ir.bands.iter().enumerate() {
-                            if b.is_imaginary {
-                                continue;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small("Window:");
+                            if ui.small_button("Full").clicked() {
+                                state.ir_render.x_max_cm1 = 4000.0;
+                                state.ir_render.x_min_cm1 = 400.0;
                             }
-                            let wn = b.scaled_wavenumber(state.ir_render.scale_factor);
-                            if wn < x_min || wn > x_max {
-                                continue;
+                            if ui.small_button("4000–1500").clicked() {
+                                state.ir_render.x_max_cm1 = 4000.0;
+                                state.ir_render.x_min_cm1 = 1500.0;
                             }
-                            let sx = wn_to_x(wn);
-                            let is_sel = state.ir_selected_band == Some(bi);
-                            let col = if is_sel {
-                                Color32::from_rgb(220, 35, 35)
-                            } else {
-                                Color32::from_rgba_unmultiplied(150, 175, 225, 175)
-                            };
-                            let (y0, y1) = match state.ir_render.y_axis {
-                                IrYAxis::TransmittancePct => (plot.min.y, y_to_px(100.0 - b.intensity * 92.0)),
-                                IrYAxis::Absorbance => (plot.max.y, y_to_px(b.intensity * (max_abs_y * 0.85))),
-                            };
-                            p.line_segment([Pos2::new(sx, y0), Pos2::new(sx, y1)], Stroke::new(if is_sel { 1.8_f32 } else { 1.0_f32 }, col));
-                        }
-                    }
+                            if ui.small_button("1500–400").clicked() {
+                                state.ir_render.x_max_cm1 = 1500.0;
+                                state.ir_render.x_min_cm1 = 400.0;
+                            }
+                            if ui.small_button("C=O 1900–1500").clicked() {
+                                state.ir_render.x_max_cm1 = 1900.0;
+                                state.ir_render.x_min_cm1 = 1500.0;
+                            }
+                            ui.add_space(12.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let src_lbl = if has_calc_ir {
+                                    format!("Source: {}", active_ir.source.label())
+                                } else {
+                                    "Source: Experimental Overlay".to_string()
+                                };
+                                ui.small(src_lbl);
+                            });
+                        });
 
-                    // Experimental overlay curve (emerald green)
-                    if let Some(ec) = &exp_curve_opt {
-                        let epts: Vec<Pos2> = ec
-                            .iter()
-                            .filter(|&&(wn, _)| wn >= x_min && wn <= x_max)
-                            .map(|&(wn, y)| Pos2::new(wn_to_x(wn), y_to_px(y)))
-                            .collect();
-                        for w in epts.windows(2) {
-                            p.line_segment([w[0], w[1]], Stroke::new(1.15_f32, Color32::from_rgba_unmultiplied(20, 155, 85, 200)));
+                        effective_render = if used_rule_fallback {
+                            IrRenderParams {
+                                scale_factor: 1.0,
+                                use_per_band_widths: true,
+                                ..state.ir_render.clone()
+                            }
+                        } else {
+                            state.ir_render.clone()
+                        };
+
+                        // 1c. Interactive FT-IR Plot Canvas
+                        let plot_w = ui.available_width().max(540.0);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(plot_w, 185.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(rect, 2.0, Color32::WHITE);
+                        p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(145)), egui::StrokeKind::Inside);
+
+                        let plot = rect.shrink2(Vec2::new(30.0, 20.0));
+                        x_max = effective_render.x_max_cm1.max(effective_render.x_min_cm1 + 40.0);
+                        x_min = effective_render.x_min_cm1.min(x_max - 40.0);
+                        let wn_to_x = |wn: f64| plot.min.x + (((x_max - wn) / (x_max - x_min)).clamp(0.0, 1.0) as f32) * plot.width();
+                        let x_to_wn = |x: f32| x_max - (((x - plot.min.x) / plot.width()).clamp(0.0, 1.0) as f64) * (x_max - x_min);
+
+                        let curve = if has_calc_ir {
+                            active_ir.simulate_curve(&effective_render, 440)
+                        } else {
+                            Vec::new()
+                        };
+                        if has_calc_ir {
+                            abs_curve = active_ir.simulate_absorbance(&effective_render, 440);
                         }
-                        if state.ir_show_exp_peaks {
-                            if let Some(ex) = &state.ir_exp_overlay {
-                                let exp_pks = pick_ir_peaks(&ex.ir_absorbance_curve(), 0.14, 12);
-                                for pk in exp_pks {
-                                    if pk.wavenumber_cm1 >= x_min && pk.wavenumber_cm1 <= x_max {
-                                        let px = wn_to_x(pk.wavenumber_cm1);
-                                        p.line_segment(
-                                            [Pos2::new(px, plot.min.y), Pos2::new(px, plot.min.y + 7.0)],
-                                            Stroke::new(1.2_f32, Color32::from_rgb(15, 130, 65)),
-                                        );
-                                        p.text(
-                                            Pos2::new(px, plot.min.y + 8.0),
-                                            egui::Align2::CENTER_TOP,
-                                            format!("{:.0}", pk.wavenumber_cm1),
-                                            FontId::proportional(7.5),
-                                            Color32::from_rgb(15, 130, 65),
-                                        );
+                        let exp_curve_opt: Option<Vec<(f64, f64)>> = state.ir_exp_overlay.as_ref().map(|ex| {
+                            match effective_render.y_axis {
+                                IrYAxis::TransmittancePct => ex.ir_transmittance_curve(),
+                                IrYAxis::Absorbance => ex.ir_absorbance_curve(),
+                            }
+                        });
+                        let max_abs_y = {
+                            let c_max = curve.iter().map(|q| q.1).fold(0.5_f64, f64::max);
+                            let e_max = exp_curve_opt
+                                .as_ref()
+                                .map(|ec| ec.iter().filter(|&&(wn, _)| wn >= x_min && wn <= x_max).map(|q| q.1).fold(0.0_f64, f64::max))
+                                .unwrap_or(0.0);
+                            c_max.max(e_max).max(0.2) * 1.08
+                        };
+                        let y_to_px = |y: f64| match effective_render.y_axis {
+                            IrYAxis::TransmittancePct => plot.max.y - ((y / 100.0).clamp(0.0, 1.0) as f32) * plot.height(),
+                            IrYAxis::Absorbance => plot.max.y - ((y / max_abs_y).clamp(0.0, 1.0) as f32) * plot.height(),
+                        };
+
+                        // Gridlines & axes
+                        p.rect_stroke(plot, 0.0, Stroke::new(0.9_f32, Color32::from_gray(80)), egui::StrokeKind::Inside);
+                        let x_span = x_max - x_min;
+                        let tick_step = if x_span > 2200.0 { 500.0 } else if x_span > 900.0 { 200.0 } else { 100.0 };
+                        let mut tk = (x_min / tick_step).ceil() * tick_step;
+                        while tk <= x_max + 0.1 {
+                            let tx = wn_to_x(tk);
+                            p.line_segment([Pos2::new(tx, plot.min.y), Pos2::new(tx, plot.max.y)], Stroke::new(0.5_f32, Color32::from_gray(232)));
+                            p.line_segment([Pos2::new(tx, plot.max.y), Pos2::new(tx, plot.max.y + 4.0)], Stroke::new(1.0_f32, Color32::BLACK));
+                            p.text(Pos2::new(tx, plot.max.y + 5.0), egui::Align2::CENTER_TOP, format!("{tk:.0}"), FontId::proportional(8.5), Color32::BLACK);
+                            tk += tick_step;
+                        }
+                        // Y axis labels
+                        let (y_top_lbl, y_bot_lbl) = match effective_render.y_axis {
+                            IrYAxis::TransmittancePct => ("100%".to_string(), "0%".to_string()),
+                            IrYAxis::Absorbance => (format!("{max_abs_y:.1}"), "0.0".to_string()),
+                        };
+                        p.text(Pos2::new(plot.min.x - 3.0, plot.min.y), egui::Align2::RIGHT_TOP, y_top_lbl, FontId::proportional(8.0), Color32::DARK_GRAY);
+                        p.text(Pos2::new(plot.min.x - 3.0, plot.max.y), egui::Align2::RIGHT_BOTTOM, y_bot_lbl, FontId::proportional(8.0), Color32::DARK_GRAY);
+
+                        // Optional discrete stick bars
+                        if state.ir_show_sticks && has_calc_ir {
+                            for (bi, b) in active_ir.bands.iter().enumerate() {
+                                if b.is_imaginary {
+                                    continue;
+                                }
+                                let wn = b.scaled_wavenumber(effective_render.scale_factor);
+                                if wn < x_min || wn > x_max {
+                                    continue;
+                                }
+                                let sx = wn_to_x(wn);
+                                let is_sel = state.ir_selected_band == Some(bi);
+                                let col = if is_sel {
+                                    Color32::from_rgb(220, 35, 35)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(150, 175, 225, 175)
+                                };
+                                let (y0, y1) = match effective_render.y_axis {
+                                    IrYAxis::TransmittancePct => (plot.min.y, y_to_px(100.0 - b.intensity * 92.0)),
+                                    IrYAxis::Absorbance => (plot.max.y, y_to_px(b.intensity * (max_abs_y * 0.85))),
+                                };
+                                p.line_segment([Pos2::new(sx, y0), Pos2::new(sx, y1)], Stroke::new(if is_sel { 1.8_f32 } else { 1.0_f32 }, col));
+                            }
+                        }
+
+                        // Experimental overlay curve (emerald green)
+                        if let Some(ec) = &exp_curve_opt {
+                            let epts: Vec<Pos2> = ec
+                                .iter()
+                                .filter(|&&(wn, _)| wn >= x_min && wn <= x_max)
+                                .map(|&(wn, y)| Pos2::new(wn_to_x(wn), y_to_px(y)))
+                                .collect();
+                            for w in epts.windows(2) {
+                                p.line_segment([w[0], w[1]], Stroke::new(1.15_f32, Color32::from_rgba_unmultiplied(20, 155, 85, 200)));
+                            }
+                            if state.ir_show_exp_peaks {
+                                if let Some(ex) = &state.ir_exp_overlay {
+                                    let exp_pks = pick_ir_peaks(&ex.ir_absorbance_curve(), 0.14, 12);
+                                    for pk in exp_pks {
+                                        if pk.wavenumber_cm1 >= x_min && pk.wavenumber_cm1 <= x_max {
+                                            let px = wn_to_x(pk.wavenumber_cm1);
+                                            p.line_segment(
+                                                [Pos2::new(px, plot.min.y), Pos2::new(px, plot.min.y + 7.0)],
+                                                Stroke::new(1.2_f32, Color32::from_rgb(15, 130, 65)),
+                                            );
+                                            p.text(
+                                                Pos2::new(px, plot.min.y + 8.0),
+                                                egui::Align2::CENTER_TOP,
+                                                format!("{:.0}", pk.wavenumber_cm1),
+                                                FontId::proportional(7.5),
+                                                Color32::from_rgb(15, 130, 65),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Calculated curve (deep blue)
-                    let pts: Vec<Pos2> = curve.iter().map(|&(wn, y)| Pos2::new(wn_to_x(wn), y_to_px(y))).collect();
-                    for w in pts.windows(2) {
-                        p.line_segment([w[0], w[1]], Stroke::new(1.35_f32, Color32::from_rgb(18, 68, 150)));
-                    }
+                        // Calculated curve (deep blue)
+                        if has_calc_ir {
+                            let pts: Vec<Pos2> = curve.iter().map(|&(wn, y)| Pos2::new(wn_to_x(wn), y_to_px(y))).collect();
+                            for w in pts.windows(2) {
+                                p.line_segment([w[0], w[1]], Stroke::new(1.35_f32, Color32::from_rgb(18, 68, 150)));
+                            }
+                        }
 
-                    // Selected band marker
-                    if let Some(sel_i) = state.ir_selected_band {
-                        if let Some(b) = active_ir.bands.get(sel_i) {
-                            if !b.is_imaginary {
-                                let wn = b.scaled_wavenumber(state.ir_render.scale_factor);
-                                if wn >= x_min && wn <= x_max {
-                                    let sx = wn_to_x(wn);
-                                    p.line_segment([Pos2::new(sx, plot.min.y), Pos2::new(sx, plot.max.y)], Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(220, 35, 35, 180)));
-                                    p.text(Pos2::new(sx, plot.min.y + 2.0), egui::Align2::CENTER_TOP, format!("{wn:.0}"), FontId::proportional(8.5), Color32::from_rgb(205, 30, 30));
+                        // Selected band marker
+                        if let Some(sel_i) = state.ir_selected_band {
+                            if let Some(b) = active_ir.bands.get(sel_i) {
+                                if !b.is_imaginary {
+                                    let wn = b.scaled_wavenumber(effective_render.scale_factor);
+                                    if wn >= x_min && wn <= x_max {
+                                        let sx = wn_to_x(wn);
+                                        p.line_segment([Pos2::new(sx, plot.min.y), Pos2::new(sx, plot.max.y)], Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(220, 35, 35, 180)));
+                                        p.text(Pos2::new(sx, plot.min.y + 2.0), egui::Align2::CENTER_TOP, format!("{wn:.0}"), FontId::proportional(8.5), Color32::from_rgb(205, 30, 30));
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // Hover crosshair + scroll-wheel zoom + double-click reset + click-to-select nearest band
-                    if let Some(hpos) = resp.hover_pos() {
-                        if plot.contains(hpos) {
-                            let hwn = x_to_wn(hpos.x);
-                            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                            if scroll.abs() > 0.5 {
-                                let factor = if scroll > 0.0 { 0.85 } else { 1.18 };
-                                let new_span = ((x_max - x_min) * factor).clamp(120.0, 3600.0);
-                                let frac = ((x_max - hwn) / (x_max - x_min)).clamp(0.0, 1.0);
-                                let mut nmax = hwn + frac * new_span;
-                                let mut nmin = nmax - new_span;
-                                if nmin < 400.0 {
-                                    nmin = 400.0;
-                                    nmax = (nmin + new_span).min(4000.0);
+                        // Hover crosshair + scroll-wheel zoom + double-click reset + click-to-select nearest band
+                        if let Some(hpos) = resp.hover_pos() {
+                            if plot.contains(hpos) {
+                                let hwn = x_to_wn(hpos.x);
+                                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                                if scroll.abs() > 0.5 {
+                                    let factor = if scroll > 0.0 { 0.85 } else { 1.18 };
+                                    let new_span = ((x_max - x_min) * factor).clamp(120.0, 3600.0);
+                                    let frac = ((x_max - hwn) / (x_max - x_min)).clamp(0.0, 1.0);
+                                    let mut nmax = hwn + frac * new_span;
+                                    let mut nmin = nmax - new_span;
+                                    if nmin < 400.0 {
+                                        nmin = 400.0;
+                                        nmax = (nmin + new_span).min(4000.0);
+                                    }
+                                    if nmax > 4000.0 {
+                                        nmax = 4000.0;
+                                        nmin = (nmax - new_span).max(400.0);
+                                    }
+                                    state.ir_render.x_min_cm1 = nmin;
+                                    state.ir_render.x_max_cm1 = nmax;
                                 }
-                                if nmax > 4000.0 {
-                                    nmax = 4000.0;
-                                    nmin = (nmax - new_span).max(400.0);
-                                }
-                                state.ir_render.x_min_cm1 = nmin;
-                                state.ir_render.x_max_cm1 = nmax;
+                                p.line_segment([Pos2::new(hpos.x, plot.min.y), Pos2::new(hpos.x, plot.max.y)], Stroke::new(0.7_f32, Color32::from_gray(160)));
+                                p.text(
+                                    Pos2::new(plot.max.x - 4.0, plot.min.y + 3.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    format!("v = {hwn:.1} cm^-1"),
+                                    FontId::proportional(8.5),
+                                    Color32::from_gray(60),
+                                );
                             }
-                            p.line_segment([Pos2::new(hpos.x, plot.min.y), Pos2::new(hpos.x, plot.max.y)], Stroke::new(0.7_f32, Color32::from_gray(160)));
-                            p.text(
-                                Pos2::new(plot.max.x - 4.0, plot.min.y + 3.0),
-                                egui::Align2::RIGHT_TOP,
-                                format!("v = {hwn:.1} cm^-1"),
-                                FontId::proportional(8.5),
-                                Color32::from_gray(60),
-                            );
                         }
-                    }
-                    if resp.double_clicked() {
-                        state.ir_render.x_min_cm1 = 400.0;
-                        state.ir_render.x_max_cm1 = 4000.0;
-                    } else if resp.clicked() {
-                        if let Some(cpos) = resp.interact_pointer_pos() {
-                            if plot.contains(cpos) {
-                                let cwn = x_to_wn(cpos.x);
-                                let nearest = active_ir
-                                    .bands
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, b)| !b.is_imaginary)
-                                    .min_by(|(_, a), (_, b)| {
-                                        let da = (a.scaled_wavenumber(state.ir_render.scale_factor) - cwn).abs();
-                                        let db = (b.scaled_wavenumber(state.ir_render.scale_factor) - cwn).abs();
-                                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                                    });
-                                if let Some((bi, b)) = nearest {
-                                    state.ir_selected_band = Some(bi);
-                                    state.highlighted_spec_atoms = b.atom_indices.clone();
+                        if resp.double_clicked() {
+                            state.ir_render.x_min_cm1 = 400.0;
+                            state.ir_render.x_max_cm1 = 4000.0;
+                        } else if resp.clicked() && has_calc_ir {
+                            if let Some(cpos) = resp.interact_pointer_pos() {
+                                if plot.contains(cpos) {
+                                    let nearest = active_ir
+                                        .bands
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(bi, b)| {
+                                            if b.is_imaginary {
+                                                return None;
+                                            }
+                                            let wn = b.scaled_wavenumber(effective_render.scale_factor);
+                                            if !(x_min..=x_max).contains(&wn) {
+                                                return None;
+                                            }
+                                            let dx = (wn_to_x(wn) - cpos.x).abs();
+                                            (dx <= 18.0).then_some((bi, b, dx))
+                                        })
+                                        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+                                    if let Some((bi, b, _)) = nearest {
+                                        state.ir_selected_band = Some(bi);
+                                        state.highlighted_spec_atoms = b.atom_indices.clone();
+                                    }
                                 }
                             }
                         }
@@ -889,117 +952,132 @@ pub fn show_spectroscopy_window(
                             act = OmniSuiteAction::FetchNistIr(q);
                         }
                         if let Some(ex) = &state.ir_exp_overlay {
-                            let cmp = compare_ir_spectra(&abs_curve, &ex.ir_absorbance_curve(), x_min, x_max);
-                            let hcol = if cmp.hqi_pct >= 70.0 {
-                                Color32::from_rgb(15, 140, 65)
-                            } else if cmp.hqi_pct >= 40.0 {
-                                Color32::from_rgb(195, 120, 15)
+                            if has_calc_ir {
+                                let cmp = compare_ir_spectra(&abs_curve, &ex.ir_absorbance_curve(), x_min, x_max);
+                                let hcol = if cmp.hqi_pct >= 70.0 {
+                                    Color32::from_rgb(15, 140, 65)
+                                } else if cmp.hqi_pct >= 40.0 {
+                                    Color32::from_rgb(195, 120, 15)
+                                } else {
+                                    Color32::from_rgb(185, 55, 55)
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Exp: {} | HQI: {:.1}% | r = {:.3}",
+                                        ex.title, cmp.hqi_pct, cmp.pearson_r
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(hcol),
+                                );
                             } else {
-                                Color32::from_rgb(185, 55, 55)
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "Exp: {} | HQI: {:.1}% | r = {:.3}",
-                                    ex.title, cmp.hqi_pct, cmp.pearson_r
-                                ))
-                                .small()
-                                .strong()
-                                .color(hcol),
-                            );
+                                ui.label(
+                                    RichText::new(format!("Exp: {}", ex.title))
+                                        .small()
+                                        .strong()
+                                        .color(Color32::from_rgb(15, 140, 65)),
+                                );
+                            }
                         } else if !nist_fetch.status.is_empty() {
                             ui.small(&nist_fetch.status);
                         }
                     });
 
-                    // 1e. Interactive Band / Vibrational Mode Table
-                    ui.small("Click any band to highlight vibrating atoms on canvas (scroll to zoom, double-click to reset; 3D animates quantum modes):");
-                    egui::ScrollArea::vertical().id_salt("ir_bands_scroll").max_height(135.0).show(ui, |ui| {
-                        egui::Grid::new("ir_band_tbl").striped(true).num_columns(5).spacing([8.0, 2.0]).show(ui, |ui| {
-                            ui.strong("v (cm^-1)");
-                            ui.strong("Int");
-                            ui.strong("Str");
-                            ui.strong("Assignment");
-                            ui.strong("3D");
-                            ui.end_row();
-                            for (bi, b) in active_ir.bands.iter().enumerate() {
-                                let wn = b.scaled_wavenumber(state.ir_render.scale_factor);
-                                let is_sel = state.ir_selected_band == Some(bi);
-                                let wn_txt = if b.is_imaginary {
-                                    RichText::new(format!("{wn:.1} i")).color(Color32::from_rgb(205, 35, 35)).strong()
-                                } else {
-                                    RichText::new(format!("{wn:.1}"))
-                                };
-                                if ui.selectable_label(is_sel, wn_txt).clicked() {
-                                    if is_sel {
-                                        state.ir_selected_band = None;
-                                        state.highlighted_spec_atoms.clear();
-                                    } else {
-                                        state.ir_selected_band = Some(bi);
-                                        state.highlighted_spec_atoms = b.atom_indices.clone();
-                                    }
-                                }
-                                let int_str = match b.intensity_km_mol {
-                                    Some(km) => format!("{km:.1} km/mol"),
-                                    None => format!("{:.0}%", b.intensity * 100.0),
-                                };
-                                ui.small(int_str);
-                                ui.small(&b.strength);
-                                ui.small(&b.assignment);
-                                if let (Some(vecs), Some(geom)) = (&b.normal_mode_vectors, &active_ir.mode_geometry_3d) {
-                                    if ui.small_button("Play 3D").on_hover_text("Animate normal mode in 3D Viewer").clicked() {
-                                        state.ir_selected_band = Some(bi);
-                                        state.highlighted_spec_atoms = b.atom_indices.clone();
-                                        act = OmniSuiteAction::Animate3dVibMode {
-                                            geom_3d: geom.clone(),
-                                            wavenumber_cm1: wn,
-                                            label: b.assignment.clone(),
-                                            vectors: vecs.clone(),
-                                        };
-                                    }
-                                } else {
-                                    ui.weak("—");
-                                }
+                    if has_calc_ir {
+                        // 1e. Interactive Band / Vibrational Mode Table
+                        ui.small("Click any band to highlight vibrating atoms on canvas (scroll to zoom, double-click to reset; 3D animates quantum modes):");
+                        egui::ScrollArea::vertical().id_salt("ir_bands_scroll").max_height(135.0).show(ui, |ui| {
+                            egui::Grid::new("ir_band_tbl").striped(true).num_columns(5).spacing([8.0, 2.0]).show(ui, |ui| {
+                                ui.strong("v (cm^-1)");
+                                ui.strong("Int");
+                                ui.strong("Str");
+                                ui.strong("Assignment");
+                                ui.strong("3D");
                                 ui.end_row();
+                                for (bi, b) in active_ir.bands.iter().enumerate() {
+                                    let wn = b.scaled_wavenumber(effective_render.scale_factor);
+                                    let is_sel = state.ir_selected_band == Some(bi);
+                                    let wn_txt = if b.is_imaginary {
+                                        RichText::new(format!("{wn:.1} i")).color(Color32::from_rgb(205, 35, 35)).strong()
+                                    } else {
+                                        RichText::new(format!("{wn:.1}"))
+                                    };
+                                    if ui.selectable_label(is_sel, wn_txt).clicked() {
+                                        if is_sel {
+                                            state.ir_selected_band = None;
+                                            state.highlighted_spec_atoms.clear();
+                                        } else {
+                                            state.ir_selected_band = Some(bi);
+                                            state.highlighted_spec_atoms = b.atom_indices.clone();
+                                        }
+                                    }
+                                    let int_str = match b.intensity_km_mol {
+                                        Some(km) => format!("{km:.1} km/mol"),
+                                        None => format!("{:.0}%", b.intensity * 100.0),
+                                    };
+                                    ui.small(int_str);
+                                    ui.small(&b.strength);
+                                    ui.small(&b.assignment);
+                                    if let (Some(vecs), Some(geom)) = (&b.normal_mode_vectors, &active_ir.mode_geometry_3d) {
+                                        if ui.small_button("Play 3D").on_hover_text("Animate normal mode in 3D Viewer").clicked() {
+                                            state.ir_selected_band = Some(bi);
+                                            state.highlighted_spec_atoms = b.atom_indices.clone();
+                                            act = OmniSuiteAction::Animate3dVibMode {
+                                                geom_3d: geom.clone(),
+                                                wavenumber_cm1: wn,
+                                                label: b.assignment.clone(),
+                                                vectors: vecs.clone(),
+                                            };
+                                        }
+                                    } else {
+                                        ui.weak("—");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+
+                        // 1f. Export & Caption Actions
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Paste IR Line on Canvas").clicked() {
+                                act = OmniSuiteAction::PasteCaption(active_ir.format_report(effective_render.scale_factor));
+                            }
+                            if ui.button("Export SVG...").clicked() {
+                                let svg = render_ir_spectrum_svg(
+                                    &active_ir,
+                                    &effective_render,
+                                    state.ir_exp_overlay.as_ref(),
+                                    active_name,
+                                );
+                                act = OmniSuiteAction::SaveExportFile {
+                                    title: "Export FT-IR Spectrum SVG",
+                                    suggested_name: "chiralcraft-ftir.svg".to_string(),
+                                    content: svg,
+                                };
+                            }
+                            if ui.button("Export .jdx...").clicked() {
+                                act = OmniSuiteAction::SaveExportFile {
+                                    title: "Export FT-IR JCAMP-DX",
+                                    suggested_name: "chiralcraft-ftir.jdx".to_string(),
+                                    content: active_ir.to_jcamp_dx(active_name, &effective_render, 480),
+                                };
+                            }
+                            if ui.button("Export .csv...").clicked() {
+                                act = OmniSuiteAction::SaveExportFile {
+                                    title: "Export FT-IR CSV",
+                                    suggested_name: "chiralcraft-ftir.csv".to_string(),
+                                    content: active_ir.to_csv(&effective_render, 480),
+                                };
                             }
                         });
-                    });
-
-                    // 1f. Export & Caption Actions
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Paste IR Line on Canvas").clicked() {
-                            act = OmniSuiteAction::PasteCaption(active_ir.format_report(state.ir_render.scale_factor));
-                        }
-                        if ui.button("Export SVG...").clicked() {
-                            let svg = render_ir_spectrum_svg(
-                                &active_ir,
-                                &state.ir_render,
-                                state.ir_exp_overlay.as_ref(),
-                                active_name,
-                            );
-                            act = OmniSuiteAction::SaveExportFile {
-                                title: "Export FT-IR Spectrum SVG",
-                                suggested_name: "chiralcraft-ftir.svg".to_string(),
-                                content: svg,
-                            };
-                        }
-                        if ui.button("Export .jdx...").clicked() {
-                            act = OmniSuiteAction::SaveExportFile {
-                                title: "Export FT-IR JCAMP-DX",
-                                suggested_name: "chiralcraft-ftir.jdx".to_string(),
-                                content: active_ir.to_jcamp_dx(active_name, &state.ir_render, 480),
-                            };
-                        }
-                        if ui.button("Export .csv...").clicked() {
-                            act = OmniSuiteAction::SaveExportFile {
-                                title: "Export FT-IR CSV",
-                                suggested_name: "chiralcraft-ftir.csv".to_string(),
-                                content: active_ir.to_csv(&state.ir_render, 480),
-                            };
-                        }
-                    });
+                    }
                 }
                 SpecTab::UvVis => {
+                    let Some(mol) = mol_opt else {
+                        ui.weak("Draw or select a molecule to simulate UV-Vis spectra.");
+                        return;
+                    };
                     let uv = predict_uv_vis(mol);
                     ui.horizontal(|ui| {
                         let (sw, _) = ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::hover());
@@ -1012,7 +1090,7 @@ pub fn show_spectroscopy_window(
                         });
                     });
                     // Mini UV-Vis absorption band plot (190 - 700 nm)
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(535.0, 120.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(260.0), 120.0), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(rect, 2.0, Color32::WHITE);
                     p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(145)), egui::StrokeKind::Inside);
@@ -1047,6 +1125,10 @@ pub fn show_spectroscopy_window(
                     }
                 }
                 SpecTab::Nmr2d => {
+                    let Some(mol) = mol_opt else {
+                        ui.weak("Draw or select a molecule to simulate 2D NMR spectra.");
+                        return;
+                    };
                     ui.horizontal(|ui| {
                         for (lbl, k) in [
                             ("COSY (¹H–¹H)", Nmr2dKind::Cosy),
@@ -1149,24 +1231,26 @@ pub fn show_ino_poly_window(
                     if reports.is_empty() {
                         ui.weak("No d-block transition metal centers found in the active molecule.");
                     } else {
-                        for r in &reports {
-                            ui.group(|ui| {
-                                let col = if r.total_valence_electrons == 18 || (r.total_valence_electrons == 16 && r.d_electrons == 8) {
-                                    Color32::from_rgb(20, 145, 70)
-                                } else {
-                                    Color32::from_rgb(205, 120, 15)
-                                };
-                                ui.label(RichText::new(format!(
-                                    "{} (Group {}) — {}e-  |  Oxidation State: {:+}  |  d^{}",
-                                    r.metal_symbol, r.group_number, r.total_valence_electrons, r.oxidation_state, r.d_electrons
-                                )).strong().color(col));
-                                ui.label(format!("Status: {}  |  Geometry: {}", r.rule_status, r.predicted_geometry));
-                                ui.label(format!("Green CBC: ML{}X{}  (CN = {})", r.l_ligands, r.x_ligands, r.coordination_number));
-                                for ld in &r.ligand_details {
-                                    ui.small(format!("  • {ld}"));
-                                }
-                            });
-                        }
+                        egui::ScrollArea::vertical().id_salt("orgmet_reports_scroll").max_height(320.0).show(ui, |ui| {
+                            for r in &reports {
+                                ui.group(|ui| {
+                                    let col = if r.total_valence_electrons == 18 || (r.total_valence_electrons == 16 && r.d_electrons == 8) {
+                                        Color32::from_rgb(20, 145, 70)
+                                    } else {
+                                        Color32::from_rgb(205, 120, 15)
+                                    };
+                                    ui.label(RichText::new(format!(
+                                        "{} (Group {}) — {}e-  |  Oxidation State: {:+}  |  d^{}",
+                                        r.metal_symbol, r.group_number, r.total_valence_electrons, r.oxidation_state, r.d_electrons
+                                    )).strong().color(col));
+                                    ui.label(format!("Status: {}  |  Geometry: {}", r.rule_status, r.predicted_geometry));
+                                    ui.label(format!("Green CBC: ML{}X{}  (CN = {})", r.l_ligands, r.x_ligands, r.coordination_number));
+                                    for ld in &r.ligand_details {
+                                        ui.small(format!("  • {ld}"));
+                                    }
+                                });
+                            }
+                        });
                     }
                 }
                 InoPolyTab::Polymer => {
@@ -1215,10 +1299,12 @@ pub fn show_ino_poly_window(
                     ui.label(format!("Weight Fraction A: {:.1}%  |  D = {:.2}", rep.weight_frac_a * 100.0, rep.pdi));
                     ui.horizontal(|ui| {
                         ui.label("BigSMILES:");
-                        ui.label(RichText::new(&rep.big_smiles).monospace());
                         if ui.small_button("Copy").clicked() {
                             act = OmniSuiteAction::CopyText(rep.big_smiles.clone(), "Copied BigSMILES".into());
                         }
+                    });
+                    egui::ScrollArea::horizontal().id_salt("bigsmiles_hscroll").show(ui, |ui| {
+                        ui.label(RichText::new(&rep.big_smiles).monospace());
                     });
                 }
             }
@@ -1277,54 +1363,56 @@ pub fn show_energy_profile_window(
             }
             ui.separator();
 
-            // Pathway A state editor
+            // Pathway A & B state editors (scrollable so + State never pushes Stamp button off-screen)
             let unit_s = state.draft_profile.unit_str();
-            ui.horizontal(|ui| {
-                ui.strong("Pathway A (Blue Solid)");
-                if ui.small_button("+ State").clicked() {
-                    let idx = state.draft_profile.pathway_a.len() + 1;
-                    state.draft_profile.pathway_a.push(EnergyState { label: format!("S{idx}"), energy: 0.0, is_ts: false });
-                }
-            });
-            let mut rem_a = None;
-            let len_a = state.draft_profile.pathway_a.len();
-            for (i, st) in state.draft_profile.pathway_a.iter_mut().enumerate() {
+            egui::ScrollArea::vertical().id_salt("energy_states_scroll").max_height(260.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.label).desired_width(85.0));
-                    ui.add(egui::DragValue::new(&mut st.energy).speed(0.2).fixed_decimals(1));
-                    ui.label(unit_s);
-                    ui.checkbox(&mut st.is_ts, "TS");
-                    if len_a > 2 && ui.small_button("×").clicked() {
-                        rem_a = Some(i);
-                    }
-                });
-            }
-            if let Some(ri) = rem_a { state.draft_profile.pathway_a.remove(ri); }
-
-            if state.show_pathway_b {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.strong("Pathway B (Red Dashed)");
+                    ui.strong("Pathway A (Blue Solid)");
                     if ui.small_button("+ State").clicked() {
-                        let idx = state.draft_profile.pathway_b.len() + 1;
-                        state.draft_profile.pathway_b.push(EnergyState { label: format!("S{idx}'"), energy: 2.0, is_ts: false });
+                        let idx = state.draft_profile.pathway_a.len() + 1;
+                        state.draft_profile.pathway_a.push(EnergyState { label: format!("S{idx}"), energy: 0.0, is_ts: false });
                     }
                 });
-                let mut rem_b = None;
-                let len_b = state.draft_profile.pathway_b.len();
-                for (i, st) in state.draft_profile.pathway_b.iter_mut().enumerate() {
+                let mut rem_a = None;
+                let len_a = state.draft_profile.pathway_a.len();
+                for (i, st) in state.draft_profile.pathway_a.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut st.label).desired_width(85.0));
                         ui.add(egui::DragValue::new(&mut st.energy).speed(0.2).fixed_decimals(1));
                         ui.label(unit_s);
                         ui.checkbox(&mut st.is_ts, "TS");
-                        if len_b > 2 && ui.small_button("×").clicked() {
-                            rem_b = Some(i);
+                        if len_a > 2 && ui.small_button("×").clicked() {
+                            rem_a = Some(i);
                         }
                     });
                 }
-                if let Some(ri) = rem_b { state.draft_profile.pathway_b.remove(ri); }
-            }
+                if let Some(ri) = rem_a { state.draft_profile.pathway_a.remove(ri); }
+
+                if state.show_pathway_b {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong("Pathway B (Red Dashed)");
+                        if ui.small_button("+ State").clicked() {
+                            let idx = state.draft_profile.pathway_b.len() + 1;
+                            state.draft_profile.pathway_b.push(EnergyState { label: format!("S{idx}'"), energy: 2.0, is_ts: false });
+                        }
+                    });
+                    let mut rem_b = None;
+                    let len_b = state.draft_profile.pathway_b.len();
+                    for (i, st) in state.draft_profile.pathway_b.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut st.label).desired_width(85.0));
+                            ui.add(egui::DragValue::new(&mut st.energy).speed(0.2).fixed_decimals(1));
+                            ui.label(unit_s);
+                            ui.checkbox(&mut st.is_ts, "TS");
+                            if len_b > 2 && ui.small_button("×").clicked() {
+                                rem_b = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(ri) = rem_b { state.draft_profile.pathway_b.remove(ri); }
+                }
+            });
 
             ui.separator();
             if ui.button("Stamp Energy Profile on Canvas (SVG/PDF Ready)").clicked() {
@@ -1370,7 +1458,7 @@ pub fn show_eln_safety_window(
                         ui.add(egui::DragValue::new(&mut state.liq_calc_mmol).speed(0.1).range(0.01..=500.0));
                     });
                     let hits = lookup_lab_reagent(&state.ghs_query);
-                    egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                    egui::ScrollArea::both().id_salt("ghs_tbl_scroll").max_height(155.0).show(ui, |ui| {
                         egui::Grid::new("ghs_tbl").striped(true).num_columns(6).spacing([8.0, 3.0]).show(ui, |ui| {
                             for h in ["Reagent", "MW", "Density", "BP °C", "Mass / Vol", "GHS Hazards"] {
                                 ui.strong(h);
@@ -1396,7 +1484,7 @@ pub fn show_eln_safety_window(
                                 } else if r.ghs.contains("Corrosive") || r.ghs.contains("Toxic") {
                                     Color32::from_rgb(200, 115, 15)
                                 } else {
-                                    Color32::from_gray(95)
+                                    ui.visuals().weak_text_color()
                                 };
                                 ui.label(format!("{} ({})", r.abbrev, r.name));
                                 ui.label(format!("{:.2}", r.mw));
@@ -1523,7 +1611,7 @@ pub fn show_screening_window(
         .constrain_to(ctx.available_rect())
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("File (.sdf/.smi/.csv):");
                 ui.add(egui::TextEdit::singleline(&mut state.screening_path).desired_width(195.0));
                 let mut do_load = false;
@@ -1579,7 +1667,7 @@ pub fn show_screening_window(
                 .collect();
 
             ui.label(format!("Showing {} of {} compound(s)", filtered.len(), state.screening_records.len()));
-            egui::ScrollArea::vertical().max_height(225.0).show(ui, |ui| {
+            egui::ScrollArea::both().id_salt("screen_tbl_scroll").max_height(225.0).show(ui, |ui| {
                 egui::Grid::new("screen_tbl").striped(true).num_columns(9).spacing([8.0, 3.0]).show(ui, |ui| {
                     for h in ["#", "Name", "Formula", "MW", "LogP", "MPO", "QED", "Alerts", "Canvas"] {
                         ui.strong(h);
