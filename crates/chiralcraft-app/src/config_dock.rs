@@ -259,15 +259,49 @@ fn extract_autosave_display_name(path: &std::path::Path, content: &str) -> Strin
         .to_string()
 }
 
-/// Atomically writes a crash-recovery CDXML snapshot `tab_{tab_id}.cdxml` inside `dir`.
-pub fn write_autosave_snapshot_in(
+static NEXT_AUTOSAVE_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Generates a unique per-session autosave prefix so concurrent or restarted instances never
+/// overwrite or delete another session's un-restored crash-recovery snapshots.
+pub fn new_autosave_session_id() -> String {
+    let pid = std::process::id();
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let seq = NEXT_AUTOSAVE_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{pid}_{secs}_{seq}")
+}
+
+fn sanitize_session_id(session_id: &str) -> String {
+    let cleaned: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn autosave_snapshot_filename(session_id: Option<&str>, tab_id: u64) -> String {
+    match session_id {
+        Some(sid) => format!("s{}_tab_{tab_id}.cdxml", sanitize_session_id(sid)),
+        None => format!("tab_{tab_id}.cdxml"),
+    }
+}
+
+fn write_autosave_snapshot_file(
     dir: &std::path::Path,
-    tab_id: u64,
+    filename: &str,
     doc_name: &str,
     cdxml: &str,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let target = dir.join(format!("tab_{tab_id}.cdxml"));
+    let target = dir.join(filename);
     let safe_name = sanitize_autosave_name(doc_name);
     let marker = format!("{AUTOSAVE_NAME_PREFIX}{safe_name}{AUTOSAVE_NAME_SUFFIX}\n");
     let payload = if cdxml.trim_start().starts_with("<?xml") {
@@ -285,20 +319,64 @@ pub fn write_autosave_snapshot_in(
     Ok(target)
 }
 
-/// Atomically writes a crash-recovery CDXML snapshot `tab_{tab_id}.cdxml` into `autosave_dir()`.
-pub fn write_autosave_snapshot(tab_id: u64, doc_name: &str, cdxml: &str) -> Result<PathBuf, String> {
-    write_autosave_snapshot_in(&autosave_dir(), tab_id, doc_name, cdxml)
+/// Atomically writes a crash-recovery CDXML snapshot `tab_{tab_id}.cdxml` inside `dir`.
+#[allow(dead_code)]
+pub fn write_autosave_snapshot_in(
+    dir: &std::path::Path,
+    tab_id: u64,
+    doc_name: &str,
+    cdxml: &str,
+) -> Result<PathBuf, String> {
+    write_autosave_snapshot_file(dir, &autosave_snapshot_filename(None, tab_id), doc_name, cdxml)
 }
 
-/// Removes the crash-recovery snapshot for `tab_id` inside `dir` (if present).
+/// Atomically writes a session-scoped crash-recovery snapshot `s{session_id}_tab_{tab_id}.cdxml` inside `dir`.
+pub fn write_autosave_snapshot_for_session_in(
+    dir: &std::path::Path,
+    session_id: &str,
+    tab_id: u64,
+    doc_name: &str,
+    cdxml: &str,
+) -> Result<PathBuf, String> {
+    write_autosave_snapshot_file(
+        dir,
+        &autosave_snapshot_filename(Some(session_id), tab_id),
+        doc_name,
+        cdxml,
+    )
+}
+
+/// Atomically writes a session-scoped crash-recovery snapshot into `autosave_dir()`.
+pub fn write_autosave_snapshot_for_session(
+    session_id: &str,
+    tab_id: u64,
+    doc_name: &str,
+    cdxml: &str,
+) -> Result<PathBuf, String> {
+    write_autosave_snapshot_for_session_in(&autosave_dir(), session_id, tab_id, doc_name, cdxml)
+}
+
+/// Removes the legacy crash-recovery snapshot `tab_{tab_id}.cdxml` inside `dir` (if present).
+#[allow(dead_code)]
 pub fn remove_autosave_snapshot_in(dir: &std::path::Path, tab_id: u64) {
-    let target = dir.join(format!("tab_{tab_id}.cdxml"));
+    let target = dir.join(autosave_snapshot_filename(None, tab_id));
     let _ = fs::remove_file(target);
 }
 
-/// Removes the crash-recovery snapshot for `tab_id` inside `autosave_dir()` (if present).
-pub fn remove_autosave_snapshot(tab_id: u64) {
-    remove_autosave_snapshot_in(&autosave_dir(), tab_id);
+/// Removes the session-scoped crash-recovery snapshot inside `dir` (if present), leaving
+/// snapshots from prior crashed sessions untouched.
+pub fn remove_autosave_snapshot_for_session_in(
+    dir: &std::path::Path,
+    session_id: &str,
+    tab_id: u64,
+) {
+    let target = dir.join(autosave_snapshot_filename(Some(session_id), tab_id));
+    let _ = fs::remove_file(target);
+}
+
+/// Removes the session-scoped crash-recovery snapshot inside `autosave_dir()`.
+pub fn remove_autosave_snapshot_for_session(session_id: &str, tab_id: u64) {
+    remove_autosave_snapshot_for_session_in(&autosave_dir(), session_id, tab_id);
 }
 
 /// Lists all non-empty `.cdxml` recovery snapshots inside `dir` as `(path, display_name)`.
@@ -338,6 +416,7 @@ pub fn list_autosave_snapshots() -> Vec<(PathBuf, String)> {
 }
 
 /// Removes all `.cdxml` autosave snapshots inside `dir`.
+#[allow(dead_code)]
 pub fn clear_all_autosave_snapshots_in(dir: &std::path::Path) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -355,9 +434,12 @@ pub fn clear_all_autosave_snapshots_in(dir: &std::path::Path) {
     }
 }
 
-/// Removes all `.cdxml` autosave snapshots inside `autosave_dir()`.
-pub fn clear_all_autosave_snapshots() {
-    clear_all_autosave_snapshots_in(&autosave_dir());
+/// Removes specific recovery snapshot paths after Restore or Dismiss without deleting
+/// snapshots written by the current session.
+pub fn remove_autosave_snapshot_paths(paths: &[PathBuf]) {
+    for p in paths {
+        let _ = fs::remove_file(p);
+    }
 }
 
 // ============================================================================
@@ -781,8 +863,12 @@ pub fn show_right_studio_dock(
                             &chiralcraft_formats::molecule_to_inchi(mol),
                         );
                         if !ik.is_empty() {
+                            let hover = format!(
+                                "Offline connectivity InChIKey: {ik}\n(Canonical connectivity layer only — no stereo/tautomer layers; use PubChem/ChEMBL Search Ctrl+Shift+F for verified IUPAC Standard InChIKeys)"
+                            );
                             ui.horizontal(|ui| {
-                                ui.small("InChIKey:");
+                                ui.small("InChIKey (offline):")
+                                    .on_hover_text(&hover);
                                 let short_ik = if ik.chars().count() > 17 {
                                     let prefix: String = ik.chars().take(14).collect();
                                     format!("{prefix}...")
@@ -790,10 +876,10 @@ pub fn show_right_studio_dock(
                                     ik.clone()
                                 };
                                 ui.label(RichText::new(short_ik).monospace().small())
-                                    .on_hover_text(&ik);
+                                    .on_hover_text(&hover);
                                 if ui
                                     .small_button("Copy")
-                                    .on_hover_text(format!("Copy InChIKey: {ik}"))
+                                    .on_hover_text(format!("Copy offline InChIKey: {ik}"))
                                     .clicked()
                                 {
                                     ui.ctx().copy_text(ik.clone());
@@ -1033,6 +1119,20 @@ mod tests {
         assert_eq!(after_rm[0].0, p2);
 
         clear_all_autosave_snapshots_in(&dir);
+        assert!(list_autosave_snapshots_in(&dir).is_empty());
+
+        // Session-scoped snapshots never collide with legacy or prior-session tab_1 snapshots,
+        // and removing session B's tab_1 leaves session A's un-restored tab_1 intact.
+        let s_old = write_autosave_snapshot_for_session_in(&dir, "old_100", 1, "CrashedDraft", sample_cdxml)
+            .expect("write old session");
+        let s_new = write_autosave_snapshot_for_session_in(&dir, "new_200", 1, "FreshDraft", sample_cdxml)
+            .expect("write new session");
+        assert_ne!(s_old, s_new);
+        remove_autosave_snapshot_for_session_in(&dir, "new_200", 1);
+        let remaining = list_autosave_snapshots_in(&dir);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0], (s_old.clone(), "CrashedDraft".to_string()));
+        remove_autosave_snapshot_paths(&[s_old]);
         assert!(list_autosave_snapshots_in(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);

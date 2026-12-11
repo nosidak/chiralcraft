@@ -293,11 +293,11 @@ chiralcraft inspect-media figure.png
 chiralcraft --edit-svg /tmp/embedded-diagram.svg
 chiralcraft --screenshot hero docs/images/chiralcraft-hero.png
 
-# Zero-dependency stdio JSON-RPC 2.0 MCP server (19 tools)
+# Zero-dependency stdio JSON-RPC 2.0 MCP server (21 tools)
 chiralcraft --mcp
 ```
 
-Full CLI flags and all 19 MCP tool definitions are documented in [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md).
+Full CLI flags and all 21 MCP tool definitions are documented in [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md).
 
 <br>
 
@@ -359,7 +359,7 @@ The workspace ships with **246 unit, integration, format round-trip, MCP protoco
 | [docs/README.md](docs/README.md) | Documentation hub & quick orientation |
 | [docs/FEATURES.md](docs/FEATURES.md) | Complete deep-dive catalog of all GUI, cheminformatics, spectroscopy, 3D & quantum features |
 | [docs/FORMATS.md](docs/FORMATS.md) | Full 22+ chemical, crystallographic, quantum, spectral & editable vector/raster format matrix |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | Every CLI subcommand, flag, and all 19 MCP JSON-RPC 2.0 tool schemas |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | Every CLI subcommand, flag, and all 21 MCP JSON-RPC 2.0 tool schemas |
 | [docs/SHORTCUTS_AND_UI.md](docs/SHORTCUTS_AND_UI.md) | Keyboard shortcuts, 98 context-sensitive hotkeys, smart reversed typing & Command Palette guide |
 | [docs/WORDCRAFT_DECKCRAFT_INTEGRATION.md](docs/WORDCRAFT_DECKCRAFT_INTEGRATION.md) | Editable SVG clipboard & `--edit-svg` round-trip protocol for office suites |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 5-crate architecture, scene graph, transaction model, and contributor guide |

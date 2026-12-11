@@ -121,6 +121,9 @@ impl PendingFileDialog {
 /// Returns a cross-platform default directory for saving exported files (`~/Documents`, `~/Desktop`,
 /// `$HOME` / `%USERPROFILE%`, or `std::env::temp_dir()` as last resort — never hardcoded `/tmp`).
 pub fn default_export_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir();
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);

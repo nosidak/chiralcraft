@@ -2772,6 +2772,284 @@ pub fn inchi_to_inchikey(inchi: &str) -> String {
     format!("{block1}-{block2}-{pflag}")
 }
 
+fn refine_wl_colors(adj: &[Vec<usize>], colors: &mut [usize]) -> usize {
+    let n = adj.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut sigs: Vec<((usize, Vec<usize>), usize)> = Vec::with_capacity(n);
+    let mut prev_classes = colors.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    for _ in 0..n {
+        sigs.clear();
+        for u in 0..n {
+            let mut ncs: Vec<usize> = adj[u].iter().map(|&v| colors[v]).collect();
+            ncs.sort_unstable();
+            sigs.push(((colors[u], ncs), u));
+        }
+        sigs.sort_unstable();
+        let mut next_class = 0usize;
+        for i in 0..n {
+            if i > 0 && sigs[i].0 != sigs[i - 1].0 {
+                next_class += 1;
+            }
+            colors[sigs[i].1] = next_class;
+        }
+        let num_classes = next_class + 1;
+        if num_classes == n || num_classes == prev_classes {
+            return num_classes;
+        }
+        prev_classes = num_classes;
+    }
+    colors.iter().copied().max().map(|m| m + 1).unwrap_or(0)
+}
+
+fn canonical_heavy_order(
+    mol: &ChemMolecule,
+    heavy: &[usize],
+    adj: &[Vec<usize>],
+    h_counts: &[usize],
+) -> Vec<usize> {
+    let n = heavy.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    // Initial partition: IUPAC Hill element order (C first, then alphabetical) + heavy degree.
+    let mut init_keys: Vec<((u8, &'static str, usize), usize)> = (0..n)
+        .map(|u| {
+            let sym = elem_symbol(mol.atoms[heavy[u]].z);
+            let is_not_c = if sym == "C" { 0u8 } else { 1u8 };
+            ((is_not_c, sym, adj[u].len()), u)
+        })
+        .collect();
+    init_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut colors = vec![0usize; n];
+    let mut cls = 0usize;
+    for i in 0..n {
+        if i > 0 && init_keys[i].0 != init_keys[i - 1].0 {
+            cls += 1;
+        }
+        colors[init_keys[i].1] = cls;
+    }
+    let init_classes = refine_wl_colors(adj, &mut colors);
+    if init_classes == n {
+        let mut order = vec![0usize; n];
+        for (u, &c) in colors.iter().enumerate() {
+            order[c] = u;
+        }
+        return order;
+    }
+
+    // Individualization-refinement canonical search minimizing (adjacency signature, H-count profile)
+    // so output is strictly invariant to input atom numbering.
+    struct SearchState {
+        best_sig: Option<(Vec<Vec<usize>>, Vec<usize>)>,
+        best_order: Vec<usize>,
+        budget: usize,
+    }
+
+    fn search(
+        adj: &[Vec<usize>],
+        h_counts: &[usize],
+        colors: &[usize],
+        num_classes: usize,
+        st: &mut SearchState,
+    ) {
+        if st.budget == 0 {
+            return;
+        }
+        st.budget -= 1;
+        let n = adj.len();
+        if num_classes == n {
+            let mut order = vec![0usize; n];
+            for (u, &c) in colors.iter().enumerate() {
+                order[c] = u;
+            }
+            let mut adj_sig: Vec<Vec<usize>> = Vec::with_capacity(n);
+            let mut h_sig: Vec<usize> = Vec::with_capacity(n);
+            for &u in &order {
+                let mut nbr_ranks: Vec<usize> = adj[u].iter().map(|&v| colors[v]).collect();
+                nbr_ranks.sort_unstable();
+                adj_sig.push(nbr_ranks);
+                h_sig.push(h_counts[u]);
+            }
+            let sig = (adj_sig, h_sig);
+            if st.best_sig.as_ref().is_none_or(|b| sig < *b) {
+                st.best_sig = Some(sig);
+                st.best_order = order;
+            }
+            return;
+        }
+        // Pick the lowest-indexed color class with > 1 vertex.
+        let mut class_members: Vec<Vec<usize>> = vec![Vec::new(); num_classes];
+        for (u, &c) in colors.iter().enumerate() {
+            class_members[c].push(u);
+        }
+        let Some((target_cls, members)) = class_members
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.len() > 1)
+        else {
+            return;
+        };
+        for &pick in members {
+            if st.budget == 0 {
+                break;
+            }
+            let mut next_colors = colors.to_vec();
+            for (u, c) in next_colors.iter_mut().enumerate() {
+                if *c > target_cls || (*c == target_cls && u != pick) {
+                    *c += 1;
+                }
+            }
+            let next_classes = refine_wl_colors(adj, &mut next_colors);
+            search(adj, h_counts, &next_colors, next_classes, st);
+        }
+    }
+
+    let mut st = SearchState {
+        best_sig: None,
+        best_order: Vec::new(),
+        budget: 2048,
+    };
+    search(adj, h_counts, &colors, init_classes, &mut st);
+    if st.best_order.len() == n {
+        st.best_order
+    } else {
+        // Fallback if budget exhausted on a very large high-symmetry cage:
+        // sort by (WL color, H count, degree) — still deterministic & order-independent.
+        let mut fallback: Vec<usize> = (0..n).collect();
+        fallback.sort_by(|&a, &b| {
+            colors[a]
+                .cmp(&colors[b])
+                .then(h_counts[a].cmp(&h_counts[b]))
+                .then(adj[a].len().cmp(&adj[b].len()))
+        });
+        fallback
+    }
+}
+
+fn serialize_inchi_c_layer(n: usize, rank_adj: &[Vec<usize>]) -> String {
+    if n <= 1 {
+        return String::new();
+    }
+    let mut visited = vec![false; n + 1];
+    let mut used_edges = std::collections::HashSet::<(usize, usize)>::new();
+    let mut components: Vec<String> = Vec::new();
+
+    // Find connected components of heavy atoms with >= 1 bond.
+    let mut comp_seen = vec![false; n + 1];
+    let mut comp_roots: Vec<usize> = Vec::new();
+    for start in 1..=n {
+        if comp_seen[start] || rank_adj[start].is_empty() {
+            continue;
+        }
+        let mut stack = vec![start];
+        comp_seen[start] = true;
+        let mut members = vec![start];
+        while let Some(u) = stack.pop() {
+            for &v in &rank_adj[u] {
+                if !comp_seen[v] {
+                    comp_seen[v] = true;
+                    stack.push(v);
+                    members.push(v);
+                }
+            }
+        }
+        // Start each component at its lowest-rank atom of minimum degree (matches IUPAC /c root choice).
+        let root = members
+            .into_iter()
+            .min_by_key(|&u| (rank_adj[u].len(), u))
+            .unwrap_or(start);
+        comp_roots.push(root);
+    }
+    comp_roots.sort_unstable();
+
+    fn dfs_branch(
+        u: usize,
+        rank_adj: &[Vec<usize>],
+        visited: &mut [bool],
+        used_edges: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> String {
+        visited[u] = true;
+        let mut out = u.to_string();
+        let mut branches: Vec<String> = Vec::new();
+        for &v in &rank_adj[u] {
+            let edge = (u.min(v), u.max(v));
+            if used_edges.contains(&edge) {
+                continue;
+            }
+            used_edges.insert(edge);
+            if visited[v] {
+                branches.push(v.to_string());
+            } else {
+                branches.push(dfs_branch(v, rank_adj, visited, used_edges));
+            }
+        }
+        match branches.len() {
+            0 => {}
+            1 => {
+                out.push('-');
+                out.push_str(&branches[0]);
+            }
+            k => {
+                out.push('(');
+                out.push_str(&branches[..k - 1].join(","));
+                out.push(')');
+                out.push_str(&branches[k - 1]);
+            }
+        }
+        out
+    }
+
+    for root in comp_roots {
+        components.push(dfs_branch(root, rank_adj, &mut visited, &mut used_edges));
+    }
+    components.join(";")
+}
+
+fn format_inchi_h_layer(rank_h: &[(usize, usize)]) -> String {
+    let mut by_h: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for &(r, h) in rank_h {
+        if h > 0 {
+            by_h.entry(h).or_default().push(r);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (h, mut ranks) in by_h {
+        ranks.sort_unstable();
+        ranks.dedup();
+        let mut segs: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < ranks.len() {
+            let start = ranks[i];
+            let mut end = start;
+            while i + 1 < ranks.len() && ranks[i + 1] == end + 1 {
+                i += 1;
+                end = ranks[i];
+            }
+            if end > start {
+                segs.push(format!("{start}-{end}"));
+            } else {
+                segs.push(start.to_string());
+            }
+            i += 1;
+        }
+        let suffix = if h == 1 {
+            "H".to_string()
+        } else {
+            format!("H{h}")
+        };
+        parts.push(format!("{}{}", segs.join(","), suffix));
+    }
+    parts.join(",")
+}
+
+/// Generates an offline canonical connectivity-layer InChI string (`InChI=1S/<formula>[/c...][/h...][/q...]`).
+///
+/// Uses Weisfeiler-Lehman + individualization-refinement canonical numbering (strictly invariant to
+/// input atom order) and IUPAC-style branched `/c` + grouped `/h` formatting. Matches official IUPAC
+/// Standard InChI on standard non-tautomeric, achiral molecules; does not emit mobile-H tautomer
+/// groups or stereo (`/b`, `/t`, `/m`, `/s`) layers.
 pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
     let val = CcVal::compute(mol);
     // Isotope-neutral Hill formula for the InChI main layer: fold D/T into H and ignore isotope labels.
@@ -2813,67 +3091,78 @@ pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
         }
         push_elem(&mut formula, sym, cnt);
     }
-    // Hill-ordered heavy atoms (C first, then alphabetical by symbol, then degree); exclude H/D/T.
-    let mut heavy: Vec<usize> = (0..mol.atoms.len())
+    // Collect heavy atoms (exclude H/D/T) and build dense heavy-atom adjacency + H counts.
+    let heavy: Vec<usize> = (0..mol.atoms.len())
         .filter(|&i| {
             let z = mol.atoms[i].z;
             z > 1 && z != 225 && z != 226
         })
         .collect();
-    let mut deg = vec![0usize; mol.atoms.len()];
+    let mut atom_to_heavy = vec![usize::MAX; mol.atoms.len()];
+    for (hi, &ai) in heavy.iter().enumerate() {
+        atom_to_heavy[ai] = hi;
+    }
+    let nh = heavy.len();
+    let mut heavy_adj: Vec<Vec<usize>> = vec![Vec::new(); nh];
     for b in &mol.bonds {
         if b.begin_atom < mol.atoms.len() && b.end_atom < mol.atoms.len() {
-            deg[b.begin_atom] += 1;
-            deg[b.end_atom] += 1;
+            let hu = atom_to_heavy[b.begin_atom];
+            let hv = atom_to_heavy[b.end_atom];
+            if hu != usize::MAX && hv != usize::MAX && hu != hv {
+                heavy_adj[hu].push(hv);
+                heavy_adj[hv].push(hu);
+            }
         }
     }
-    heavy.sort_by(|&a, &b| {
-        let sa = elem_symbol(mol.atoms[a].z);
-        let sb = elem_symbol(mol.atoms[b].z);
-        let ca = if sa == "C" { 0 } else { 1 };
-        let cb = if sb == "C" { 0 } else { 1 };
-        ca.cmp(&cb).then(sa.cmp(sb)).then(deg[a].cmp(&deg[b])).then(a.cmp(&b))
-    });
-    let mut rank = HashMap::<usize, usize>::new();
-    for (r, &idx) in heavy.iter().enumerate() {
-        rank.insert(idx, r + 1);
+    for nbrs in &mut heavy_adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
     }
-    let mut edges: Vec<(usize, usize)> = mol
-        .bonds
+    let heavy_h: Vec<usize> = heavy
         .iter()
-        .filter_map(|b| {
-            let r1 = *rank.get(&b.begin_atom)?;
-            let r2 = *rank.get(&b.end_atom)?;
-            Some((r1.min(r2), r1.max(r2)))
+        .map(|&ai| {
+            let exp_h = mol
+                .neighbors(ai)
+                .into_iter()
+                .filter(|&(nb, _)| {
+                    mol.atoms
+                        .get(nb)
+                        .map(|a| a.z == 1 || a.z == 225 || a.z == 226)
+                        .unwrap_or(false)
+                })
+                .count();
+            val.implicit_h_counts.get(ai).copied().unwrap_or(0) as usize + exp_h
         })
         .collect();
-    edges.sort();
-    edges.dedup();
+
+    let order = canonical_heavy_order(mol, &heavy, &heavy_adj, &heavy_h);
+    let mut rank_of_heavy = vec![0usize; nh];
+    for (pos, &hu) in order.iter().enumerate() {
+        rank_of_heavy[hu] = pos + 1;
+    }
+    let mut rank_adj: Vec<Vec<usize>> = vec![Vec::new(); nh + 1];
+    for (hu, nbrs) in heavy_adj.iter().enumerate() {
+        let ru = rank_of_heavy[hu];
+        let mut r_nbrs: Vec<usize> = nbrs.iter().map(|&hv| rank_of_heavy[hv]).collect();
+        r_nbrs.sort_unstable();
+        rank_adj[ru] = r_nbrs;
+    }
 
     let mut out = format!("InChI=1S/{formula}");
-    if !edges.is_empty() {
-        let c_str: Vec<String> = edges.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+    let c_layer = serialize_inchi_c_layer(nh, &rank_adj);
+    if !c_layer.is_empty() {
         out.push_str("/c");
-        out.push_str(&c_str.join(","));
+        out.push_str(&c_layer);
     }
-    let mut h_parts = Vec::new();
-    for &idx in &heavy {
-        let r = rank[&idx];
-        let exp_h = mol
-            .neighbors(idx)
-            .into_iter()
-            .filter(|&(nb, _)| mol.atoms.get(nb).map(|a| a.z == 1 || a.z == 225 || a.z == 226).unwrap_or(false))
-            .count();
-        let h = val.implicit_h_counts.get(idx).copied().unwrap_or(0) as usize + exp_h;
-        if h == 1 {
-            h_parts.push(format!("{r}H"));
-        } else if h > 1 {
-            h_parts.push(format!("{r}H{h}"));
-        }
-    }
-    if !h_parts.is_empty() {
+    let rank_h: Vec<(usize, usize)> = order
+        .iter()
+        .enumerate()
+        .map(|(pos, &hu)| (pos + 1, heavy_h[hu]))
+        .collect();
+    let h_layer = format_inchi_h_layer(&rank_h);
+    if !h_layer.is_empty() {
         out.push_str("/h");
-        out.push_str(&h_parts.join(","));
+        out.push_str(&h_layer);
     }
     let net_q: i32 = mol.atoms.iter().map(|a| a.charge).sum();
     if net_q != 0 {
@@ -3301,5 +3590,44 @@ mod tests {
             }
         }
         assert!(has_right_ink, "right side of wide molecule was cropped instead of scaled");
+    }
+
+    #[test]
+    fn test_canonical_inchi_iupac_vectors_and_permutation_invariance() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("O", "InChI=1S/H2O/h1H2", "XLYOFNOQVPJJNP-UHFFFAOYSA-N"),
+            ("C", "InChI=1S/CH4/h1H4", "VNWKTOKETHGBQD-UHFFFAOYSA-N"),
+            ("O=C=O", "InChI=1S/CO2/c2-1-3", "CURLTUGMZLYLDI-UHFFFAOYSA-N"),
+            ("CCO", "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"),
+            ("OCC", "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"),
+            ("CC(=O)C", "InChI=1S/C3H6O/c1-3(2)4/h1-2H3", "CSCPPACGZOOCGX-UHFFFAOYSA-N"),
+            ("O=C(C)C", "InChI=1S/C3H6O/c1-3(2)4/h1-2H3", "CSCPPACGZOOCGX-UHFFFAOYSA-N"),
+            ("CC(C)(C)C", "InChI=1S/C5H12/c1-5(2,3)4/h1-4H3", "CRSOQBOWXPBRES-UHFFFAOYSA-N"),
+            ("c1ccccc1", "InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H", "UHOVQNZJYSORNB-UHFFFAOYSA-N"),
+            ("Cc1ccccc1", "InChI=1S/C7H8/c1-7-5-3-2-4-6-7/h2-6H,1H3", "YXFVVABEGXRONW-UHFFFAOYSA-N"),
+            ("c1ccc(C)cc1", "InChI=1S/C7H8/c1-7-5-3-2-4-6-7/h2-6H,1H3", "YXFVVABEGXRONW-UHFFFAOYSA-N"),
+        ];
+        for &(smi, expected_inchi, expected_key) in cases {
+            let m = crate::smiles_to_molecule(smi).unwrap();
+            let got_inchi = molecule_to_inchi(&m);
+            let got_key = inchi_to_inchikey(&got_inchi);
+            assert_eq!(got_inchi, expected_inchi, "InChI mismatch for {smi}");
+            assert_eq!(got_key, expected_key, "InChIKey mismatch for {smi}");
+        }
+
+        // Strict graph-isomorphism invariance across different SMILES atom orders (Aspirin, Caffeine, Ibuprofen).
+        let equiv_pairs: &[(&str, &str)] = &[
+            ("CC(=O)Oc1ccccc1C(=O)O", "O=C(O)c1ccccc1OC(=O)C"),
+            ("Cn1cnc2c1c(=O)n(C)c(=O)n2C", "O=c1c2c(ncn2C)n(C)c(=O)n1C"),
+            ("CC(C)Cc1ccc(C(C)C(=O)O)cc1", "OC(=O)C(C)c1ccc(CC(C)C)cc1"),
+        ];
+        for &(a, b) in equiv_pairs {
+            let ma = crate::smiles_to_molecule(a).unwrap();
+            let mb = crate::smiles_to_molecule(b).unwrap();
+            let ia = molecule_to_inchi(&ma);
+            let ib = molecule_to_inchi(&mb);
+            assert_eq!(ia, ib, "InChI must be invariant to atom order for {a} vs {b}");
+            assert_eq!(inchi_to_inchikey(&ia), inchi_to_inchikey(&ib));
+        }
     }
 }

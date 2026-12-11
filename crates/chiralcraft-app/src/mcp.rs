@@ -8,18 +8,23 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 
 use chiralcraft_chem::{
-    compute_analysis_report, estimate_chemical_properties, molecule_to_name, predict_13c_nmr,
-    predict_1h_nmr, NameDictionary,
+    compute_analysis_report, estimate_chemical_properties, find_smarts_matches, get_element,
+    has_smarts, molecule_to_name, parse_smarts_query, predict_13c_nmr, predict_1h_nmr,
+    NameDictionary,
 };
 use chiralcraft_doc::{
-    clean_up_structure_preserving_stereo, DocumentSettings, InteractiveDocument,
+    clean_up_structure_preserving_stereo, compute_green_chem_metrics, load_screening_library,
+    DocumentSettings, InteractiveDocument, StoichiometryRow,
 };
-use chiralcraft_formats::{molecule_to_molfile_v3000, molecule_to_smiles, smiles_to_molecule};
+use chiralcraft_formats::{
+    inchi_to_inchikey, molecule_to_inchi, molecule_to_molfile_v3000, molecule_to_smiles,
+    smiles_to_molecule,
+};
 
 use crate::chem_db::{query_chembl_public, query_pubchem_public, DbSearchMode, JsonValue};
 use crate::{load_document_any, save_document_any};
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -103,7 +108,9 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"export_quantum_input","description":"Generate a ready-to-run ORCA (.inp), Gaussian (.gjf), or GFN2-xTB input deck (with explicit 3D hydrogens + UFF pre-opt) from SMILES.","inputSchema":{"type":"object","properties":{"smiles":{"type":"string"},"program":{"type":"string","enum":["orca","gaussian","xtb"]},"method":{"type":"string"},"basis":{"type":"string"},"solvent":{"type":"string"}},"required":["smiles"]}},"#,
         r#"{"name":"parse_quantum_output","description":"Parse an ORCA .out, Gaussian .log, xTB g98.out/vibspectrum, or Molden file for SCF energy, HOMO/LUMO gap, dipole moment, imaginary modes, and harmonic IR frequencies + km/mol intensities.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},"#,
         r#"{"name":"parse_jcamp_ir","description":"Parse an experimental FT-IR JCAMP-DX (.jdx/.dx, including ASDF/SQZ/DIF/DUP compression) or CSV/DPT file, pick prominent peaks, and optionally compute HQI/Pearson match against a SMILES.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"compare_smiles":{"type":"string"}},"required":["path"]}},"#,
-        r#"{"name":"run_xtb_ir","description":"Run a local GFN2-xTB or GFN-FF harmonic IR calculation (--ohess) on a SMILES structure if xtb is installed on PATH, returning scaled frequencies and intensities (km/mol).","inputSchema":{"type":"object","properties":{"smiles":{"type":"string"},"method":{"type":"string","enum":["gfn2","gfnff"]},"solvent":{"type":"string"}},"required":["smiles"]}}"#,
+        r#"{"name":"run_xtb_ir","description":"Run a local GFN2-xTB or GFN-FF harmonic IR calculation (--ohess) on a SMILES structure if xtb is installed on PATH, returning scaled frequencies and intensities (km/mol).","inputSchema":{"type":"object","properties":{"smiles":{"type":"string"},"method":{"type":"string","enum":["gfn2","gfnff"]},"solvent":{"type":"string"}},"required":["smiles"]}},"#,
+        r#"{"name":"substructure_search","description":"Offline pure-Rust SMILES/SMARTS-lite substructure search (supports [OH], [NH2], [F,Cl,Br,I], [R], [!R], [r5]/[r6], [D3]/[X4], ~, and open aromatic fragments like cc(O)) against a target SMILES and/or an .sdf/.smi/.csv library file.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"smiles":{"type":"string"},"library_path":{"type":"string"},"lipinski_only":{"type":"boolean"},"no_pains_only":{"type":"boolean"}},"required":["query"]}},"#,
+        r#"{"name":"green_chemistry_metrics","description":"Compute Trost Atom Economy (%AE), Reaction Mass Efficiency (%RME), Sheldon E-Factor, and Process Mass Intensity (PMI) from reactant SMILES, product SMILES, optional equivalents, scale (mmol), and isolated yield (%).","inputSchema":{"type":"object","properties":{"reactant_smiles":{"type":"array","items":{"type":"string"}},"product_smiles":{"type":"string"},"equivalents":{"type":"array","items":{"type":"number"}},"scale_mmol":{"type":"number"},"yield_pct":{"type":"number"}},"required":["reactant_smiles","product_smiles"]}}"#,
         r#"]}"#
     )
 }
@@ -225,6 +232,7 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                     let rep = compute_analysis_report(&mol);
                     let props = estimate_chemical_properties(&mol);
                     let iupac = molecule_to_name(&mol, smi, &dict);
+                    let ik = inchi_to_inchikey(&molecule_to_inchi(&mol));
                     let mut doc = InteractiveDocument::new_saved_seed("mcp", DocumentSettings::acs_document_1996());
                     doc.scene.molecules.push(mol);
                     let warns = doc.check_structure_with_preferences();
@@ -233,7 +241,7 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                         .map(|v| format!("{v:.2}"))
                         .unwrap_or_else(|| "N/A".to_string());
                     let summary = format!(
-                        "Name: {iupac}\nFormula: {}\nExact Mass: {:.4}\nMol. Wt.: {:.2}\nElem. Anal.: {}\nLogP: {:.2} | tPSA: {:.2} | LogS: {:.3} | pKa: {pka_str}\nWarnings: {}",
+                        "Name: {iupac}\nFormula: {}\nExact Mass: {:.4}\nMol. Wt.: {:.2}\nElem. Anal.: {}\nInChIKey (offline): {ik}\nLogP: {:.2} | tPSA: {:.2} | LogS: {:.3} | pKa: {pka_str}\nWarnings: {}",
                         rep.formula, rep.exact_mass, rep.mol_weight, rep.elem_analysis,
                         props.log_p, props.tpsa, props.log_s, warns.len()
                     );
@@ -746,6 +754,241 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                 Err(e) => tool_text_result(&format!("Invalid SMILES: {e}"), true),
             }
         }
+        "substructure_search" => {
+            let query_str = tool_try!(req_str("query"));
+            let target_smi = tool_try!(opt_str("smiles"));
+            let lib_path = tool_try!(opt_str("library_path"));
+            let lipinski_only = tool_try!(opt_bool("lipinski_only", false));
+            let no_pains_only = tool_try!(opt_bool("no_pains_only", false));
+            if target_smi.is_none() && lib_path.is_none() {
+                return Ok(tool_text_result(
+                    "Provide at least one of 'smiles' or 'library_path' to search.",
+                    true,
+                ));
+            }
+            let smarts = match parse_smarts_query(query_str) {
+                Ok(sq) => sq,
+                Err(e) => return Ok(tool_text_result(&format!("Invalid substructure query: {e}"), true)),
+            };
+            let mut sections: Vec<String> = Vec::new();
+            if let Some(smi) = target_smi {
+                match smiles_to_molecule(smi) {
+                    Ok(mol) => {
+                        let hits = find_smarts_matches(&mol, &smarts);
+                        if hits.is_empty() {
+                            sections.push(format!("Target SMILES '{smi}': NO MATCH for '{query_str}'"));
+                        } else {
+                            let labels: Vec<String> = hits
+                                .iter()
+                                .map(|&ai| {
+                                    let sym = get_element(mol.atoms[ai].z)
+                                        .map(|e| e.symbol)
+                                        .unwrap_or("?");
+                                    format!("{sym}#{ai}")
+                                })
+                                .collect();
+                            sections.push(format!(
+                                "Target SMILES '{smi}': MATCHED {} atom(s) for '{query_str}': {}",
+                                hits.len(),
+                                labels.join(", ")
+                            ));
+                        }
+                    }
+                    Err(e) => return Ok(tool_text_result(&format!("Invalid target SMILES: {e}"), true)),
+                }
+            }
+            if let Some(path) = lib_path {
+                match load_screening_library(path, 14.40) {
+                    Ok(recs) => {
+                        let total = recs.len();
+                        let mut matched_lines: Vec<String> = Vec::new();
+                        for r in &recs {
+                            if lipinski_only && !r.medchem.lipinski_pass {
+                                continue;
+                            }
+                            if no_pains_only && !r.medchem.alerts.is_empty() {
+                                continue;
+                            }
+                            if has_smarts(&r.molecule, &smarts) {
+                                matched_lines.push(format!(
+                                    "  #{:03} {} | {} | MW {:.1} | LogP {:.2} | QED {:.2} | Alerts {} | {}",
+                                    r.index,
+                                    r.title,
+                                    r.formula,
+                                    r.medchem.mw,
+                                    r.medchem.log_p,
+                                    r.medchem.qed,
+                                    r.medchem.alerts.len(),
+                                    r.smiles
+                                ));
+                            }
+                        }
+                        let header = format!(
+                            "Library '{path}': {} of {total} compound(s) matched '{query_str}'",
+                            matched_lines.len()
+                        );
+                        if matched_lines.is_empty() {
+                            sections.push(header);
+                        } else {
+                            sections.push(format!("{header}\n{}", matched_lines.join("\n")));
+                        }
+                    }
+                    Err(e) => return Ok(tool_text_result(&format!("Library load error: {e}"), true)),
+                }
+            }
+            tool_text_result(&sections.join("\n\n"), false)
+        }
+        "green_chemistry_metrics" => {
+            let react_arr = match args.and_then(|a| a.get("reactant_smiles")) {
+                Some(JsonValue::Array(arr)) if !arr.is_empty() => arr,
+                Some(JsonValue::Array(_)) => {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'reactant_smiles': must contain at least one SMILES string",
+                        true,
+                    ));
+                }
+                Some(_) => {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'reactant_smiles': expected array of strings",
+                        true,
+                    ));
+                }
+                None => {
+                    return Ok(tool_text_result(
+                        "Missing required argument: reactant_smiles",
+                        true,
+                    ));
+                }
+            };
+            let prod_smi = tool_try!(req_str("product_smiles"));
+            let scale_mmol = match args.and_then(|a| a.get("scale_mmol")) {
+                None | Some(JsonValue::Null) => 1.0,
+                Some(JsonValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
+                Some(_) => {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'scale_mmol': expected positive number",
+                        true,
+                    ));
+                }
+            };
+            let yield_pct = match args.and_then(|a| a.get("yield_pct")) {
+                None | Some(JsonValue::Null) => 100.0,
+                Some(JsonValue::Number(v)) if v.is_finite() && (0.0..=100.0).contains(v) => *v,
+                Some(_) => {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'yield_pct': expected number in 0..=100",
+                        true,
+                    ));
+                }
+            };
+            let equivs: Vec<f64> = match args.and_then(|a| a.get("equivalents")) {
+                None | Some(JsonValue::Null) => vec![1.0; react_arr.len()],
+                Some(JsonValue::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        match v {
+                            JsonValue::Number(n) if n.is_finite() && *n > 0.0 => out.push(*n),
+                            _ => {
+                                return Ok(tool_text_result(
+                                    "Invalid argument 'equivalents': expected array of positive numbers",
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(_) => {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'equivalents': expected array of numbers",
+                        true,
+                    ));
+                }
+            };
+            let mut rows: Vec<StoichiometryRow> = Vec::with_capacity(react_arr.len() + 1);
+            for (idx, item) in react_arr.iter().enumerate() {
+                let Some(rsmi) = item.as_str() else {
+                    return Ok(tool_text_result(
+                        "Invalid argument 'reactant_smiles': every element must be a string",
+                        true,
+                    ));
+                };
+                let mol = match smiles_to_molecule(rsmi) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Ok(tool_text_result(
+                            &format!("Invalid reactant SMILES #{}: {e}", idx + 1),
+                            true,
+                        ));
+                    }
+                };
+                let rep = compute_analysis_report(&mol);
+                let eq = equivs.get(idx).copied().unwrap_or(1.0);
+                let mmol = scale_mmol * eq;
+                rows.push(StoichiometryRow {
+                    mol_idx: idx,
+                    label: format!("Reactant {}", idx + 1),
+                    role: "Reactant".to_string(),
+                    formula: rep.formula,
+                    mw: rep.mol_weight,
+                    equivalents: eq,
+                    mmol,
+                    mass_mg: mmol * rep.mol_weight,
+                    density_g_ml: 0.0,
+                    volume_ul: 0.0,
+                    yield_pct: 100.0,
+                });
+            }
+            let pmol = match smiles_to_molecule(prod_smi) {
+                Ok(m) => m,
+                Err(e) => {
+                    return Ok(tool_text_result(
+                        &format!("Invalid product SMILES: {e}"),
+                        true,
+                    ));
+                }
+            };
+            let prep = compute_analysis_report(&pmol);
+            rows.push(StoichiometryRow {
+                mol_idx: react_arr.len(),
+                label: "Product".to_string(),
+                role: "Product".to_string(),
+                formula: prep.formula.clone(),
+                mw: prep.mol_weight,
+                equivalents: 1.0,
+                mmol: scale_mmol,
+                mass_mg: scale_mmol * prep.mol_weight,
+                density_g_ml: 0.0,
+                volume_ul: 0.0,
+                yield_pct,
+            });
+            let gc = compute_green_chem_metrics(&rows, yield_pct);
+            let ae_str = gc
+                .atom_economy_pct
+                .map(|v| format!("{v:.2}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let rme_str = gc
+                .reaction_mass_efficiency_pct
+                .map(|v| format!("{v:.2}%"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let ef_str = gc
+                .e_factor
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let pmi_str = gc
+                .e_factor
+                .map(|v| format!("{:.3}", v + 1.0))
+                .unwrap_or_else(|| "N/A".to_string());
+            let summary = format!(
+                "Product: {} (MW {:.2}) | Sum Reactants MW: {:.2} | Scale: {:.3} mmol | Yield: {:.1}%\n\
+                 Atom Economy (AE): {ae_str}\n\
+                 Reaction Mass Efficiency (RME): {rme_str}\n\
+                 Sheldon E-Factor: {ef_str}\n\
+                 Process Mass Intensity (PMI): {pmi_str}",
+                prep.formula, prep.mol_weight, gc.reactants_mw_sum, scale_mmol, yield_pct
+            );
+            tool_text_result(&summary, false)
+        }
         other => return Err(format!("Unknown tool: {other}")),
     })
 }
@@ -792,13 +1035,47 @@ mod tests {
         assert!(!list.contains('\n'), "tools/list must be single-line NDJSON");
         let parsed = JsonValue::parse(&list).expect("tools/list must be valid JSON");
         let tools = parsed.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()).unwrap();
-        assert_eq!(tools.len(), 19, "All 19 MCP tools must be exposed");
+        assert_eq!(tools.len(), 21, "All 21 MCP tools must be exposed");
 
         let analyze = handle_mcp_request(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"analyze_smiles","arguments":{"smiles":"CCO"}}}"#,
         ).unwrap();
         assert!(!analyze.contains('\n') && JsonValue::parse(&analyze).is_ok());
-        assert!(analyze.contains("C2H6O") && analyze.contains("ethanol"));
+        assert!(analyze.contains("C2H6O") && analyze.contains("ethanol") && analyze.contains("LFQSCWFLJHTTHZ-UHFFFAOYSA-N"));
+
+        // Verify substructure_search on single SMILES (SMARTS-lite) & library file
+        let sub_hit = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"substructure_search","arguments":{"query":"C(=O)[OH]","smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}"#,
+        ).unwrap();
+        assert!(sub_hit.contains("MATCHED 3 atom(s)"), "expected 3-atom carboxylic acid match: {sub_hit}");
+        let sub_miss = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"substructure_search","arguments":{"query":"C(=O)[OH]","smiles":"CC(=O)OC"}}}"#,
+        ).unwrap();
+        assert!(sub_miss.contains("NO MATCH"), "ester must not match C(=O)[OH]: {sub_miss}");
+
+        let tmp_lib = std::env::temp_dir().join(format!("chiralcraft-mcp-lib-{}.smi", std::process::id()));
+        fs::write(
+            &tmp_lib,
+            "CC(=O)Oc1ccccc1C(=O)O\tAspirin\nClc1ccccc1\tChlorobenzene\nCCO\tEthanol\n",
+        ).unwrap();
+        let sub_lib_req = format!(
+            r#"{{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{{"name":"substructure_search","arguments":{{"query":"[F,Cl,Br,I]","library_path":"{}"}}}}}}"#,
+            json_escape(&tmp_lib.to_string_lossy())
+        );
+        let sub_lib = handle_mcp_request(&sub_lib_req).unwrap();
+        let _ = fs::remove_file(&tmp_lib);
+        assert!(sub_lib.contains("1 of 3 compound(s) matched") && sub_lib.contains("Chlorobenzene"), "library SMARTS filter failed: {sub_lib}");
+
+        // Verify green_chemistry_metrics (Salicylic acid + Ac2O -> Aspirin, 80% yield)
+        let gc_resp = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"green_chemistry_metrics","arguments":{"reactant_smiles":["O=C(O)c1ccccc1O","CC(=O)OC(=O)C"],"product_smiles":"CC(=O)Oc1ccccc1C(=O)O","yield_pct":80}}}"#,
+        ).unwrap();
+        assert!(gc_resp.contains("Atom Economy (AE): 75.00%") && gc_resp.contains("Reaction Mass Efficiency (RME): 60.00%") && gc_resp.contains("Sheldon E-Factor: 0.667") && gc_resp.contains("Process Mass Intensity (PMI): 1.667"), "unexpected green chem output: {gc_resp}");
+
+        let gc_bad = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"green_chemistry_metrics","arguments":{"reactant_smiles":[],"product_smiles":"CCO"}}}"#,
+        ).unwrap();
+        assert!(gc_bad.contains("\"isError\":true"));
 
         let svg = handle_mcp_request(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"render_editable_svg","arguments":{"smiles":"c1ccccc1","stylesheet":"Nature","dark_ink":true}}}"#,

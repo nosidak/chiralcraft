@@ -469,6 +469,12 @@ impl InteractiveDocument {
         self.saved_cursor != Some(self.cursor)
     }
 
+    /// Explicitly marks the document as modified (unsaved), e.g. after restoring a crash-recovery snapshot.
+    #[inline]
+    pub fn mark_dirty(&mut self) {
+        self.saved_cursor = None;
+    }
+
     /// Current position in the undo history (number of applied transactions).
     #[inline]
     pub fn undo_cursor(&self) -> usize {

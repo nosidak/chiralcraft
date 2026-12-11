@@ -21,7 +21,7 @@ chiralcraft --mcp                       # Start stdio JSON-RPC 2.0 MCP server
 
 | Command | Usage | Output |
 |---|---|---|
-| `analyze` | `chiralcraft analyze <FILE\|SMILES>` | Formula, Exact Mass, MW, Elemental Analysis, BP, MP, LogP, MR, tPSA, LogS, pKa |
+| `analyze` | `chiralcraft analyze <FILE\|SMILES>` | Formula, Exact Mass, MW, Elemental Analysis, BP, MP, LogP, MR, tPSA, LogS, pKa, offline InChIKey |
 | `convert` | `chiralcraft convert <IN> <OUT>` | Convert between any readable input (or SMILES) and any writable output format |
 | `diff` | `chiralcraft diff <LEFT> <RIGHT>` | Chemistry-aware diff across `.cdxml`, `.cdx`, `.svg`, `.png`, `.pdf`, `.mol`, `.sdf` |
 | `inspect-svg` / `inspect-media` | `chiralcraft inspect-media <FILE>` | Verifies embedded lossless ChiralCraft payload in `.svg`, `.png`, or `.pdf` (exits `0` if editable, `2` otherwise) |
@@ -32,7 +32,7 @@ chiralcraft --mcp                       # Start stdio JSON-RPC 2.0 MCP server
 | `retro` | `chiralcraft retro <FILE\|SMILES>` | Ranked retrosynthetic disconnections, synthons & forward reagents |
 | `18e` | `chiralcraft 18e <FILE\|SMILES>` | Transition-metal 18-electron & Green CBC (`MLxXy`) oxidation state, `dⁿ`, geometry & status |
 | `export-tex` | `chiralcraft export-tex <FILE\|SMILES>` | Compilable LaTeX `\schemestart` / `\chemfig` snippet |
-| `screen` | `chiralcraft screen <LIB.smi\|csv\|sdf>` | Batch MedChem, CNS MPO, QED & PAINS screening table |
+| `screen` | `chiralcraft screen <LIB.smi\|csv\|sdf> [--substruct <SMARTS>] [--lipinski] [--no-pains] [--json]` | Batch MedChem, CNS MPO, QED, PAINS & SMILES/SMARTS-lite substructure screening (text or JSON) |
 | `quantum-in` | `chiralcraft quantum-in <FILE\|SMILES> [--engine orca\|gaussian\|xtb]` | Lifts 2D→3D and prints a ready-to-run ORCA, Gaussian, or GFN2-xTB input deck |
 | `quantum-parse` | `chiralcraft quantum-parse <JOB.out\|log>` | Extracts convergence, SCF energy (`Eh`), HOMO–LUMO gap (`eV`), dipole (`D`) & IR frequency count |
 
@@ -40,7 +40,7 @@ chiralcraft --mcp                       # Start stdio JSON-RPC 2.0 MCP server
 
 ## 2. Built-In MCP Server (`chiralcraft --mcp`)
 
-ChiralCraft implements **Model Context Protocol (JSON-RPC 2.0 over newline-delimited stdio)** with **19 chemistry and publishing tools** so AI assistants and coding agents can draw, verify, analyze, and render chemistry directly.
+ChiralCraft implements **Model Context Protocol (JSON-RPC 2.0 over newline-delimited stdio)** with **21 chemistry and publishing tools** so AI assistants and coding agents can draw, verify, analyze, and render chemistry directly.
 
 ### Client Configuration Example
 
@@ -57,15 +57,15 @@ Add ChiralCraft to any MCP-compatible host (JSON config):
 }
 ```
 
-### All 19 Exposed MCP Tools
+### All 21 Exposed MCP Tools
 
 | # | Tool Name | Required Args | Optional Args | Description |
 |---|---|---|---|---|
-| 1 | `analyze_smiles` | `smiles` | — | Formula, exact mass, MW, elemental analysis, LogP, tPSA, LogS, pKa, IUPAC name & warnings |
+| 1 | `analyze_smiles` | `smiles` | — | Formula, exact mass, MW, elemental analysis, offline InChIKey, LogP, tPSA, LogS, pKa, IUPAC name & warnings |
 | 2 | `predict_nmr` | `smiles` | `nucleus` (`"1H"` \| `"13C"`) | Predict ¹H-NMR (400 MHz) or ¹³C-NMR (100 MHz) shifts and multiplicities |
 | 3 | `name_to_structure` | `name` | `stylesheet` | Convert an IUPAC/common name to SMILES, MOL V3000, and editable ChiralCraft SVG |
 | 4 | `render_editable_svg` | `smiles` | `stylesheet`, `transparent`, `dark_ink`, `caption`, `output_path` | Render SMILES to a self-contained lossless Editable SVG (optionally written to disk) |
-| 5 | `search_chem_db` | `query` | `source` (`"both"` \| `"pubchem"` \| `"chembl"`) | Live query against PubChem and/or ChEMBL by name, CAS, CID, ChEMBL ID, formula, or SMILES |
+| 5 | `search_chem_db` | `query` | `source` (`"both"` \| `"pubchem"` \| `"chembl"`), `mode` (`"name_or_id"` \| `"smiles"` \| `"similarity"` \| `"substructure"`) | Live query against PubChem and/or ChEMBL by name, CAS, CID, ChEMBL ID, formula, SMILES, similarity, or substructure |
 | 6 | `inspect_file` | `path` | — | Inspect any chemical or editable media file (`.cdxml`, `.cdx`, `.mol`, `.sdf`, `.xyz`, `.cif`, `.pdb`, `POSCAR`, `.svg`, `.png`, `.pdf`) |
 | 7 | `convert_file` | `input_path`, `output_path` | — | Convert between supported chemical, 3D, and vector/raster formats |
 | 8 | `diff_files` | `left_path`, `right_path` | — | Perform a chemistry-aware structural & stereochemical diff between two files |
@@ -80,3 +80,5 @@ Add ChiralCraft to any MCP-compatible host (JSON config):
 | 17 | `parse_quantum_output` | `path` | — | Parse ORCA `.out`, Gaussian `.log`, xTB `g98.out`/`vibspectrum`, or Molden files for SCF energy, HOMO–LUMO gap, dipole & IR modes |
 | 18 | `parse_jcamp_ir` | `path` | `compare_smiles` | Parse experimental FT-IR JCAMP-DX (`.jdx`/`.dx`, ASDF/SQZ/DIF/DUP) or CSV/DPT files, pick peaks & compute HQI/Pearson match |
 | 19 | `run_xtb_ir` | `smiles` | `method` (`"gfn2"` \| `"gfnff"`), `solvent` | Run local GFN2-xTB or GFN-FF harmonic IR (`--ohess`) and return scaled wavenumbers & intensities (km/mol) |
+| 20 | `substructure_search` | `query` | `smiles`, `library_path`, `lipinski_only`, `no_pains_only` | Offline pure-Rust SMILES/SMARTS-lite substructure search against a target SMILES and/or `.sdf`/`.smi`/`.csv` library |
+| 21 | `green_chemistry_metrics` | `reactant_smiles`, `product_smiles` | `equivalents`, `scale_mmol`, `yield_pct` | Compute Trost Atom Economy (`%AE`), Reaction Mass Efficiency (`%RME`), Sheldon E-Factor, and Process Mass Intensity (`PMI`) |

@@ -1637,24 +1637,24 @@ pub fn show_screening_window(
                 ui.checkbox(&mut state.screen_lipinski_only, "Lipinski PASS");
                 ui.checkbox(&mut state.screen_no_pains_only, "PAINS = 0");
             });
-            let mut substruct_mol: Option<ChemMolecule> = None;
+            let mut substruct_q: Option<chiralcraft_chem::SmartsQuery> = None;
             ui.horizontal(|ui| {
-                ui.label("Substructure (SMILES):");
+                ui.label("Substructure (SMILES/SMARTS):");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.screen_substruct)
-                        .desired_width(175.0)
-                        .hint_text("e.g. c1ccccc1, C(=O)O"),
+                        .desired_width(190.0)
+                        .hint_text("e.g. c1ccccc1, C(=O)[OH], [F,Cl,Br,I]"),
                 );
                 if !state.screen_substruct.is_empty() && ui.small_button("Clear").clicked() {
                     state.screen_substruct.clear();
                 }
                 let sub_q = state.screen_substruct.trim();
                 if !sub_q.is_empty() {
-                    match chiralcraft_formats::smiles_to_molecule(sub_q) {
-                        Ok(qm) if !qm.atoms.is_empty() => substruct_mol = Some(qm),
-                        _ => {
+                    match chiralcraft_chem::parse_smarts_query(sub_q) {
+                        Ok(q) => substruct_q = Some(q),
+                        Err(_) => {
                             ui.label(
-                                RichText::new("Invalid SMILES")
+                                RichText::new("Invalid query")
                                     .small()
                                     .color(Color32::from_rgb(205, 45, 45)),
                             );
@@ -1675,9 +1675,9 @@ pub fn show_screening_window(
                         && r.medchem.cns_mpo >= state.screen_min_mpo
                         && (!state.screen_lipinski_only || r.medchem.lipinski_pass)
                         && (!state.screen_no_pains_only || r.medchem.alerts.is_empty())
-                        && substruct_mol
+                        && substruct_q
                             .as_ref()
-                            .is_none_or(|qm| chiralcraft_chem::has_substructure(&r.molecule, qm))
+                            .is_none_or(|sq| chiralcraft_chem::has_smarts(&r.molecule, sq))
                 })
                 .collect();
 

@@ -271,13 +271,17 @@ pub fn show_analysis_window(
                 &chiralcraft_formats::molecule_to_inchi(m),
             );
             if !inchikey.is_empty() {
+                let hover = format!(
+                    "Offline connectivity InChIKey: {inchikey}\n(Canonical connectivity layer only — no stereo/tautomer layers; use PubChem/ChEMBL Search Ctrl+Shift+F for verified IUPAC Standard InChIKeys)"
+                );
                 ui.horizontal(|ui| {
-                    ui.label("InChIKey:");
+                    ui.label("InChIKey (offline):")
+                        .on_hover_text(&hover);
                     ui.label(RichText::new(&inchikey).monospace().small())
-                        .on_hover_text(&inchikey);
+                        .on_hover_text(&hover);
                     if ui
                         .small_button("Copy")
-                        .on_hover_text(format!("Copy InChIKey: {inchikey}"))
+                        .on_hover_text(format!("Copy offline InChIKey: {inchikey}"))
                         .clicked()
                     {
                         ui.ctx().copy_text(inchikey.clone());

@@ -36,17 +36,19 @@ Apply any stylesheet to a new document (`File › Open Style Sheets`), existing 
 - **Special Core Builders (`Structure › Insert Special Core`)**: Haworth β-D-Glucopyranose, Haworth β-D-Ribofuranose, Porphine Macrocycle, 18-Crown-6, 3D-projected Adamantane, and Norbornane.
 - **Catalytic Cycles (`Structure › Catalytic Cycle`)**: Arrange any 2+ selected molecules into a circular or elliptical catalytic cycle with curved connecting arrows, or stamp a complete 4-step Pd starter catalytic cycle.
 
-### Publication TOC Composer, TLC Plates & Data Tables
+### Publication TOC Composer, TLC Plates, Data Tables & Canvas Objects
 - **TOC Boundary Frames**: Exact journal Graphical Abstract / Table-of-Contents bounding frames (`ACS 3.25 × 1.75 in`, `Nature`, `RSC`, `Angewandte`) with live overflow detection.
 - **Smart Arrow Conditions & Serpentine Wrapping**: Stack reagent/condition captions centered above and below any reaction arrow; wrap multi-step reaction sequences into tidy serpentine rows.
 - **Interactive TLC Plate Editor**: Configure eluent label, origin baseline fraction, spot `Rf` positions, lane labels, and custom RGB spot colors — persisted losslessly in CDXML and SVG.
-- **Editable On-Canvas Tables**: Multi-row/column data tables (e.g. reaction optimization tables) editable directly in the Object Inspector and exported cleanly to SVG.
+- **Editable On-Canvas Tables & Direct Manipulation**: Click to select any non-molecule canvas object (text labels, arrows, TLC plates, brackets, frames, orbitals, shapes, tables, energy profiles, gel plates, TOC frames), nudge with arrow keys (`Shift` for coarse steps), delete with `Delete`/`Backspace` (full undo/redo), or double-click to jump straight to the Object Inspector.
+- **Session-Scoped Crash-Recovery Autosave & Non-Blocking OS Dialogs**: Dirty tabs are debounced-autosaved as atomic session-scoped `.cdxml` snapshots with one-click Restore/Dismiss recovery banners (restored tabs stay marked dirty so unsaved work is never lost), and all native OS open/save dialogs run asynchronously on background threads so the UI never freezes.
 
 ---
 
 ## 2. Real-Time Cheminformatics, Naming & Databases
 
-- **Chemistry Analysis & Properties**: Formula (Hill system), Exact Mass, Molecular Weight, Elemental Analysis (`C, H, N, O...`), Ertl tPSA, Wildman–Crippen LogP & Molar Refractivity, LogS solubility, boiling/melting point estimates, and pKa estimates.
+- **Chemistry Analysis, Canonical Offline InChIKey & Properties**: Formula (Hill system), Exact Mass, Molecular Weight, Elemental Analysis (`C, H, N, O...`), canonical connectivity-layer offline InChIKey (with 1-click copy in Studio Dock, Analysis, and CLI), Ertl tPSA, Wildman–Crippen LogP & Molar Refractivity, LogS solubility, boiling/melting point estimates, and pKa estimates.
+- **Offline SMILES & SMARTS-Lite Substructure Search (`Ctrl+Shift+S`)**: Pure-Rust subgraph isomorphism highlighting matching atoms directly on canvas and filtering screening libraries — supports aromatic fragments (`cc(O)`, `cc([OH])`), explicit hydrogen counts (`[OH]`, `[NH2]`, `[OH0]`), atom lists (`[F,Cl,Br,I]`, `[O,S;H1]`), ring filters (`[R]`, `[!R]`, `[R2]`, `[r5]`, `[r6]`), degree/connectivity (`[D3]`, `[X4]`), negation (`[!#6]`), and wildcard bonds (`~`).
 - **Live Linked Captions**: Attach `Formula`, `Molecular Weight`, `Exact Mass`, `IUPAC Name`, or `Full Summary` captions that dynamically recompute whenever you edit atoms or bonds.
 - **Chemical Structure Warnings (`Structure › Check Structure`)**: 13 configurable validation checks covering valence violations, charge mismatches, isolated fragments, overlapping atoms, ambiguous stereocenters, and linear geometry errors.
 - **Stereochemistry**: Automatic CIP `(R)`/`(S)` and `(E)`/`(Z)` perception, ring `(E)`/`(Z)` suppression, sulfoxide/oxime/allene/atropisomer handling, and MDL V3000 **Enhanced Stereochemistry** (`abs`, `or1`, `&1`).
@@ -61,7 +63,7 @@ Apply any stylesheet to a new document (`File › Open Style Sheets`), existing 
 - **MedChem & ADMET Scorecard**: Live calculation of MW, LogP, tPSA, HBD, HBA, Rotatable Bonds, Heavy Atoms, **Fsp³**, **Lipinski Rule of 5**, **Veber**, **Ghose**, **Pfizer CNS MPO (0–6)**, **QED (0–1)**, and **Synthetic Accessibility (SA, 1–10)**.
 - **PAINS & Brenk Structural Alerts**: Flags Michael acceptors, epoxides, nitroaromatics, acyl halides, rhodanines, quinones, hydrazines, aldehydes, peroxides, and other reactive/pan-assay interference motifs with live red/amber atom highlights on canvas.
 - **HRMS Isotope Envelope & Adduct Simulator**: Exact isotopic convolution across all 118 IUPAC elements (`³⁵Cl/³⁷Cl`, `⁷⁹Br/⁸¹Br`, `¹⁰B/¹¹B`, `³²S/³⁴S`, `Pd`, `Pt`, etc.), interactive resolution control (`R = 5,000–100,000`), Gaussian profile + centroid stick display, 10 ESI+/ESI− adducts, and observed `m/z` ppm error calculator.
-- **Virtual Screening Library Browser**: Load `.sdf`, `.smi`, or `.csv` libraries (or built-in demo library), filter/sort by Lipinski/MPO/QED/PAINS, and stamp hits onto the canvas.
+- **Virtual Screening Library Browser**: Load `.sdf`, `.smi`, or `.csv` libraries (or built-in demo library), filter/sort by SMILES/SMARTS-lite substructure, Lipinski, MPO, QED, and PAINS, and stamp hits onto the canvas.
 
 ---
 
@@ -114,8 +116,8 @@ Open via **`Structure › Multi-Spectroscopy Studio (FT-IR / UV–Vis / 2D NMR).
   - Full `2ⁿ` stereoisomer enumerator with `(R)`/`(S)` labels.
   - Ranked resonance contributors & interactive curved-arrow electron-pushing mechanistic stepper.
 - **Reaction Energy Profiles (`ΔG‡`) & Eyring/Boltzmann Kinetics**: Interactive free-energy diagram editor with optional competing Pathway B curves, Eyring transition-state rate constant `k` & half-life `t₁/₂` at arbitrary temperature, Boltzmann selectivity (`% ee` / `er` from `ΔΔG‡`), and lossless SVG/CDXML stamping.
-- **Stoichiometry Grid, AutoNumbering & ELN Supporting Info**:
-  - Automatic reactant/product detection, mmol/mg/equiv recalculation, and CSV export.
+- **Stoichiometry Grid, Green Chemistry Metrics, AutoNumbering & ELN Supporting Info**:
+  - Automatic reactant/product detection, mmol/mg/equiv recalculation, CSV export, and live **Green Chemistry metrics** (**Trost Atom Economy %AE**, **Reaction Mass Efficiency %RME**, **Sheldon E-Factor**, and **Process Mass Intensity PMI**).
   - Searchable **30-entry Lab Solvent & Reagent GHS Safety Handbook** (MW, density, boiling point, hazards, automatic liquid mL volume calculator).
   - One-click ACS/JOC Supporting Information experimental procedure + formatted ¹H-NMR, ¹³C-NMR, FT-IR, and HRMS characterization paragraph.
 
