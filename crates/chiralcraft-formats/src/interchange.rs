@@ -3004,7 +3004,7 @@ fn serialize_inchi_c_layer(n: usize, rank_adj: &[Vec<usize>]) -> String {
     for root in comp_roots {
         components.push(dfs_branch(root, rank_adj, &mut visited, &mut used_edges));
     }
-    components.join(";")
+    components.join(",")
 }
 
 fn format_inchi_h_layer(rank_h: &[(usize, usize)]) -> String {

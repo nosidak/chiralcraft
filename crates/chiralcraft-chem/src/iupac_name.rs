@@ -195,6 +195,10 @@ fn subst_to_smiles(name: &str) -> Option<&'static str> {
         "methoxy" => Some("OC"),
         "ethoxy" => Some("OCC"),
         "phenyl" => Some("c1ccccc1"),
+        "cyclopropyl" => Some("C1CC1"),
+        "cyclobutyl" => Some("C1CCC1"),
+        "cyclopentyl" => Some("C1CCCC1"),
+        "cyclohexyl" => Some("C1CCCCC1"),
         "acetyl" => Some("C(=O)C"),
         "formyl" => Some("C=O"),
         "carboxy" => Some("C(=O)O"),
@@ -205,9 +209,10 @@ fn subst_to_smiles(name: &str) -> Option<&'static str> {
 }
 
 const SUBST_CANDIDATES: &[&str] = &[
-    "trifluoromethyl", "tertbutyl", "isopropyl", "methoxy", "ethoxy", "hydroxy",
-    "fluoro", "chloro", "bromo", "iodo", "amino", "nitro", "cyano", "methyl", "ethyl",
-    "propyl", "butyl", "phenyl", "acetyl", "formyl", "carboxy", "oxo", "mercapto", "sulfanyl",
+    "trifluoromethyl", "cyclopentyl", "cyclopropyl", "cyclohexyl", "cyclobutyl", "tertbutyl",
+    "isopropyl", "methoxy", "ethoxy", "hydroxy", "fluoro", "chloro", "bromo", "iodo", "amino",
+    "nitro", "cyano", "methyl", "ethyl", "propyl", "butyl", "phenyl", "acetyl", "formyl",
+    "carboxy", "oxo", "mercapto", "sulfanyl",
 ];
 
 fn strip_multiplier(s: &str) -> (usize, &str) {
@@ -339,8 +344,8 @@ fn parse_systematic_iupac_to_smiles(raw: &str) -> Option<String> {
         }
     }
 
-    // 3. Cycloalkanes & substituted cycloalkane derivatives (`cyclohexanol`, `2-methylcyclopentanone`, `cyclobutane`)
-    if let Some(c_idx) = s.find("cyclo") {
+    // 3. Cycloalkanes & substituted cycloalkane derivatives (`cyclohexanol`, `2-methylcyclopentanone`, `2-cyclopropylcyclohexanol`)
+    if let Some(c_idx) = s.rfind("cyclo") {
         let prefix = &s[..c_idx];
         let rest = &s[c_idx + 5..];
         for &(root, n) in CHAIN_ROOTS {

@@ -3182,7 +3182,13 @@ impl ChiralCraftApp {
                     self.file_path_buf = p;
                 }
             }
-            native_dialogs::AsyncDialogPurpose::SaveEditablePng => {
+            native_dialogs::AsyncDialogPurpose::SaveEditablePng { tab_id } => {
+                let target_doc = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id)
+                    .map(|t| &t.doc)
+                    .unwrap_or_else(|| self.doc());
                 let target_opt = match outcome {
                     native_dialogs::DialogOutcome::Selected(p) => Some(
                         if p.to_ascii_lowercase().ends_with(".png") {
@@ -3192,7 +3198,7 @@ impl ChiralCraftApp {
                         },
                     ),
                     native_dialogs::DialogOutcome::Unavailable => {
-                        let raw = self.doc().name.trim();
+                        let raw = target_doc.name.trim();
                         let base = if raw.is_empty() { "structure" } else { raw };
                         let stem = std::path::Path::new(base)
                             .file_stem()
@@ -3211,7 +3217,7 @@ impl ChiralCraftApp {
                 if let Some(target) = target_opt {
                     let dark_ink = self.ui_theme == UiTheme::DarkSlide;
                     match save_document_any_styled(
-                        self.doc(),
+                        target_doc,
                         &target,
                         self.export_opts,
                         dark_ink,
@@ -6882,9 +6888,15 @@ impl ChiralCraftApp {
             if !self.tab().selected_mols.is_empty() {
                 let targets = self.tab().selected_mols.clone();
                 self.doc_mut().apply_scene_tx("Nudge", |scene, _| {
-                    for mi in targets {
+                    for &mi in &targets {
                         if let Some(m) = scene.molecules.get_mut(mi) {
                             for a in &mut m.atoms { a.x += nx; a.y += ny; }
+                        }
+                    }
+                    for ac in &mut scene.aromatic_circles {
+                        if ac.molecule_idx.is_some_and(|mi| targets.contains(&mi)) {
+                            ac.center_x += nx;
+                            ac.center_y += ny;
                         }
                     }
                 });
@@ -7752,9 +7764,10 @@ impl ChiralCraftApp {
                                 ui.close_menu();
                             }
                             if ui.add_enabled(has_mols, egui::Button::new("PNG (Editable)...")).clicked() {
+                                let tid = self.tab().tab_id;
                                 self.spawn_async_save(
                                     ctx,
-                                    native_dialogs::AsyncDialogPurpose::SaveEditablePng,
+                                    native_dialogs::AsyncDialogPurpose::SaveEditablePng { tab_id: tid },
                                     "Save Editable PNG",
                                     "chiralcraft.png",
                                 );
@@ -13585,6 +13598,12 @@ fn main() -> eframe::Result<()> {
                     }
                     adduct = &args[i + 1];
                     i += 2;
+                } else if let Some(val) = args[i].strip_prefix("--adduct=") {
+                    adduct = val;
+                    i += 1;
+                } else if args[i].starts_with('-') {
+                    eprintln!("Unknown option for hrms: {}\nUsage: chiralcraft hrms <FILE|SMILES> [--adduct <ADDUCT>]", args[i]);
+                    std::process::exit(2);
                 } else if target.is_none() {
                     target = Some(&args[i]);
                     i += 1;
@@ -13691,6 +13710,15 @@ fn main() -> eframe::Result<()> {
                     }
                     engine = &args[i + 1];
                     i += 2;
+                } else if let Some(val) = args[i]
+                    .strip_prefix("--engine=")
+                    .or_else(|| args[i].strip_prefix("--program="))
+                {
+                    engine = val;
+                    i += 1;
+                } else if args[i].starts_with('-') {
+                    eprintln!("Unknown option for quantum-in: {}\nUsage: chiralcraft quantum-in <FILE|SMILES> [--engine orca|gaussian|xtb]", args[i]);
+                    std::process::exit(2);
                 } else if target.is_none() {
                     target = Some(&args[i]);
                     i += 1;
@@ -16066,9 +16094,10 @@ echo "normal termination of xtb"
         // 6. SaveEditablePng fallback on DialogOutcome::Unavailable (#3)
         let png_stem = format!("cc_wave_png_{}", std::process::id());
         app.doc_mut().name = png_stem.clone();
+        let png_tid = app.tab().tab_id;
         app.spawn_async_save(
             &ctx,
-            native_dialogs::AsyncDialogPurpose::SaveEditablePng,
+            native_dialogs::AsyncDialogPurpose::SaveEditablePng { tab_id: png_tid },
             "Export Editable PNG",
             &format!("{png_stem}.png"),
         );
@@ -16130,5 +16159,30 @@ echo "normal termination of xtb"
         assert_eq!(parsed.get("matched").and_then(|v| v.as_i64()), Some(1));
         assert!(out_json.contains("Chlorobenzene"));
         let _ = fs::remove_file(&tmp_smi);
+
+        // 9. Disconnected InChI round-trip (`CC.CC`), `.xyz` Deuterium export, `:substruct` empty arg,
+        //    and Stoichiometry Grid non-double-counted yield!
+        let dimer = smiles_to_molecule("CC.CC").unwrap();
+        let dimer_inchi = molecule_to_inchi(&dimer);
+        let dimer_back = inchi_to_molecule(&dimer_inchi).expect("disconnected InChI must round-trip");
+        assert_eq!(dimer_back.atoms.len(), 4);
+        assert_eq!(dimer_back.bonds.len(), 2, "both disconnected C-C bonds must survive round-trip: {dimer_inchi}");
+
+        let mut d_mol = ChemMolecule::new();
+        d_mol.add_atom(ChemAtom::new(1, 6));
+        d_mol.add_atom(ChemAtom::new(2, 225));
+        d_mol.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        let mut d_doc = InteractiveDocument::new_saved_seed("deut", DocumentSettings::acs_document_1996());
+        d_doc.scene.molecules.push(d_mol);
+        let tmp_xyz = std::env::temp_dir().join(format!("cc_deut_{}.xyz", std::process::id()));
+        save_document_any(&d_doc, &tmp_xyz.to_string_lossy()).unwrap();
+        let xyz_txt = fs::read_to_string(&tmp_xyz).unwrap();
+        let _ = fs::remove_file(&tmp_xyz);
+        assert!(xyz_txt.contains("\nD "), "Deuterium must export as 'D' in .xyz, got:\n{xyz_txt}");
+
+        assert_eq!(
+            command_palette::parse_direct_palette_command("substruct"),
+            Some(PaletteCommandAction::FindSubstructure(String::new()))
+        );
     }
 }

@@ -42,6 +42,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.2.1" date="2026-12-19">
+      <description>
+        <p>Quality and capability release adding SMARTS-lite offline substructure search ([OH], [F,Cl,Br,I], [R]/[!R]/[r5]/[r6], open aromatic fragments), 21 MCP tools (adding substructure_search and green_chemistry_metrics), CLI screen --substruct/--lipinski/--no-pains/--json filtering, permutation-invariant canonical connectivity InChI with honest offline InChIKey labeling, session-scoped crash-recovery autosave with dirty-on-restore, fixed Stoichiometry Grid Green Chemistry yield calculation, headless SaveEditablePng fallback, and full-codebase Deuterium/Tritium, IUPAC, JCAMP, and numerical hardening (249 passing tests).</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-11">
       <description>
         <p>Feature release adding pure-Rust offline SMILES substructure search with canvas highlighting and Virtual Screening filtering, non-blocking async native OS file dialogs, crash-safe debounced autosave recovery, non-molecule canvas object selection/Delete/nudge/double-click inspect, Green Chemistry metrics (Atom Economy, RME, E-Factor) in the Stoichiometry Grid, and 1-click copyable IUPAC InChIKeys across GUI and CLI.</p>

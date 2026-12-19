@@ -3640,8 +3640,14 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
                 }
             }
             b'A' => {
-                // Check 2-letter elements starting with A (Al, Ar, As, Ag, Au, At, Ac, Am)
-                if p + 1 < bytes.len() && bytes[p + 1].is_ascii_lowercase() {
+                // Check 2-letter elements starting with A (Al, Ar, As, Ag, Au, At, Ac, Am),
+                // but treat `Ar` followed by a digit (e.g. `[Ar6]`) as `A` + `r6` (aliphatic in 6-ring).
+                let try_two = p + 1 < bytes.len()
+                    && bytes[p + 1].is_ascii_lowercase()
+                    && !(bytes[p + 1] == b'r'
+                        && p + 2 < bytes.len()
+                        && bytes[p + 2].is_ascii_digit());
+                if try_two {
                     let sym = &term[p..p + 2];
                     if let Some(el) = get_element_by_symbol(sym) {
                         p += 2;
@@ -3859,13 +3865,21 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
         };
 
         if let Some(iso) = parsed_iso {
-            prims.push(SmartsAtomPrim::Isotope(iso));
-        }
-        if let Some(mut pr) = prim {
+            let mut iso_prim = SmartsAtomPrim::Isotope(iso);
+            if negated {
+                iso_prim = SmartsAtomPrim::Not(Box::new(iso_prim));
+            }
+            prims.push(iso_prim);
+            if let Some(pr) = prim {
+                prims.push(pr);
+            }
+        } else if let Some(mut pr) = prim {
             if negated {
                 pr = SmartsAtomPrim::Not(Box::new(pr));
             }
             prims.push(pr);
+        } else if negated {
+            return Err(format!("Negation '!' cannot precede non-predicate token in '{term}'"));
         }
     }
 
@@ -4417,7 +4431,18 @@ fn smarts_prim_matches(
         SmartsAtomPrim::Charge(q) => ta.charge == *q,
         SmartsAtomPrim::HeavyDegree(d) => t_heavy_deg == *d,
         SmartsAtomPrim::TotalConnectivity(x) => t_heavy_deg + t_total_h == *x,
-        SmartsAtomPrim::Isotope(iso) => ta.isotope == *iso,
+        SmartsAtomPrim::Isotope(iso) => {
+            let eff_iso = if ta.isotope != 0 {
+                ta.isotope
+            } else if ta.z == 225 {
+                2
+            } else if ta.z == 226 {
+                3
+            } else {
+                0
+            };
+            eff_iso == *iso
+        }
         SmartsAtomPrim::Not(inner) => {
             !smarts_prim_matches(inner, ta, ti, t_arom, t_ring, t_heavy_deg, t_total_h)
         }
@@ -5815,5 +5840,121 @@ mod tests {
         assert!(parse_smarts_query("[foo]").is_err());
         assert!(parse_smarts_query("c1ccc").is_err());
         assert!(parse_smarts_query("[!").is_err());
+    }
+
+    #[test]
+    fn test_full_audit_chem_regressions() {
+        // 1. SMARTS `[Ar6]` parses as Aliphatic + 6-ring (not Argon), `[!13C]` negates isotope (not C),
+        //    and `[2H]` matches ChiralCraft Deuterium pseudoatom (z=225).
+        let mut cyc6 = ChemMolecule::new();
+        for i in 0..6u32 {
+            cyc6.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..6usize {
+            cyc6.add_bond((i + 1) as u32, i, (i + 1) % 6, 1, BondDisplay::Solid);
+        }
+        assert_eq!(
+            find_smarts_matches(&cyc6, &parse_smarts_query("[Ar6]").unwrap()),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+
+        let mut c13_c12 = ChemMolecule::new();
+        let mut c13 = ChemAtom::new(1, 6);
+        c13.isotope = 13;
+        c13_c12.add_atom(c13);
+        c13_c12.add_atom(ChemAtom::new(2, 6));
+        c13_c12.add_atom(ChemAtom::new(3, 8));
+        c13_c12.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        c13_c12.add_bond(2, 1, 2, 1, BondDisplay::Solid);
+        assert_eq!(
+            find_smarts_matches(&c13_c12, &parse_smarts_query("[!13C]").unwrap()),
+            vec![1],
+            "[!13C] must match non-13C carbon (idx 1), not oxygen (idx 2)"
+        );
+
+        let mut cd_mol = ChemMolecule::new();
+        cd_mol.add_atom(ChemAtom::new(1, 6));
+        cd_mol.add_atom(ChemAtom::new(2, 225)); // Deuterium pseudoatom
+        cd_mol.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        assert_eq!(
+            find_smarts_matches(&cd_mol, &parse_smarts_query("[2H]").unwrap()),
+            vec![1]
+        );
+
+        // 2. Forcefield C-D bond length uses H covalent radius (~1.07 Å), not unknown-metal 2.0 Å,
+        //    and measure_distance_angstrom rejects NaN coords cleanly.
+        let mut cd_3d = cd_mol.clone();
+        cd_3d.atoms[1].x = 25.0;
+        let (opt_cd, _) = optimize_geometry_3d(&cd_3d, 150);
+        let d_cd = measure_distance_angstrom(&opt_cd, 0, 1).unwrap();
+        assert!(
+            (0.95..=1.20).contains(&d_cd),
+            "Optimized C-D bond must be ~1.07 Å, got {d_cd:.3} Å"
+        );
+        let mut nan_mol = cd_mol.clone();
+        nan_mol.atoms[0].x = f64::NAN;
+        assert!(measure_distance_angstrom(&nan_mol, 0, 1).is_none());
+
+        // 3. Polymer metrics stay finite under Inf/NaN inputs
+        let poly = compute_polymer_metrics(
+            &cyc6,
+            "CC",
+            f64::INFINITY,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NAN,
+            f64::NAN,
+            CopolymerTopology::Random,
+        );
+        assert!(poly.mn.is_finite() && poly.mw.is_finite() && poly.weight_frac_a.is_finite());
+
+        // 4. Deuterated carboxylic acid R-COOD recognized by ionizable sites & IR (not misclassified as ester)
+        let mut acod = ChemMolecule::new();
+        acod.add_atom(ChemAtom::new(1, 6)); // CH3
+        acod.add_atom(ChemAtom::new(2, 6)); // C=O
+        acod.add_atom(ChemAtom::new(3, 8)); // =O
+        acod.add_atom(ChemAtom::new(4, 8)); // -O-D
+        acod.add_atom(ChemAtom::new(5, 225)); // D
+        acod.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        acod.add_bond(2, 1, 2, 2, BondDisplay::Solid);
+        acod.add_bond(3, 1, 3, 1, BondDisplay::Solid);
+        acod.add_bond(4, 3, 4, 1, BondDisplay::Solid);
+        let sites = detect_ionizable_sites(&acod);
+        assert!(sites.iter().any(|s| s.label == "Carboxylic Acid"), "R-COOD must detect Carboxylic Acid site");
+        let ir = predict_ir_spectrum(&acod);
+        assert!(
+            ir.bands.iter().any(|b| b.assignment.contains("Carboxylic Acid C=O")),
+            "R-COOD must be classified as Carboxylic Acid C=O, not Ester"
+        );
+        assert!(!ir.to_jcamp_dx("Line1\n##END=", &IrRenderParams::default(), 32).contains("##TITLE=Line1\n##END="));
+        let empty_ir = predict_ir_spectrum(&ChemMolecule::new());
+        assert!(empty_ir.report_text.contains("no diagnostic IR bands"));
+        assert!(pick_ir_peaks(&[(1000.0, f64::NAN); 8], 0.1, 5).is_empty());
+
+        // 5. Deuterated aldehyde still triggers Brenk Aldehyde alert; empty HRMS has 0 peaks; NaN R stays finite
+        let mut ald = ChemMolecule::new();
+        ald.add_atom(ChemAtom::new(1, 6));
+        ald.add_atom(ChemAtom::new(2, 6));
+        ald.add_atom(ChemAtom::new(3, 8));
+        ald.add_atom(ChemAtom::new(4, 225));
+        ald.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        ald.add_bond(2, 1, 2, 2, BondDisplay::Solid);
+        ald.add_bond(3, 1, 3, 1, BondDisplay::Solid);
+        assert!(detect_structural_alerts(&ald).iter().any(|a| a.name.contains("Aldehyde")));
+        let empty_hrms = simulate_hrms(&ChemMolecule::new(), "[M+H]+");
+        assert!(empty_hrms.peaks.is_empty() && empty_hrms.adducts.is_empty());
+        let hrms_ok = simulate_hrms(&acod, "[M+H]+");
+        let prof = hrms_ok.simulate_profile(f64::NAN, 16);
+        assert!(prof.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+
+        // 6. NMR simulate_spectrum guards zero freq_mhz; systematic IUPAC handles `2-cyclopropylcyclohexanol`
+        let mut nmr = predict_1h_nmr(&acod);
+        nmr.freq_mhz = 0.0;
+        assert!(nmr.simulate_spectrum(0.0, 12.0, 64).iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+        let dict = NameDictionary::with_builtins();
+        assert!(
+            dict.name_to_smiles("2-cyclopropylcyclohexanol").is_ok(),
+            "2-cyclopropylcyclohexanol must resolve via rfind('cyclo')"
+        );
     }
 }

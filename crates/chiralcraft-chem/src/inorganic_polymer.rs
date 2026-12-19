@@ -347,22 +347,24 @@ pub fn compute_polymer_metrics(
     }
     let repeat_formula = fp.get_formula();
     let ru_mw = fp.get_molecular_weight().max(12.0);
-    // f64::clamp propagates NaN; treat a NaN fraction as pure A
-    let fa = if mol_frac_a.is_nan() { 1.0 } else { mol_frac_a.clamp(0.01, 1.0) };
+    // Guard against NaN / Inf inputs so derived polymer metrics are always finite.
+    let fa = if mol_frac_a.is_finite() { mol_frac_a.clamp(0.01, 1.0) } else { 1.0 };
     let fb = 1.0 - fa;
+    let comon_mw = if comonomer_mw.is_finite() { comonomer_mw.max(12.0) } else { 42.08 };
     let eff_mw = match topology {
         CopolymerTopology::Homopolymer => ru_mw,
-        CopolymerTopology::Alternating => 0.5 * ru_mw + 0.5 * comonomer_mw.max(12.0),
-        CopolymerTopology::Random | CopolymerTopology::Block => fa * ru_mw + fb * comonomer_mw.max(12.0),
+        CopolymerTopology::Alternating => 0.5 * ru_mw + 0.5 * comon_mw,
+        CopolymerTopology::Random | CopolymerTopology::Block => fa * ru_mw + fb * comon_mw,
     };
     let w_a = match topology {
         CopolymerTopology::Homopolymer => 1.0,
-        CopolymerTopology::Alternating => ru_mw / (ru_mw + comonomer_mw.max(12.0)),
+        CopolymerTopology::Alternating => ru_mw / (ru_mw + comon_mw),
         CopolymerTopology::Random | CopolymerTopology::Block => (fa * ru_mw) / eff_mw.max(1e-6),
     };
-    let dp_c = dp.max(1.0);
-    let pdi_c = pdi.max(1.0);
-    let mn = dp_c * eff_mw + end_group_mw.max(0.0);
+    let dp_c = if dp.is_finite() { dp.clamp(1.0, 1e9) } else { 1.0 };
+    let pdi_c = if pdi.is_finite() { pdi.clamp(1.0, 100.0) } else { 1.0 };
+    let eg_mw = if end_group_mw.is_finite() { end_group_mw.clamp(0.0, 1e9) } else { 0.0 };
+    let mn = dp_c * eff_mw + eg_mw;
     let mw = mn * pdi_c;
 
     let clean_smi = if repeat_smiles.trim().is_empty() { "CC" } else { repeat_smiles.trim() };
@@ -377,7 +379,7 @@ pub fn compute_polymer_metrics(
         repeat_formula,
         repeat_mw: ru_mw,
         effective_unit_mw: eff_mw,
-        end_group_mw: end_group_mw.max(0.0),
+        end_group_mw: eg_mw,
         dp: dp_c,
         mn,
         mw,

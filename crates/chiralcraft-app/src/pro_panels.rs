@@ -421,9 +421,14 @@ pub fn show_stoichiometry_window(
 ) -> ProPanelAction {
     let mut act = ProPanelAction::None;
     let yield_id = egui::Id::new("chiralcraft_stoich_green_yield_pct");
-    let mut yield_pct = ctx
-        .data_mut(|d| d.get_temp::<f64>(yield_id))
-        .unwrap_or(85.0);
+    let mut yield_pct = rows
+        .iter()
+        .find(|r| r.role == "Product")
+        .map(|r| r.yield_pct)
+        .unwrap_or_else(|| {
+            ctx.data_mut(|d| d.get_temp::<f64>(yield_id))
+                .unwrap_or(85.0)
+        });
     egui::Window::new("Stoichiometry Grid")
         .open(open)
         .default_width(590.0)
@@ -449,13 +454,31 @@ pub fn show_stoichiometry_window(
                     .changed()
                 {
                     ctx.data_mut(|d| d.insert_temp(yield_id, yield_pct));
+                    for r in rows.iter_mut() {
+                        if r.role == "Product" {
+                            r.yield_pct = yield_pct;
+                            r.recalculate(*base_mmol);
+                        }
+                    }
                 }
                 if ui.button("Refresh from Canvas").clicked() {
                     act = ProPanelAction::RefreshStoichiometry;
                 }
             });
             if !rows.is_empty() {
-                let gc = chiralcraft_doc::compute_green_chem_metrics(rows, yield_pct);
+                // Pass theoretical (100%-yield) product mass into `compute_green_chem_metrics`
+                // so `yield_pct` is applied exactly once (never double-scaled with `r.mass_mg`).
+                let theo_rows: Vec<StoichiometryRow> = rows
+                    .iter()
+                    .map(|r| {
+                        let mut copy = r.clone();
+                        if copy.role == "Product" {
+                            copy.mass_mg = (*base_mmol).max(0.0) * copy.equivalents.max(0.0) * copy.mw.max(0.0);
+                        }
+                        copy
+                    })
+                    .collect();
+                let gc = chiralcraft_doc::compute_green_chem_metrics(&theo_rows, yield_pct);
                 let green = Color32::from_rgb(20, 145, 70);
                 let amber = Color32::from_rgb(195, 120, 15);
                 let muted = ui.visuals().weak_text_color();

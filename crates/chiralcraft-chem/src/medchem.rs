@@ -147,9 +147,9 @@ pub fn detect_structural_alerts(mol: &ChemMolecule) -> Vec<StructuralAlert> {
                         atom_indices: vec![i, o_idx, hal_idx],
                     });
                 } else {
-                    let heavy_deg = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
+                    let heavy_deg = adj[i].iter().filter(|&&(nb, _)| is_heavy_atom(mol.atoms[nb].z)).count();
                     let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0);
-                    let exp_h = adj[i].iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
+                    let exp_h = adj[i].iter().filter(|&&(nb, _)| is_h_atom(mol.atoms[nb].z)).count();
                     let has_single_hetero = adj[i]
                         .iter()
                         .any(|&(nb, ord)| nb != o_idx && ord == 1 && matches!(mol.atoms[nb].z, 7 | 8 | 16));
@@ -722,7 +722,11 @@ impl HrmsSimulation {
         let min_mz = self.peaks.iter().map(|p| p.mz).fold(f64::INFINITY, f64::min) - 0.6;
         let max_mz = self.peaks.iter().map(|p| p.mz).fold(f64::NEG_INFINITY, f64::max) + 0.6;
         let span = (max_mz - min_mz).max(1.0);
-        let r = resolving_power.clamp(1_000.0, 250_000.0);
+        let r = if resolving_power.is_finite() {
+            resolving_power.clamp(1_000.0, 250_000.0)
+        } else {
+            30_000.0
+        };
         let mut out = Vec::with_capacity(samples);
         for k in 0..samples {
             let x = min_mz + span * (k as f64) / ((samples - 1) as f64);
@@ -819,6 +823,16 @@ fn convolve_isotopes(dist: Vec<(f64, f64)>, elem_iso: &[(f64, f64)], count: usiz
 /// Simulates the exact HRMS isotopic distribution for `mol` under the chosen adduct name (e.g. `"[M+H]+"`).
 pub fn simulate_hrms(mol: &ChemMolecule, adduct_name: &str) -> HrmsSimulation {
     const ELECTRON_MASS: f64 = 0.000548579909;
+    if mol.atoms.is_empty() {
+        return HrmsSimulation {
+            formula: String::new(),
+            neutral_exact_mass: 0.0,
+            selected_adduct: adduct_name.to_string(),
+            charge: 1,
+            peaks: Vec::new(),
+            adducts: Vec::new(),
+        };
+    }
     let rep = compute_analysis_report(mol);
     let val = CcVal::compute(mol);
     let mut elem_counts: BTreeMap<i32, usize> = BTreeMap::new();

@@ -527,7 +527,11 @@ pub fn save_document_any_styled(
         let mut out = format!("{}\n{}\n", mol.atoms.len(), doc.name.replace(['\r', '\n'], " "));
         let pt_per_ang = (doc.settings.bond_length_pt / 1.54).max(1e-6);
         for a in &mol.atoms {
-            let sym = chiralcraft_chem::get_element(a.z).map(|e| e.symbol).unwrap_or("C");
+            let sym = match a.z {
+                225 => "D",
+                226 => "T",
+                z => chiralcraft_chem::get_element(z).map(|e| e.symbol).unwrap_or("C"),
+            };
             out.push_str(&format!(
                 "{sym:<2} {:12.6} {:12.6} {:12.6}\n",
                 a.x / pt_per_ang,

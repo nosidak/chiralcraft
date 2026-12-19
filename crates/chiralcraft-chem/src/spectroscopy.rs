@@ -296,7 +296,11 @@ impl IrPrediction {
             IrSpectrumSource::RuleBased => "neat".to_string(),
             other => format!("calc, {}", other.label()),
         };
-        format!("IR ({src_tag}, cm⁻¹): νmax {}.", summary.join(", "))
+        if summary.is_empty() {
+            format!("IR ({src_tag}, cm⁻¹): no diagnostic IR bands.")
+        } else {
+            format!("IR ({src_tag}, cm⁻¹): νmax {}.", summary.join(", "))
+        }
     }
 
     /// Exports the broadened spectrum curve as a 2-column CSV (`wavenumber_cm1,value`).
@@ -321,8 +325,9 @@ impl IrPrediction {
             IrYAxis::TransmittancePct => "TRANSMITTANCE",
             IrYAxis::Absorbance => "ABSORBANCE",
         };
+        let safe_title = title.replace(['\r', '\n'], " ");
         let mut out = format!(
-            "##TITLE={title}\n##JCAMP-DX=5.00\n##DATA TYPE=INFRARED SPECTRUM\n##ORIGIN=ChiralCraft ({})\n##XUNITS=1/CM\n##YUNITS={yunits}\n##FIRSTX={first_x:.4}\n##LASTX={last_x:.4}\n##XFACTOR=1.0\n##YFACTOR=1.0\n##NPOINTS={}\n##XYDATA=(X++(Y..Y))\n",
+            "##TITLE={safe_title}\n##JCAMP-DX=5.00\n##DATA TYPE=INFRARED SPECTRUM\n##ORIGIN=ChiralCraft ({})\n##XUNITS=1/CM\n##YUNITS={yunits}\n##FIRSTX={first_x:.4}\n##LASTX={last_x:.4}\n##XFACTOR=1.0\n##YFACTOR=1.0\n##NPOINTS={}\n##XYDATA=(X++(Y..Y))\n",
             self.source.label(),
             curve.len()
         );
@@ -398,7 +403,14 @@ pub fn pick_ir_peaks(curve_wn_abs: &[(f64, f64)], min_prominence: f64, max_peaks
     if curve_wn_abs.len() < 5 || max_peaks == 0 {
         return Vec::new();
     }
-    let mut pts = curve_wn_abs.to_vec();
+    let mut pts: Vec<(f64, f64)> = curve_wn_abs
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if pts.len() < 5 {
+        return Vec::new();
+    }
     pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let max_y = pts.iter().map(|p| p.1).fold(0.0_f64, f64::max);
     if max_y <= 1e-9 {
@@ -605,7 +617,7 @@ pub fn predict_ir_spectrum(mol: &ChemMolecule) -> IrPrediction {
 
     let tot_h_of = |idx: usize| -> u8 {
         let imp_h = val.implicit_h_counts.get(idx).copied().unwrap_or(0);
-        let exp_h = adj[idx].iter().filter(|&&(k, _)| mol.atoms[k].z == 1).count() as u8;
+        let exp_h = adj[idx].iter().filter(|&&(k, _)| matches!(mol.atoms[k].z, 1 | 225 | 226)).count() as u8;
         imp_h.saturating_add(exp_h)
     };
 
@@ -772,7 +784,11 @@ pub fn predict_ir_spectrum(mol: &ChemMolecule) -> IrPrediction {
                     k != o_idx
                         && mol.atoms[k].z == 8
                         && o == 1
-                        && adj[k].iter().filter(|&&(m, _)| mol.atoms[m].z > 1).count() >= 2
+                        && adj[k]
+                            .iter()
+                            .filter(|&&(m, _)| mol.atoms[m].z > 0 && !matches!(mol.atoms[m].z, 1 | 225 | 226))
+                            .count()
+                            >= 2
                 });
                 let conj = adj[i].iter().any(|&(k, _)| {
                     k != o_idx && (arom.is_atom_aromatic(k) || adj[k].iter().any(|&(_, o2)| o2 == 2))
@@ -949,7 +965,7 @@ pub fn predict_ir_spectrum(mol: &ChemMolecule) -> IrPrediction {
             .filter(|&a| {
                 adj[a]
                     .iter()
-                    .any(|&(nb, _)| mol.atoms[nb].z != 1 && !arom.is_atom_aromatic(nb))
+                    .any(|&(nb, _)| !matches!(mol.atoms[nb].z, 1 | 225 | 226) && !arom.is_atom_aromatic(nb))
             })
             .collect();
         if arom_atoms.len() == 6 && sub_positions.len() == 1 {

@@ -310,9 +310,13 @@ fn decode_asdf_line(line: &str) -> Option<(f64, Vec<f64>, bool)> {
         _ => return None,
     };
 
+    const MAX_LINE_POINTS: usize = 65_536;
     let mut ys: Vec<f64> = Vec::new();
     let mut last_dif: Option<f64> = None;
     for &tok in &tokens[1..] {
+        if ys.len() >= MAX_LINE_POINTS {
+            break;
+        }
         match tok {
             AsdfToken::Abs(v) => {
                 ys.push(v);
@@ -324,7 +328,8 @@ fn decode_asdf_line(line: &str) -> Option<(f64, Vec<f64>, bool)> {
                 last_dif = Some(d);
             }
             AsdfToken::Dup(count) => {
-                let repeats = count.saturating_sub(1).min(4096);
+                let remaining = MAX_LINE_POINTS.saturating_sub(ys.len());
+                let repeats = count.saturating_sub(1).min(4096).min(remaining);
                 if let Some(d) = last_dif {
                     for _ in 0..repeats {
                         let prev = ys.last().copied().unwrap_or(0.0);

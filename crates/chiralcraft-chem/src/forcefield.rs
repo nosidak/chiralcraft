@@ -316,7 +316,7 @@ pub struct ForceFieldReport {
 
 fn cov_rad(z: i32) -> f64 {
     match z {
-        1 => 0.31,
+        1 | 225 | 226 => 0.31,
         5 => 0.84,
         6 => 0.76,
         7 => 0.71,
@@ -354,7 +354,8 @@ pub fn measure_distance_angstrom(mol: &ChemMolecule, i: usize, j: usize) -> Opti
     let dx = (b.x - a.x) / PT_PER_ANG;
     let dy = (b.y - a.y) / PT_PER_ANG;
     let dz = (b.z_coord - a.z_coord) / PT_PER_ANG;
-    Some((dx * dx + dy * dy + dz * dz).sqrt())
+    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    d.is_finite().then_some(d)
 }
 
 pub fn measure_angle_deg(mol: &ChemMolecule, i: usize, j: usize, k: usize) -> Option<f64> {
@@ -475,13 +476,14 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
     let cx = mol.atoms.iter().map(|a| a.x).sum::<f64>() / nf;
     let cy = mol.atoms.iter().map(|a| a.y).sum::<f64>() / nf;
     let cz = mol.atoms.iter().map(|a| a.z_coord).sum::<f64>() / nf;
-    let heavy_count = mol.atoms.iter().filter(|a| a.z > 1).count();
+    let is_h_iso = |z: i32| matches!(z, 1 | 225 | 226);
+    let heavy_count = mol.atoms.iter().filter(|a| a.z > 0 && !is_h_iso(a.z)).count();
     let is_flat = if heavy_count > 0 {
-        let heavy_cz = mol.atoms.iter().filter(|a| a.z > 1).map(|a| a.z_coord).sum::<f64>()
+        let heavy_cz = mol.atoms.iter().filter(|a| a.z > 0 && !is_h_iso(a.z)).map(|a| a.z_coord).sum::<f64>()
             / (heavy_count as f64);
         mol.atoms
             .iter()
-            .filter(|a| a.z > 1)
+            .filter(|a| a.z > 0 && !is_h_iso(a.z))
             .all(|a| (a.z_coord - heavy_cz).abs() < 1e-3)
     } else {
         mol.atoms.iter().all(|a| (a.z_coord - cz).abs() < 1e-3)
@@ -489,7 +491,7 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
     let mut heavy_dz = vec![0.0_f64; n];
     if is_flat {
         for (i, a) in mol.atoms.iter().enumerate() {
-            if (heavy_count == 0 || a.z > 1)
+            if (heavy_count == 0 || (a.z > 0 && !is_h_iso(a.z)))
                 && !arom.is_atom_aromatic(i)
                 && !adj[i].iter().any(|&(_, o)| matches!(o, 2 | 3 | 4 | 6))
             {
@@ -504,7 +506,7 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
         .map(|(i, a)| {
             let dz = if heavy_dz[i] != 0.0 {
                 heavy_dz[i]
-            } else if is_flat && a.z == 1 {
+            } else if is_flat && is_h_iso(a.z) {
                 adj[i]
                     .iter()
                     .find_map(|&(nb, _)| (heavy_dz[nb] != 0.0).then_some(heavy_dz[nb]))
@@ -600,7 +602,7 @@ pub fn optimize_geometry_3d(mol: &ChemMolecule, max_iters: usize) -> (ChemMolecu
                 let dy = p[j][1] - p[i][1];
                 let dz = p[j][2] - p[i][2];
                 let r = (dx * dx + dy * dy + dz * dz).sqrt().max(0.25);
-                let r_min = match (mol.atoms[i].z == 1, mol.atoms[j].z == 1) {
+                let r_min = match (is_h_iso(mol.atoms[i].z), is_h_iso(mol.atoms[j].z)) {
                     (true, true) => 1.55,
                     (true, false) | (false, true) => 1.85,
                     (false, false) => 2.45,

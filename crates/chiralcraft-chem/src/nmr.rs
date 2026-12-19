@@ -36,6 +36,13 @@ impl NmrPrediction {
         let mut pts = Vec::with_capacity(n);
         let mut max_i = 1e-6_f64;
 
+        let freq = if self.freq_mhz.is_finite() && self.freq_mhz > 0.0 {
+            self.freq_mhz
+        } else if self.nucleus == "1H" {
+            400.0
+        } else {
+            100.0
+        };
         for k in 0..n {
             let ppm = min_ppm + (max_ppm - min_ppm) * (k as f64) / ((n - 1) as f64);
             let mut y = 0.0;
@@ -43,7 +50,7 @@ impl NmrPrediction {
                 let weight = (pk.protons.max(1) as f64).min(9.0);
                 // Render multiplet sub-lines for 1H-NMR
                 let sublines: Vec<(f64, f64)> = if self.nucleus == "1H" && !pk.j_hz.is_empty() {
-                    let dj = pk.j_hz[0] / self.freq_mhz;
+                    let dj = pk.j_hz[0] / freq;
                     match pk.multiplicity.as_str() {
                         m if binomial_lines(m).is_some() => {
                             let lines = binomial_lines(m).unwrap_or(1);
@@ -58,7 +65,7 @@ impl NmrPrediction {
                                 .collect()
                         }
                         "dd" => {
-                            let dj2 = pk.j_hz.get(1).copied().unwrap_or(2.2) / self.freq_mhz;
+                            let dj2 = pk.j_hz.get(1).copied().unwrap_or(2.2) / freq;
                             vec![
                                 (-0.5 * dj - 0.5 * dj2, 0.25),
                                 (-0.5 * dj + 0.5 * dj2, 0.25),
@@ -354,8 +361,8 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
                 for (j, aj) in mol.atoms.iter().enumerate() {
                     if arom.is_atom_aromatic(j) && aj.z == 7 {
                         let j_nbrs = mol.neighbors(j);
-                        let j_heavy_deg = j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z > 1).count();
-                        let j_h = val.implicit_h(j) as usize + j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z == 1).count();
+                        let j_heavy_deg = j_nbrs.iter().filter(|&&(nb, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
+                        let j_h = val.implicit_h(j) as usize + j_nbrs.iter().filter(|&&(nb, _)| matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
                         if j_heavy_deg == 2 && j_h == 0 {
                             match same_arom_ring_distance(&arom_rings, i, j) {
                                 Some(1) => s += 1.32,
@@ -552,7 +559,7 @@ pub fn predict_1h_nmr(mol: &ChemMolecule) -> NmrPrediction {
         .map(|u| {
             mol.neighbors(u)
                 .into_iter()
-                .filter(|&(nb, _)| mol.atoms[nb].z > 1)
+                .filter(|&(nb, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226))
                 .map(|(nb, bi)| {
                     let ord = if arom.is_bond_aromatic(bi) {
                         6

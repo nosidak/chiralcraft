@@ -55,11 +55,11 @@ pub fn detect_ionizable_sites(mol: &ChemMolecule) -> Vec<IonizableSite> {
         let z = a.z;
         let heavy_nbrs: Vec<(usize, i32)> = adj[i]
             .iter()
-            .filter(|&&(nb, _, _)| mol.atoms[nb].z > 1)
+            .filter(|&&(nb, _, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226))
             .map(|&(nb, _, o)| (nb, o))
             .collect();
         let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize;
-        let exp_h = adj[i].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z == 1).count();
+        let exp_h = adj[i].iter().filter(|&&(nb, _, _)| matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
         let total_h = imp_h + exp_h;
 
         if z == 8 && heavy_nbrs.len() == 1 && heavy_nbrs[0].1 == 1 {
@@ -173,7 +173,7 @@ pub fn compute_microspecies_at_ph(mol: &ChemMolecule, ph: f64) -> MicrospeciesRe
             }) {
                 for &(k, _, _) in &adj[gc] {
                     if k != s.atom_idx && mol.atoms[k].z == 7 && mol.atoms[k].charge > 0 {
-                        let k_heavy_deg = adj[k].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
+                        let k_heavy_deg = adj[k].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
                         if k_heavy_deg <= 3 {
                             extra_guanidine_ns.insert(k);
                         }
@@ -212,7 +212,7 @@ pub fn compute_microspecies_at_ph(mol: &ChemMolecule, ph: f64) -> MicrospeciesRe
                     if to_remove == 0 {
                         break;
                     }
-                    if mol.atoms[nb].z == 1 && adj[nb].len() == 1 && atoms_to_remove.insert(nb) {
+                    if matches!(mol.atoms[nb].z, 1 | 225 | 226) && adj[nb].len() == 1 && atoms_to_remove.insert(nb) {
                         to_remove -= 1;
                     }
                 }
@@ -335,12 +335,12 @@ pub fn enumerate_tautomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String,
             if ox != 2 || !matches!(mol.atoms[x].z, 6 | 7 | 8 | 16) {
                 continue;
             }
-            let x_heavy_deg = adj[x].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
+            let x_heavy_deg = adj[x].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
             for &(z, bz, oz) in &adj[y] {
                 if z == x || oz != 1 || !matches!(mol.atoms[z].z, 6 | 7 | 8 | 16) {
                     continue;
                 }
-                let z_heavy_deg = adj[z].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 1).count();
+                let z_heavy_deg = adj[z].iter().filter(|&&(nb, _, _)| mol.atoms[nb].z > 0 && !matches!(mol.atoms[nb].z, 1 | 225 | 226)).count();
                 // Skip degenerate identity swaps (e.g. carboxylic acids, symmetric amidines)
                 if mol.atoms[x].z == mol.atoms[z].z && x_heavy_deg == 1 && z_heavy_deg == 1 {
                     continue;
@@ -349,7 +349,7 @@ pub fn enumerate_tautomers(mol: &ChemMolecule, max_count: usize) -> Vec<(String,
                 let exp_h_bond = if zh == 0 {
                     adj[z]
                         .iter()
-                        .find(|&&(nb, _, o)| o == 1 && mol.atoms[nb].z == 1 && adj[nb].len() == 1)
+                        .find(|&&(nb, _, o)| o == 1 && matches!(mol.atoms[nb].z, 1 | 225 | 226) && adj[nb].len() == 1)
                         .map(|&(nb, bi, _)| (nb, bi))
                 } else {
                     None
@@ -960,12 +960,14 @@ pub fn apply_electron_push_arrow(
                 k != bi && (2..=4).contains(&b.order) && (b.begin_atom == to_atom || b.end_atom == to_atom)
             }).map(|(k, b)| (k, if b.begin_atom == to_atom { b.end_atom } else { b.begin_atom }));
             if let Some((pi_idx, sink)) = adj_pi {
-                out.bonds[pi_idx].order -= 1;
-                out.atoms[sink].charge -= 1;
-                return Ok((
-                    out,
-                    format!("Conjugated push: lone pair #{} → π(#{}-#{}) → atom #{}⁻", from_atom + 1, from_atom + 1, to_atom + 1, sink + 1),
-                ));
+                if sink < n {
+                    out.bonds[pi_idx].order -= 1;
+                    out.atoms[sink].charge -= 1;
+                    return Ok((
+                        out,
+                        format!("Conjugated push: lone pair #{} → π(#{}-#{}) → atom #{}⁻", from_atom + 1, from_atom + 1, to_atom + 1, sink + 1),
+                    ));
+                }
             }
             out.atoms[to_atom].charge -= 1;
             return Ok((
@@ -984,12 +986,14 @@ pub fn apply_electron_push_arrow(
         k + 1 < out.bonds.len() && (2..=4).contains(&b.order) && (b.begin_atom == to_atom || b.end_atom == to_atom)
     }).map(|(k, b)| (k, if b.begin_atom == to_atom { b.end_atom } else { b.begin_atom }));
     if let Some((pi_idx, sink)) = adj_pi {
-        out.bonds[pi_idx].order -= 1;
-        out.atoms[sink].charge -= 1;
-        return Ok((
-            out,
-            format!("Nucleophilic addition: #{} attacked #{}, π-electrons shifted to #{}⁻", from_atom + 1, to_atom + 1, sink + 1),
-        ));
+        if sink < n {
+            out.bonds[pi_idx].order -= 1;
+            out.atoms[sink].charge -= 1;
+            return Ok((
+                out,
+                format!("Nucleophilic addition: #{} attacked #{}, π-electrons shifted to #{}⁻", from_atom + 1, to_atom + 1, sink + 1),
+            ));
+        }
     }
     out.atoms[to_atom].charge -= 1;
     Ok((

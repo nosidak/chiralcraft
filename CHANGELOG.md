@@ -2,6 +2,20 @@
 
 All notable changes to **ChiralCraft** are documented in this file.
 
+## [1.2.1] - 2026-12-19
+
+### Added
+- **SMARTS-Lite Pure-Rust Substructure Engine**: Upgraded offline substructure search across Canvas (`Ctrl+Shift+S`), Virtual Screening, CLI `screen`, and MCP with SMARTS-lite primitives — `[OH]`/`[NH2]`/`[OH0]` hydrogen counts, `[F,Cl,Br,I]`/`[O,S;H1]` atom lists & logic, `[R]`/`[!R]`/`[R0]`/`[R2]`/`[r5]`/`[r6]` ring queries, `[D3]`/`[X4]` connectivity, `[!#6]` negation, `~` wildcard bonds, open aromatic fragments (`cc(O)`, `cc([OH])`), and Kekulé SMILES convenience (`C1=CC=CC=C1`).
+- **MCP Server Parity (21 Tools)**: Added `substructure_search` (SMILES and/or `.sdf`/`.smi`/`.csv` libraries with `lipinski_only` & `no_pains_only`) and `green_chemistry_metrics` (`%AE`, `%RME`, Sheldon E-Factor, PMI) to `chiralcraft --mcp`, plus offline InChIKey output in `analyze_smiles`.
+- **CLI `screen` Filtering & JSON Export**: Extended `chiralcraft screen <LIB.smi|csv|sdf>` with `--substruct <SMARTS>`, `--lipinski`, `--no-pains`, and `--json`, and added `--flag=val` + unknown-flag validation to `hrms` and `quantum-in`.
+
+### Fixed
+- **Canonical Connectivity InChI & Honest Offline InChIKey Labeling**: Rewrote `molecule_to_inchi` with Weisfeiler–Lehman + individualization-refinement canonical numbering (strictly invariant to SMILES atom ordering), IUPAC-style branched `/c` and compressed `/h` layers, lossless disconnected-fragment `,` round-tripping, and clear `InChIKey (offline)` labels + tooltips pointing to PubChem/ChEMBL for verified stereo/tautomer InChIKeys.
+- **Crash-Recovery Autosave Isolation & Dirty-on-Restore**: Scoped autosave snapshots per session (`s{pid}_{ts}_{seq}_tab_{id}.cdxml`) so restarted sessions never overwrite or delete prior crashed snapshots, marked restored tabs dirty (with immediate new-session snapshot protection), and scoped Restore/Dismiss cleanup strictly to banner paths.
+- **Stoichiometry Grid Green Chemistry Yield Accuracy**: Synchronized the top `Yield:` control with Product table rows and passed theoretical 100%-yield product mass into `compute_green_chem_metrics`, eliminating double-counted yields in RME and E-Factor.
+- **Headless/Minimal Linux `SaveEditablePng` Fallback & Tab Targeting**: Routed `DialogOutcome::Unavailable` to `fallback_export_path` (matching `SaveText`) and bound async PNG export to its originating `tab_id`.
+- **Full-Codebase Chemistry, Isotope & UI Hardening**: Fixed Deuterium/Tritium (`z = 225/226`) handling across 3D UFF-lite (`cov_rad = 0.31 Å`), ionizable sites (`R-COOD`), Brenk aldehyde alerts (`R-CD=O`), FT-IR (`R-COOD` carbonyl classification), NMR heavy neighbors, SMARTS `[2H]`/`[3H]`, and `.xyz` export (`D`/`T`); fixed SMARTS `[Ar6]` & `[!13C]`, systematic IUPAC `rfind("cyclo")` + cycloalkyl substituents (`2-cyclopropylcyclohexanol`), arrow-key nudge shifting `aromatic_circles`, `:substruct` empty-arg palette command, JCAMP-DX title newline sanitization & multi-DUP line cap, empty-molecule HRMS, and `NaN`/`Inf` guards across polymer, HRMS, NMR, forcefield, and IR peak picking.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

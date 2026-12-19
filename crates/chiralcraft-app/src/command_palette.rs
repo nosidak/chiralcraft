@@ -152,7 +152,7 @@ pub fn parse_direct_palette_command(input: &str) -> Option<PaletteCommandAction>
             .filter(|v| v.is_finite() && (1.0..=10_000.0).contains(v))
             .map(PaletteCommandAction::ScalePct),
         "smiles" | "smi" if !arg.is_empty() => Some(PaletteCommandAction::InsertSmiles(arg.to_string())),
-        "substruct" | "sub" if !arg.is_empty() => Some(PaletteCommandAction::FindSubstructure(arg.to_string())),
+        "substruct" | "sub" => Some(PaletteCommandAction::FindSubstructure(arg.to_string())),
         "name" | "iupac" if !arg.is_empty() => Some(PaletteCommandAction::InsertName(arg.to_string())),
         "style" | "stylesheet" if !arg.is_empty() => Some(PaletteCommandAction::ApplyStyle(arg.to_string())),
         "theme" => match arg.to_ascii_lowercase().as_str() {

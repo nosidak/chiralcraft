@@ -20,7 +20,7 @@ pub enum AsyncDialogPurpose {
     OpenFile,
     InsertFile,
     SaveAs,
-    SaveEditablePng,
+    SaveEditablePng { tab_id: u64 },
     ApplyStylesheet,
     OpenJcampNmr,
     OpenJcampIr,
