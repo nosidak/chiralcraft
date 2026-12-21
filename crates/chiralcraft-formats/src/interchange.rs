@@ -2891,10 +2891,16 @@ fn canonical_heavy_order(
         else {
             return;
         };
+        let mut tried_twins: Vec<(&[usize], usize)> = Vec::new();
         for &pick in members {
             if st.budget == 0 {
                 break;
             }
+            let twin_key = (adj[pick].as_slice(), h_counts[pick]);
+            if tried_twins.contains(&twin_key) {
+                continue;
+            }
+            tried_twins.push(twin_key);
             let mut next_colors = colors.to_vec();
             for (u, c) in next_colors.iter_mut().enumerate() {
                 if *c > target_cls || (*c == target_cls && u != pick) {
@@ -3052,122 +3058,262 @@ fn format_inchi_h_layer(rank_h: &[(usize, usize)]) -> String {
 /// groups or stereo (`/b`, `/t`, `/m`, `/s`) layers.
 pub fn molecule_to_inchi(mol: &ChemMolecule) -> String {
     let val = CcVal::compute(mol);
-    // Isotope-neutral Hill formula for the InChI main layer: fold D/T into H and ignore isotope labels.
-    let mut elem_counts: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    for (i, atom) in mol.atoms.iter().enumerate() {
-        let sym = match atom.z {
-            1 | 225 | 226 => Some("H"),
-            z if (2..=118).contains(&z) => get_element(z).map(|e| e.symbol),
-            _ => None,
-        };
-        if let Some(s) = sym {
-            *elem_counts.entry(s).or_insert(0) += 1;
-        }
-        let imp_h = val.implicit_h_counts.get(i).copied().unwrap_or(0) as usize;
-        if imp_h > 0 {
-            *elem_counts.entry("H").or_insert(0) += imp_h;
-        }
-    }
-    let mut formula = String::new();
-    let has_c = elem_counts.contains_key("C");
-    let push_elem = |out: &mut String, sym: &str, cnt: usize| {
-        out.push_str(sym);
-        if cnt > 1 {
-            out.push_str(&cnt.to_string());
-        }
-    };
-    if let Some(&c_cnt) = elem_counts.get("C") {
-        push_elem(&mut formula, "C", c_cnt);
-    }
-    if has_c {
-        if let Some(&h_cnt) = elem_counts.get("H") {
-            push_elem(&mut formula, "H", h_cnt);
-        }
-    }
-    for (&sym, &cnt) in &elem_counts {
-        if sym == "C" || (has_c && sym == "H") {
-            continue;
-        }
-        push_elem(&mut formula, sym, cnt);
-    }
-    // Collect heavy atoms (exclude H/D/T) and build dense heavy-atom adjacency + H counts.
-    let heavy: Vec<usize> = (0..mol.atoms.len())
-        .filter(|&i| {
-            let z = mol.atoms[i].z;
-            z > 1 && z != 225 && z != 226
-        })
-        .collect();
-    let mut atom_to_heavy = vec![usize::MAX; mol.atoms.len()];
-    for (hi, &ai) in heavy.iter().enumerate() {
-        atom_to_heavy[ai] = hi;
-    }
-    let nh = heavy.len();
-    let mut heavy_adj: Vec<Vec<usize>> = vec![Vec::new(); nh];
+    let n = mol.atoms.len();
+    let is_real_atom = |z: i32| (1..=118).contains(&z) || z == 225 || z == 226;
+
+    // Build adjacency over real chemical atoms (excluding pseudoatoms z > 118 except D/T).
+    let mut full_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for b in &mol.bonds {
-        if b.begin_atom < mol.atoms.len() && b.end_atom < mol.atoms.len() {
-            let hu = atom_to_heavy[b.begin_atom];
-            let hv = atom_to_heavy[b.end_atom];
-            if hu != usize::MAX && hv != usize::MAX && hu != hv {
-                heavy_adj[hu].push(hv);
-                heavy_adj[hv].push(hu);
-            }
+        if b.begin_atom < n
+            && b.end_atom < n
+            && b.begin_atom != b.end_atom
+            && is_real_atom(mol.atoms[b.begin_atom].z)
+            && is_real_atom(mol.atoms[b.end_atom].z)
+        {
+            full_adj[b.begin_atom].push(b.end_atom);
+            full_adj[b.end_atom].push(b.begin_atom);
         }
     }
-    for nbrs in &mut heavy_adj {
+    for nbrs in &mut full_adj {
         nbrs.sort_unstable();
         nbrs.dedup();
     }
-    let heavy_h: Vec<usize> = heavy
+
+    // Split into connected components of real atoms.
+    #[derive(Clone, PartialEq, Eq)]
+    struct InchiComponent {
+        has_c: bool,
+        formula: String,
+        c_layer: String,
+        h_layer: String,
+        net_q: i32,
+    }
+
+    let mut visited = vec![false; n];
+    let mut atom_to_heavy = vec![usize::MAX; n];
+    let mut components: Vec<InchiComponent> = Vec::new();
+
+    for start in 0..n {
+        if visited[start] || !is_real_atom(mol.atoms[start].z) {
+            continue;
+        }
+        let mut comp_atoms = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(u) = stack.pop() {
+            comp_atoms.push(u);
+            for &v in &full_adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+
+        // Isotope-neutral Hill formula for this component: fold D/T into H and ignore isotope labels.
+        let mut elem_counts: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for &ai in &comp_atoms {
+            let sym = match mol.atoms[ai].z {
+                1 | 225 | 226 => Some("H"),
+                z if (2..=118).contains(&z) => get_element(z).map(|e| e.symbol),
+                _ => None,
+            };
+            if let Some(s) = sym {
+                *elem_counts.entry(s).or_insert(0) += 1;
+                let imp_h = val.implicit_h_counts.get(ai).copied().unwrap_or(0) as usize;
+                if imp_h > 0 {
+                    *elem_counts.entry("H").or_insert(0) += imp_h;
+                }
+            }
+        }
+        let mut formula = String::new();
+        let has_c = elem_counts.contains_key("C");
+        let push_elem = |out: &mut String, sym: &str, cnt: usize| {
+            out.push_str(sym);
+            if cnt > 1 {
+                out.push_str(&cnt.to_string());
+            }
+        };
+        if let Some(&c_cnt) = elem_counts.get("C") {
+            push_elem(&mut formula, "C", c_cnt);
+        }
+        if has_c {
+            if let Some(&h_cnt) = elem_counts.get("H") {
+                push_elem(&mut formula, "H", h_cnt);
+            }
+        }
+        for (&sym, &cnt) in &elem_counts {
+            if sym == "C" || (has_c && sym == "H") {
+                continue;
+            }
+            push_elem(&mut formula, sym, cnt);
+        }
+        if formula.is_empty() {
+            continue;
+        }
+
+        // Collect real heavy atoms `(2..=118)` matching the formula loop (excludes H/D/T and pseudoatoms).
+        let heavy: Vec<usize> = comp_atoms
+            .iter()
+            .copied()
+            .filter(|&ai| (2..=118).contains(&mol.atoms[ai].z))
+            .collect();
+        for (hi, &ai) in heavy.iter().enumerate() {
+            atom_to_heavy[ai] = hi;
+        }
+        let nh = heavy.len();
+        let mut heavy_adj: Vec<Vec<usize>> = vec![Vec::new(); nh];
+        for (hu, &ai) in heavy.iter().enumerate() {
+            for &nb in &full_adj[ai] {
+                let hv = atom_to_heavy[nb];
+                if hv != usize::MAX && hv != hu {
+                    heavy_adj[hu].push(hv);
+                }
+            }
+            heavy_adj[hu].sort_unstable();
+            heavy_adj[hu].dedup();
+        }
+        for &ai in &heavy {
+            atom_to_heavy[ai] = usize::MAX;
+        }
+
+        let heavy_h: Vec<usize> = heavy
+            .iter()
+            .map(|&ai| {
+                let exp_h = full_adj[ai]
+                    .iter()
+                    .filter(|&&nb| matches!(mol.atoms[nb].z, 1 | 225 | 226))
+                    .count();
+                val.implicit_h_counts.get(ai).copied().unwrap_or(0) as usize + exp_h
+            })
+            .collect();
+
+        let order = canonical_heavy_order(mol, &heavy, &heavy_adj, &heavy_h);
+        let mut rank_of_heavy = vec![0usize; nh];
+        for (pos, &hu) in order.iter().enumerate() {
+            rank_of_heavy[hu] = pos + 1;
+        }
+        let mut rank_adj: Vec<Vec<usize>> = vec![Vec::new(); nh + 1];
+        for (hu, nbrs) in heavy_adj.iter().enumerate() {
+            let ru = rank_of_heavy[hu];
+            let mut r_nbrs: Vec<usize> = nbrs.iter().map(|&hv| rank_of_heavy[hv]).collect();
+            r_nbrs.sort_unstable();
+            rank_adj[ru] = r_nbrs;
+        }
+
+        let c_layer = serialize_inchi_c_layer(nh, &rank_adj);
+        let rank_h: Vec<(usize, usize)> = order
+            .iter()
+            .enumerate()
+            .map(|(pos, &hu)| (pos + 1, heavy_h[hu]))
+            .collect();
+        let h_layer = format_inchi_h_layer(&rank_h);
+        let net_q: i32 = comp_atoms.iter().map(|&ai| mol.atoms[ai].charge).sum();
+
+        components.push(InchiComponent {
+            has_c,
+            formula,
+            c_layer,
+            h_layer,
+            net_q,
+        });
+    }
+
+    if components.is_empty() {
+        return "InChI=1S/".to_string();
+    }
+
+    // Standard canonical component ordering: carbon-containing first, then formula/c/h/q.
+    components.sort_by(|a, b| {
+        (!a.has_c)
+            .cmp(&(!b.has_c))
+            .then_with(|| a.formula.cmp(&b.formula))
+            .then_with(|| a.c_layer.cmp(&b.c_layer))
+            .then_with(|| a.h_layer.cmp(&b.h_layer))
+            .then_with(|| a.net_q.cmp(&b.net_q))
+    });
+
+    // Group identical consecutive components (Standard InChI multiplicity prefixes).
+    let mut grouped: Vec<(usize, InchiComponent)> = Vec::new();
+    for comp in components {
+        if let Some((cnt, prev)) = grouped.last_mut() {
+            if *prev == comp {
+                *cnt += 1;
+                continue;
+            }
+        }
+        grouped.push((1, comp));
+    }
+
+    let formula_str = grouped
         .iter()
-        .map(|&ai| {
-            let exp_h = mol
-                .neighbors(ai)
-                .into_iter()
-                .filter(|&(nb, _)| {
-                    mol.atoms
-                        .get(nb)
-                        .map(|a| a.z == 1 || a.z == 225 || a.z == 226)
-                        .unwrap_or(false)
-                })
-                .count();
-            val.implicit_h_counts.get(ai).copied().unwrap_or(0) as usize + exp_h
+        .map(|(cnt, c)| {
+            if *cnt > 1 {
+                format!("{cnt}{}", c.formula)
+            } else {
+                c.formula.clone()
+            }
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(".");
 
-    let order = canonical_heavy_order(mol, &heavy, &heavy_adj, &heavy_h);
-    let mut rank_of_heavy = vec![0usize; nh];
-    for (pos, &hu) in order.iter().enumerate() {
-        rank_of_heavy[hu] = pos + 1;
-    }
-    let mut rank_adj: Vec<Vec<usize>> = vec![Vec::new(); nh + 1];
-    for (hu, nbrs) in heavy_adj.iter().enumerate() {
-        let ru = rank_of_heavy[hu];
-        let mut r_nbrs: Vec<usize> = nbrs.iter().map(|&hv| rank_of_heavy[hv]).collect();
-        r_nbrs.sort_unstable();
-        rank_adj[ru] = r_nbrs;
-    }
+    let mut out = format!("InChI=1S/{formula_str}");
 
-    let mut out = format!("InChI=1S/{formula}");
-    let c_layer = serialize_inchi_c_layer(nh, &rank_adj);
-    if !c_layer.is_empty() {
+    if grouped.iter().any(|(_, c)| !c.c_layer.is_empty()) {
+        let c_str = grouped
+            .iter()
+            .map(|(cnt, c)| {
+                if c.c_layer.is_empty() {
+                    String::new()
+                } else if *cnt > 1 {
+                    format!("{cnt}*{}", c.c_layer)
+                } else {
+                    c.c_layer.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";");
         out.push_str("/c");
-        out.push_str(&c_layer);
+        out.push_str(&c_str);
     }
-    let rank_h: Vec<(usize, usize)> = order
-        .iter()
-        .enumerate()
-        .map(|(pos, &hu)| (pos + 1, heavy_h[hu]))
-        .collect();
-    let h_layer = format_inchi_h_layer(&rank_h);
-    if !h_layer.is_empty() {
+
+    if grouped.iter().any(|(_, c)| !c.h_layer.is_empty()) {
+        let h_str = grouped
+            .iter()
+            .map(|(cnt, c)| {
+                if c.h_layer.is_empty() {
+                    String::new()
+                } else if *cnt > 1 {
+                    format!("{cnt}*{}", c.h_layer)
+                } else {
+                    c.h_layer.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";");
         out.push_str("/h");
-        out.push_str(&h_layer);
+        out.push_str(&h_str);
     }
-    let net_q: i32 = mol.atoms.iter().map(|a| a.charge).sum();
-    if net_q != 0 {
-        out.push_str(&format!("/q{:+}", net_q));
+
+    if grouped.iter().any(|(_, c)| c.net_q != 0) {
+        let q_str = grouped
+            .iter()
+            .map(|(cnt, c)| {
+                if c.net_q == 0 {
+                    String::new()
+                } else if *cnt > 1 {
+                    format!("{cnt}*{:+}", c.net_q)
+                } else {
+                    format!("{:+}", c.net_q)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        out.push_str("/q");
+        out.push_str(&q_str);
     }
+
     out
 }
 
@@ -3629,5 +3775,62 @@ mod tests {
             assert_eq!(ia, ib, "InChI must be invariant to atom order for {a} vs {b}");
             assert_eq!(inchi_to_inchikey(&ia), inchi_to_inchikey(&ib));
         }
+    }
+
+    #[test]
+    fn test_v121_delta_inchi_disconnected_pseudoatoms_and_twin_pruning() {
+        // 1. Disconnected salts & mixtures with standard `.` / `;` / multiplicity prefixes
+        let cco_cco = crate::smiles_to_molecule("CCO.CCO").unwrap();
+        assert_eq!(
+            molecule_to_inchi(&cco_cco),
+            "InChI=1S/2C2H6O/c2*1-2-3/h2*3H,2H2,1H3"
+        );
+
+        let cco_o = crate::smiles_to_molecule("CCO.O").unwrap();
+        let o_cco = crate::smiles_to_molecule("O.CCO").unwrap();
+        assert_eq!(
+            molecule_to_inchi(&cco_o),
+            "InChI=1S/C2H6O.H2O/c1-2-3;/h3H,2H2,1H3;1H2"
+        );
+        assert_eq!(molecule_to_inchi(&cco_o), molecule_to_inchi(&o_cco));
+
+        let nacl = crate::smiles_to_molecule("[Na+].[Cl-]").unwrap();
+        let clna = crate::smiles_to_molecule("[Cl-].[Na+]").unwrap();
+        assert_eq!(molecule_to_inchi(&nacl), "InChI=1S/Cl.Na/q-1;+1");
+        assert_eq!(molecule_to_inchi(&nacl), molecule_to_inchi(&clna));
+
+        // 2. Pseudoatoms (z = 200..224) excluded from `/c` matching formula loop
+        let mut with_pseudo = ChemMolecule::default();
+        with_pseudo.atoms.push(mk_atom(1, 6, 0.0, 0.0));
+        with_pseudo.atoms.push(mk_atom(2, 6, 14.0, 0.0));
+        with_pseudo.atoms.push(mk_atom(3, 200, 28.0, 0.0)); // R pseudoatom
+        with_pseudo.bonds.push(mk_bond(1, 0, 1, 1));
+        with_pseudo.bonds.push(mk_bond(2, 1, 2, 1));
+        let pseudo_inchi = molecule_to_inchi(&with_pseudo);
+        assert_eq!(pseudo_inchi, "InChI=1S/C2H5/c1-2/h1H2,2H3");
+        assert!(!pseudo_inchi.contains("3-"), "pseudoatom must never appear in /c layer");
+
+        // 3. Twin-vertex pruning keeps 1,3,5,7-tetra-tert-butylcyclooct-1-ene strictly permutation-invariant
+        let tbu4_a = crate::smiles_to_molecule(
+            "CC(C)(C)C1=CC(C(C)(C)C)CC(C(C)(C)C)CC(C(C)(C)C)C1",
+        )
+        .unwrap();
+        let tbu4_b = crate::smiles_to_molecule(
+            "CC(C)(C)C1CC(C(C)(C)C)CC(C(C)(C)C)=CC(C(C)(C)C)C1",
+        )
+        .unwrap();
+        let mut tbu4_rev = tbu4_a.clone();
+        let na = tbu4_rev.atoms.len();
+        tbu4_rev.atoms.reverse();
+        for b in &mut tbu4_rev.bonds {
+            b.begin_atom = na - 1 - b.begin_atom;
+            b.end_atom = na - 1 - b.end_atom;
+        }
+        let ia = molecule_to_inchi(&tbu4_a);
+        let ib = molecule_to_inchi(&tbu4_b);
+        let ir = molecule_to_inchi(&tbu4_rev);
+        assert_eq!(ia, ib, "tetra-tert-butylcyclooct-1-ene InChI must be SMILES-order invariant");
+        assert_eq!(ia, ir, "tetra-tert-butylcyclooct-1-ene InChI must be reverse-index invariant");
+        assert_eq!(inchi_to_inchikey(&ia), inchi_to_inchikey(&ib));
     }
 }

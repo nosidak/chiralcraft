@@ -3199,9 +3199,15 @@ fn substructure_dfs(ctx: &SubstructureCtx<'_>, state: &mut SubstructureState, po
     state.steps += 1;
 
     if pos == ctx.order.len() {
-        state.match_count += 1;
+        let mut added_new = false;
         for &ti in &state.mapping {
-            state.matched_atoms[ti] = true;
+            if !state.matched_atoms[ti] {
+                state.matched_atoms[ti] = true;
+                added_new = true;
+            }
+        }
+        if added_new {
+            state.match_count += 1;
         }
         return;
     }
@@ -3271,7 +3277,6 @@ fn run_substructure_search(
     stop_at_first: bool,
 ) -> Vec<usize> {
     const MAX_STEPS: usize = 25_000;
-    const MAX_MATCHES: usize = 64;
 
     let nq = query.atoms.len();
     let nt = target.atoms.len();
@@ -3401,7 +3406,7 @@ fn run_substructure_search(
         back_edges,
         candidates,
         candidate_mask,
-        max_matches: if stop_at_first { 1 } else { MAX_MATCHES },
+        max_matches: if stop_at_first { 1 } else { usize::MAX },
         max_steps: MAX_STEPS,
     };
 
@@ -3506,12 +3511,23 @@ impl SmartsAtomExpr {
         })
     }
 
-    fn has_explicit_h_element(&self) -> bool {
+    fn allows_explicit_hydrogen(&self) -> bool {
         self.clauses.iter().any(|or_c| {
             or_c.iter().any(|and_t| {
-                and_t
+                let mentions_h = and_t
                     .iter()
-                    .any(|p| matches!(p, SmartsAtomPrim::Element { z: 1, .. }))
+                    .any(|p| matches!(p, SmartsAtomPrim::Element { z: 1, .. }));
+                let bare_iso = and_t.iter().any(|p| matches!(p, SmartsAtomPrim::Isotope(_)))
+                    && !and_t.iter().any(|p| {
+                        matches!(
+                            p,
+                            SmartsAtomPrim::Any
+                                | SmartsAtomPrim::AnyAromatic
+                                | SmartsAtomPrim::AnyAliphatic
+                                | SmartsAtomPrim::Element { .. }
+                        )
+                    });
+                mentions_h || bare_iso
             })
         })
     }
@@ -3586,10 +3602,11 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
         // Optional leading isotope digits (only valid before an element/atom)
         let mut parsed_iso: Option<i32> = None;
         if bytes[p].is_ascii_digit() {
-            let n = parse_smarts_uint(bytes, &mut p).unwrap_or(0) as i32;
-            if n <= 0 {
-                return Err(format!("Invalid isotope number in SMARTS bracket '{term}'"));
-            }
+            let raw = parse_smarts_uint(bytes, &mut p).unwrap_or(0);
+            let n = i32::try_from(raw)
+                .ok()
+                .filter(|&v| v > 0 && v <= 1000)
+                .ok_or_else(|| format!("Invalid isotope number in SMARTS bracket '{term}'"))?;
             parsed_iso = Some(n);
             if p >= bytes.len() {
                 let mut prim = SmartsAtomPrim::Isotope(n);
@@ -3671,18 +3688,25 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
             }
             b'R' => {
                 // Check 2-letter elements starting with R (Rb, Ru, Rh, Re, Rn, Ra, Rf, Rg)
-                if p + 1 < bytes.len() && bytes[p + 1].is_ascii_lowercase() {
-                    let sym = &term[p..p + 2];
-                    if let Some(el) = get_element_by_symbol(sym) {
-                        p += 2;
-                        seen_element = true;
-                        Some(SmartsAtomPrim::Element {
-                            z: el.z,
-                            aromatic: Some(false),
-                        })
-                    } else {
-                        return Err(format!("Unknown SMARTS token '{sym}' in '{term}'"));
-                    }
+                // only before an element is seen and not when followed by `r<digit>`.
+                let try_two = !seen_element
+                    && p + 1 < bytes.len()
+                    && bytes[p + 1].is_ascii_lowercase()
+                    && !(bytes[p + 1] == b'r'
+                        && p + 2 < bytes.len()
+                        && bytes[p + 2].is_ascii_digit());
+                let two_el = if try_two {
+                    get_element_by_symbol(&term[p..p + 2])
+                } else {
+                    None
+                };
+                if let Some(el) = two_el {
+                    p += 2;
+                    seen_element = true;
+                    Some(SmartsAtomPrim::Element {
+                        z: el.z,
+                        aromatic: Some(false),
+                    })
                 } else {
                     *has_smarts_ops = true;
                     p += 1;
@@ -3716,24 +3740,37 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
             }
             b'H' => {
                 // Check 2-letter elements starting with H (He, Hf, Hg, Ho, Hs)
-                if p + 1 < bytes.len() && bytes[p + 1].is_ascii_lowercase() {
-                    let sym = &term[p..p + 2];
-                    if let Some(el) = get_element_by_symbol(sym) {
-                        p += 2;
-                        seen_element = true;
-                        Some(SmartsAtomPrim::Element {
-                            z: el.z,
-                            aromatic: Some(false),
-                        })
-                    } else {
-                        return Err(format!("Unknown SMARTS token '{sym}' in '{term}'"));
-                    }
+                // only before an element is seen and not when followed by `r<digit>`.
+                let try_two = !seen_element
+                    && p + 1 < bytes.len()
+                    && bytes[p + 1].is_ascii_lowercase()
+                    && !(bytes[p + 1] == b'r'
+                        && p + 2 < bytes.len()
+                        && bytes[p + 2].is_ascii_digit());
+                let two_el = if try_two {
+                    get_element_by_symbol(&term[p..p + 2])
+                } else {
+                    None
+                };
+                if let Some(el) = two_el {
+                    p += 2;
+                    seen_element = true;
+                    Some(SmartsAtomPrim::Element {
+                        z: el.z,
+                        aromatic: Some(false),
+                    })
                 } else {
                     p += 1;
                     let digit = parse_smarts_uint(bytes, &mut p);
-                    if seen_element || digit.is_some() || negated {
+                    if parsed_iso.is_some() && !seen_element && digit.is_none() {
+                        seen_element = true;
+                        Some(SmartsAtomPrim::Element {
+                            z: 1,
+                            aromatic: Some(false),
+                        })
+                    } else if seen_element || digit.is_some() || negated {
                         Some(SmartsAtomPrim::TotalH(digit.unwrap_or(1)))
-                    } else if parsed_iso.is_some() || (p < bytes.len() && matches!(bytes[p], b'+' | b'-')) {
+                    } else if p < bytes.len() && matches!(bytes[p], b'+' | b'-') {
                         seen_element = true;
                         Some(SmartsAtomPrim::Element {
                             z: 1,
@@ -3748,30 +3785,42 @@ fn parse_smarts_and_term(term: &str, has_smarts_ops: &mut bool, has_arom: &mut b
             }
             b'+' => {
                 p += 1;
-                let mag = if let Some(n) = parse_smarts_uint(bytes, &mut p) {
-                    n as i32
+                let raw = if let Some(n) = parse_smarts_uint(bytes, &mut p) {
+                    n
                 } else {
-                    let mut c = 1i32;
+                    let mut c = 1usize;
                     while p < bytes.len() && bytes[p] == b'+' {
-                        c += 1;
+                        c = c.saturating_add(1);
                         p += 1;
                     }
                     c
                 };
+                let mag = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= 32)
+                    .ok_or_else(|| {
+                        format!("Charge magnitude out of range in SMARTS bracket '{term}'")
+                    })?;
                 Some(SmartsAtomPrim::Charge(mag))
             }
             b'-' => {
                 p += 1;
-                let mag = if let Some(n) = parse_smarts_uint(bytes, &mut p) {
-                    n as i32
+                let raw = if let Some(n) = parse_smarts_uint(bytes, &mut p) {
+                    n
                 } else {
-                    let mut c = 1i32;
+                    let mut c = 1usize;
                     while p < bytes.len() && bytes[p] == b'-' {
-                        c += 1;
+                        c = c.saturating_add(1);
                         p += 1;
                     }
                     c
                 };
+                let mag = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= 32)
+                    .ok_or_else(|| {
+                        format!("Charge magnitude out of range in SMARTS bracket '{term}'")
+                    })?;
                 Some(SmartsAtomPrim::Charge(-mag))
             }
             b'@' => {
@@ -3919,7 +3968,7 @@ fn parse_smarts_bracket(
 
 fn default_smarts_bond(a: &SmartsAtomExpr, b: &SmartsAtomExpr) -> SmartsBondQuery {
     if a.is_pure_aromatic_atom() && b.is_pure_aromatic_atom() {
-        SmartsBondQuery::Aromatic
+        SmartsBondQuery::SingleOrAromatic
     } else if a.is_pure_aliphatic_atom() || b.is_pure_aliphatic_atom() {
         SmartsBondQuery::Single
     } else {
@@ -4512,9 +4561,15 @@ fn smarts_dfs(ctx: &SmartsCtx<'_>, state: &mut SubstructureState, pos: usize) {
     state.steps += 1;
 
     if pos == ctx.order.len() {
-        state.match_count += 1;
+        let mut added_new = false;
         for &ti in &state.mapping {
-            state.matched_atoms[ti] = true;
+            if !state.matched_atoms[ti] {
+                state.matched_atoms[ti] = true;
+                added_new = true;
+            }
+        }
+        if added_new {
+            state.match_count += 1;
         }
         return;
     }
@@ -4578,7 +4633,6 @@ fn run_smarts_search(
     stop_at_first: bool,
 ) -> Vec<usize> {
     const MAX_STEPS: usize = 25_000;
-    const MAX_MATCHES: usize = 64;
 
     let nq = query.atoms.len();
     let nt = target.atoms.len();
@@ -4601,7 +4655,7 @@ fn run_smarts_search(
         }
     }
 
-    let query_has_explicit_h = query.atoms.iter().any(|e| e.has_explicit_h_element());
+    let query_has_explicit_h = query.atoms.iter().any(|e| e.allows_explicit_hydrogen());
     let q_deg: Vec<usize> = q_adj.iter().map(|nbrs| nbrs.len()).collect();
     let t_heavy_deg: Vec<usize> = t_adj
         .iter()
@@ -4633,7 +4687,11 @@ fn run_smarts_search(
     let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); nq];
     let mut candidate_mask: Vec<Vec<bool>> = vec![vec![false; nt]; nq];
     for (qi, expr) in query.atoms.iter().enumerate() {
+        let allow_h = expr.allows_explicit_hydrogen();
         for (ti, ta) in target.atoms.iter().enumerate() {
+            if is_hydrogen_z(ta.z) && !allow_h {
+                continue;
+            }
             if smarts_expr_matches(
                 expr,
                 ta,
@@ -4714,7 +4772,7 @@ fn run_smarts_search(
         back_edges,
         candidates,
         candidate_mask,
-        max_matches: if stop_at_first { 1 } else { MAX_MATCHES },
+        max_matches: if stop_at_first { 1 } else { usize::MAX },
         max_steps: MAX_STEPS,
     };
 
@@ -5956,5 +6014,134 @@ mod tests {
             dict.name_to_smiles("2-cyclopropylcyclohexanol").is_ok(),
             "2-cyclopropylcyclohexanol must resolve via rfind('cyclo')"
         );
+    }
+
+    #[test]
+    fn test_v121_delta_smarts_and_substructure_fixes() {
+        // 1. Charge & isotope overflow bounds reject extreme values cleanly instead of panicking/wrapping
+        assert!(parse_smarts_query("[C-2147483648]").is_err());
+        assert!(parse_smarts_query("[C+2147483648]").is_err());
+        assert!(parse_smarts_query("[C+99999999999999999999]").is_err());
+        assert!(parse_smarts_query("[C-33]").is_err());
+        assert!(parse_smarts_query("[1001C]").is_err());
+        assert!(parse_smarts_query("[99999999999999999999C]").is_err());
+        assert!(parse_smarts_query("[C+2]").is_ok());
+        assert!(parse_smarts_query("[13C]").is_ok());
+
+        // 2. Explicit-H targets must not false-match heavy-only queries like [!#6], [R0], [H0], [D1], [!R]
+        let mut ch3oh = ChemMolecule::new();
+        let c0 = ch3oh.add_atom(ChemAtom::new(1, 6));
+        let o1 = ch3oh.add_atom(ChemAtom::new(2, 8));
+        let h2 = ch3oh.add_atom(ChemAtom::new(3, 1));
+        let d3 = ch3oh.add_atom(ChemAtom::new(4, 225));
+        let t4 = ch3oh.add_atom(ChemAtom::new(5, 226));
+        ch3oh.add_bond(1, c0, o1, 1, BondDisplay::Solid);
+        ch3oh.add_bond(2, o1, h2, 1, BondDisplay::Solid);
+        ch3oh.add_bond(3, c0, d3, 1, BondDisplay::Solid);
+        ch3oh.add_bond(4, c0, t4, 1, BondDisplay::Solid);
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[!#6]").unwrap()), vec![o1]);
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[R0]").unwrap()), vec![c0, o1]);
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[!R]").unwrap()), vec![c0, o1]);
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[D1]").unwrap()), vec![c0, o1]);
+        assert!(find_smarts_matches(&ch3oh, &parse_smarts_query("[H0]").unwrap()).is_empty());
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[#1]").unwrap()), vec![h2, d3, t4]);
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[2H]").unwrap()), vec![d3]);
+
+        // 3. [!2H] parses as Element(H) + Not(Isotope(2)), matching H and T but not D or C/O
+        assert_eq!(find_smarts_matches(&ch3oh, &parse_smarts_query("[!2H]").unwrap()), vec![h2, t4]);
+
+        // 4. [cHr6], [NHr5], [CHr6], [Rr6], [Rc] parse and match properly
+        let mut pyrrole = ChemMolecule::new();
+        for i in 0..5u32 {
+            let z = if i == 0 { 7 } else { 6 };
+            let mut a = ChemAtom::new(i + 1, z);
+            if i == 0 {
+                a.explicit_num_hydrogens = Some(1);
+            }
+            pyrrole.add_atom(a);
+        }
+        pyrrole.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        pyrrole.add_bond(2, 1, 2, 2, BondDisplay::Solid);
+        pyrrole.add_bond(3, 2, 3, 1, BondDisplay::Solid);
+        pyrrole.add_bond(4, 3, 4, 2, BondDisplay::Solid);
+        pyrrole.add_bond(5, 4, 0, 1, BondDisplay::Solid);
+
+        let mut pyrrolidine = ChemMolecule::new();
+        for i in 0..5u32 {
+            pyrrolidine.add_atom(ChemAtom::new(i + 1, if i == 0 { 7 } else { 6 }));
+        }
+        for i in 0..5usize {
+            pyrrolidine.add_bond((i + 1) as u32, i, (i + 1) % 5, 1, BondDisplay::Solid);
+        }
+        assert_eq!(find_smarts_matches(&pyrrolidine, &parse_smarts_query("[NHr5]").unwrap()), vec![0]);
+
+        let mut benz = ChemMolecule::new();
+        for i in 0..6u32 {
+            benz.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..6usize {
+            benz.add_bond((i + 1) as u32, i, (i + 1) % 6, if i % 2 == 0 { 2 } else { 1 }, BondDisplay::Solid);
+        }
+        assert_eq!(find_smarts_matches(&benz, &parse_smarts_query("[cHr6]").unwrap()), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(find_smarts_matches(&benz, &parse_smarts_query("[Rr6]").unwrap()), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(find_smarts_matches(&benz, &parse_smarts_query("[Rc]").unwrap()), vec![0, 1, 2, 3, 4, 5]);
+        assert!(find_smarts_matches(&pyrrole, &parse_smarts_query("[cHr6]").unwrap()).is_empty());
+
+        let mut methylcyclohexane = ChemMolecule::new();
+        for i in 0..7u32 {
+            methylcyclohexane.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..6usize {
+            methylcyclohexane.add_bond((i + 1) as u32, i, (i + 1) % 6, 1, BondDisplay::Solid);
+        }
+        methylcyclohexane.add_bond(7, 0, 6, 1, BondDisplay::Solid);
+        assert_eq!(find_smarts_matches(&methylcyclohexane, &parse_smarts_query("[CHr6]").unwrap()), vec![0]);
+
+        // 5. Implicit aromatic-aromatic bond matches biphenyl exocyclic single bond, while explicit `:` does not
+        let mut biphenyl = ChemMolecule::new();
+        for i in 0..12u32 {
+            biphenyl.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for r in 0..2usize {
+            let off = r * 6;
+            for i in 0..6usize {
+                biphenyl.add_bond((off + i + 1) as u32, off + i, off + (i + 1) % 6, if i % 2 == 0 { 2 } else { 1 }, BondDisplay::Solid);
+            }
+        }
+        biphenyl.add_bond(13, 0, 6, 1, BondDisplay::Solid);
+        let q_biaryl = parse_smarts_query("c1ccccc1c2ccccc2").unwrap();
+        assert_eq!(find_smarts_matches(&biphenyl, &q_biaryl).len(), 12);
+        let q_biaryl_arom = parse_smarts_query("c1ccccc1:c2ccccc2").unwrap();
+        assert!(find_smarts_matches(&biphenyl, &q_biaryl_arom).is_empty());
+
+        // 6. Multi-ring & long-chain targets do not drop matched atoms after 64 automorphisms
+        let mut seven_ph = ChemMolecule::new();
+        let mut next_bid = 1u32;
+        for r in 0..7usize {
+            let off = r * 6;
+            for i in 0..6usize {
+                seven_ph.add_atom(ChemAtom::new((off + i + 1) as u32, 6));
+            }
+            for i in 0..6usize {
+                seven_ph.add_bond(next_bid, off + i, off + (i + 1) % 6, if i % 2 == 0 { 2 } else { 1 }, BondDisplay::Solid);
+                next_bid += 1;
+            }
+        }
+        assert_eq!(find_smarts_matches(&seven_ph, &parse_smarts_query("c1ccccc1").unwrap()).len(), 42);
+        assert_eq!(find_substructure_matches(&seven_ph, &benz).len(), 42);
+
+        let mut chain70 = ChemMolecule::new();
+        for i in 0..70u32 {
+            chain70.add_atom(ChemAtom::new(i + 1, 6));
+        }
+        for i in 0..69usize {
+            chain70.add_bond((i + 1) as u32, i, i + 1, 1, BondDisplay::Solid);
+        }
+        let mut ethane = ChemMolecule::new();
+        ethane.add_atom(ChemAtom::new(1, 6));
+        ethane.add_atom(ChemAtom::new(2, 6));
+        ethane.add_bond(1, 0, 1, 1, BondDisplay::Solid);
+        assert_eq!(find_smarts_matches(&chain70, &parse_smarts_query("CC").unwrap()).len(), 70);
+        assert_eq!(find_substructure_matches(&chain70, &ethane).len(), 70);
     }
 }

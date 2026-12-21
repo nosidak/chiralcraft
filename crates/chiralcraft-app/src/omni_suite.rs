@@ -1638,7 +1638,8 @@ pub fn show_screening_window(
                 ui.checkbox(&mut state.screen_no_pains_only, "PAINS = 0");
             });
             let mut substruct_q: Option<chiralcraft_chem::SmartsQuery> = None;
-            ui.horizontal(|ui| {
+            let mut substruct_invalid = false;
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Substructure (SMILES/SMARTS):");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.screen_substruct)
@@ -1652,12 +1653,14 @@ pub fn show_screening_window(
                 if !sub_q.is_empty() {
                     match chiralcraft_chem::parse_smarts_query(sub_q) {
                         Ok(q) => substruct_q = Some(q),
-                        Err(_) => {
+                        Err(e) => {
+                            substruct_invalid = true;
                             ui.label(
                                 RichText::new("Invalid query")
                                     .small()
                                     .color(Color32::from_rgb(205, 45, 45)),
-                            );
+                            )
+                            .on_hover_text(e);
                         }
                     }
                 }
@@ -1669,7 +1672,8 @@ pub fn show_screening_window(
                 .screening_records
                 .iter()
                 .filter(|r| {
-                    (q.is_empty() || r.title.to_ascii_lowercase().contains(&q) || r.smiles.to_ascii_lowercase().contains(&q))
+                    !substruct_invalid
+                        && (q.is_empty() || r.title.to_ascii_lowercase().contains(&q) || r.smiles.to_ascii_lowercase().contains(&q))
                         && r.medchem.mw <= state.screen_max_mw
                         && r.medchem.log_p <= state.screen_max_logp
                         && r.medchem.cns_mpo >= state.screen_min_mpo

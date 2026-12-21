@@ -906,6 +906,7 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                 }
             };
             let mut rows: Vec<StoichiometryRow> = Vec::with_capacity(react_arr.len() + 1);
+            let mut total_reactant_mg = 0.0_f64;
             for (idx, item) in react_arr.iter().enumerate() {
                 let Some(rsmi) = item.as_str() else {
                     return Ok(tool_text_result(
@@ -925,6 +926,14 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                 let rep = compute_analysis_report(&mol);
                 let eq = equivs.get(idx).copied().unwrap_or(1.0);
                 let mmol = scale_mmol * eq;
+                let mass_mg = mmol * rep.mol_weight;
+                total_reactant_mg += mass_mg;
+                if !mmol.is_finite() || !mass_mg.is_finite() || !total_reactant_mg.is_finite() {
+                    return Ok(tool_text_result(
+                        "Scale/equivalents overflowed finite mass range",
+                        true,
+                    ));
+                }
                 rows.push(StoichiometryRow {
                     mol_idx: idx,
                     label: format!("Reactant {}", idx + 1),
@@ -933,7 +942,7 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                     mw: rep.mol_weight,
                     equivalents: eq,
                     mmol,
-                    mass_mg: mmol * rep.mol_weight,
+                    mass_mg,
                     density_g_ml: 0.0,
                     volume_ul: 0.0,
                     yield_pct: 100.0,
@@ -949,6 +958,14 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                 }
             };
             let prep = compute_analysis_report(&pmol);
+            let prod_mass_mg = scale_mmol * prep.mol_weight;
+            let actual_prod_mg = prod_mass_mg * (yield_pct / 100.0);
+            if !prod_mass_mg.is_finite() || !actual_prod_mg.is_finite() {
+                return Ok(tool_text_result(
+                    "Scale/equivalents overflowed finite mass range",
+                    true,
+                ));
+            }
             rows.push(StoichiometryRow {
                 mol_idx: react_arr.len(),
                 label: "Product".to_string(),
@@ -957,12 +974,21 @@ fn dispatch_tool<'a>(name: &str, args: Option<&'a JsonValue>) -> Result<String, 
                 mw: prep.mol_weight,
                 equivalents: 1.0,
                 mmol: scale_mmol,
-                mass_mg: scale_mmol * prep.mol_weight,
+                mass_mg: prod_mass_mg,
                 density_g_ml: 0.0,
                 volume_ul: 0.0,
                 yield_pct,
             });
             let gc = compute_green_chem_metrics(&rows, yield_pct);
+            if !gc.atom_economy_pct.is_none_or(f64::is_finite)
+                || !gc.reaction_mass_efficiency_pct.is_none_or(f64::is_finite)
+                || !gc.e_factor.is_none_or(f64::is_finite)
+            {
+                return Ok(tool_text_result(
+                    "Scale/equivalents overflowed finite mass range",
+                    true,
+                ));
+            }
             let ae_str = gc
                 .atom_economy_pct
                 .map(|v| format!("{v:.2}%"))
@@ -1147,5 +1173,18 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"search_chem_db","arguments":{"query":"CCO","mode":42}}}"#,
         ).unwrap();
         assert!(bad_mode_type.contains("\"isError\":true"), "non-string mode must error: {bad_mode_type}");
+    }
+
+    #[test]
+    fn test_green_chemistry_metrics_rejects_mass_overflow() {
+        let resp = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"green_chemistry_metrics","arguments":{"reactant_smiles":["CCO"],"product_smiles":"CC=O","scale_mmol":1e307}}}"#,
+        )
+        .unwrap();
+        assert!(
+            resp.contains("\"isError\":true")
+                && resp.contains("Scale/equivalents overflowed finite mass range"),
+            "overflowing scale_mmol must return isError: true: {resp}"
+        );
     }
 }

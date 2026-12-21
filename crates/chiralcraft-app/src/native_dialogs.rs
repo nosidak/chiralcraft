@@ -18,13 +18,14 @@ pub enum DialogOutcome {
 #[derive(Debug, Clone)]
 pub enum AsyncDialogPurpose {
     OpenFile,
-    InsertFile,
+    InsertFile { tab_id: u64 },
     SaveAs,
     SaveEditablePng { tab_id: u64 },
     ApplyStylesheet,
     OpenJcampNmr,
     OpenJcampIr,
     OpenQuantumOut,
+    OpenQuantumIr,
     OpenScreeningLib,
     SaveText {
         suggested_name: String,
@@ -61,10 +62,7 @@ impl PendingFileDialog {
             let exts_owned: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
             std::thread::spawn(move || {
                 let ext_refs: Vec<&str> = exts_owned.iter().map(String::as_str).collect();
-                let outcome = match pick_open_file(&title_owned, &ext_refs) {
-                    Some(p) => DialogOutcome::Selected(p),
-                    None => DialogOutcome::Cancelled,
-                };
+                let outcome = pick_open_file_outcome(&title_owned, &ext_refs);
                 let _ = tx.send(outcome);
                 ctx.request_repaint();
             });
@@ -114,7 +112,11 @@ impl PendingFileDialog {
 
     /// Non-blocking poll for completion of the background file dialog.
     pub fn try_recv(&self) -> Option<DialogOutcome> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(DialogOutcome::Unavailable),
+        }
     }
 }
 
@@ -157,11 +159,10 @@ fn dialog_stdout_path(stdout: &[u8]) -> String {
     first.trim_end_matches(['\r', '\n']).to_string()
 }
 
-/// Opens a native OS "Open File" dialog and returns the selected path, or `None` if cancelled / headless.
-#[allow(dead_code)]
-pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
+/// Opens a native OS "Open File" dialog, distinguishing user cancel from an unavailable dialog backend.
+pub fn pick_open_file_outcome(title: &str, extensions: &[&str]) -> DialogOutcome {
     if cfg!(test) {
-        return None;
+        return DialogOutcome::Unavailable;
     }
 
     #[cfg(target_os = "windows")]
@@ -195,15 +196,20 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
             .env("CC_DLG_FILTER", &filter)
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let s = dialog_stdout_path(&out.stdout);
-                if !s.is_empty() {
-                    return Some(s);
+        return match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = dialog_stdout_path(&out.stdout);
+                    if !s.is_empty() {
+                        return DialogOutcome::Selected(s);
+                    }
+                    DialogOutcome::Cancelled
+                } else {
+                    DialogOutcome::Unavailable
                 }
             }
-        }
-        return None;
+            Err(_) => DialogOutcome::Unavailable,
+        };
     }
 
     #[cfg(target_os = "macos")]
@@ -213,7 +219,7 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
             .copied()
             .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
             .collect();
-        let out = if clean_exts.is_empty() {
+        let res = if clean_exts.is_empty() {
             const OSA_OPEN: &str = "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv))\nend run";
             Command::new("osascript")
                 .args(["-e", OSA_OPEN, "--", title])
@@ -228,15 +234,27 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
             }
             cmd.stdin(Stdio::null()).output()
         };
-        if let Ok(out) = out {
-            if out.status.success() {
-                let s = dialog_stdout_path(&out.stdout);
-                if !s.is_empty() {
-                    return Some(s);
+        return match res {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = dialog_stdout_path(&out.stdout);
+                    if !s.is_empty() {
+                        return DialogOutcome::Selected(s);
+                    }
+                    DialogOutcome::Cancelled
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if stderr.contains("-128")
+                        || stderr.to_ascii_lowercase().contains("user cancel")
+                    {
+                        DialogOutcome::Cancelled
+                    } else {
+                        DialogOutcome::Unavailable
+                    }
                 }
             }
-        }
-        return None;
+            Err(_) => DialogOutcome::Unavailable,
+        };
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -259,11 +277,11 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
-                    return Some(s);
+                    return DialogOutcome::Selected(s);
                 }
             }
             if out.status.code() == Some(1) {
-                return None; // User cancelled zenity
+                return DialogOutcome::Cancelled;
             }
         }
 
@@ -286,11 +304,23 @@ pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
             if out.status.success() {
                 let s = dialog_stdout_path(&out.stdout);
                 if !s.is_empty() {
-                    return Some(s);
+                    return DialogOutcome::Selected(s);
                 }
             }
+            if out.status.code() == Some(1) {
+                return DialogOutcome::Cancelled;
+            }
         }
-        None
+        DialogOutcome::Unavailable
+    }
+}
+
+/// Opens a native OS "Open File" dialog and returns the selected path, or `None` if cancelled / headless.
+#[allow(dead_code)]
+pub fn pick_open_file(title: &str, extensions: &[&str]) -> Option<String> {
+    match pick_open_file_outcome(title, extensions) {
+        DialogOutcome::Selected(p) => Some(p),
+        DialogOutcome::Cancelled | DialogOutcome::Unavailable => None,
     }
 }
 
@@ -493,12 +523,35 @@ mod tests {
     #[test]
     fn test_dialog_outcome_variants_and_test_mode() {
         assert_eq!(
+            pick_open_file_outcome("Open", &["cdxml", "mol"]),
+            DialogOutcome::Unavailable
+        );
+        assert!(pick_open_file("Open", &["cdxml", "mol"]).is_none());
+        assert_eq!(
             pick_save_file_outcome("Save", "demo.cdxml"),
             DialogOutcome::Unavailable
         );
         assert!(pick_save_file("Save", "demo.cdxml").is_none());
         assert_ne!(DialogOutcome::Selected("a.mol".to_string()), DialogOutcome::Cancelled);
         assert_ne!(DialogOutcome::Cancelled, DialogOutcome::Unavailable);
+    }
+
+    #[test]
+    fn test_pending_file_dialog_try_recv_reports_unavailable_on_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = PendingFileDialog {
+            purpose: AsyncDialogPurpose::OpenQuantumIr,
+            rx,
+        };
+        assert_eq!(pending.try_recv(), None);
+        drop(tx);
+        assert_eq!(pending.try_recv(), Some(DialogOutcome::Unavailable));
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        let insert_pending = PendingFileDialog {
+            purpose: AsyncDialogPurpose::InsertFile { tab_id: 7 },
+            rx: rx2,
+        };
+        assert!(matches!(insert_pending.purpose, AsyncDialogPurpose::InsertFile { tab_id: 7 }));
     }
 
     #[test]

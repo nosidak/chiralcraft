@@ -333,6 +333,7 @@ pub struct InteractiveDocument {
     saved_settings: DocumentSettings,
     pub last_repeat_label: Option<String>,
     next_id: u32,
+    revision: u64,
 }
 
 impl InteractiveDocument {
@@ -351,6 +352,7 @@ impl InteractiveDocument {
             saved_scene: DocumentScene::default(),
             last_repeat_label: None,
             next_id: 1,
+            revision: 0,
         }
     }
 
@@ -473,6 +475,14 @@ impl InteractiveDocument {
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.saved_cursor = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Monotonically incremented revision counter bumped on every transaction, undo, redo, revert,
+    /// or explicit dirty-mark (useful for autosave and cache invalidation).
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Current position in the undo history (number of applied transactions).
@@ -539,6 +549,7 @@ impl InteractiveDocument {
         self.undo_stack.push(tx);
         self.cursor += 1;
         self.last_repeat_label = Some(label.to_string());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Executes `Edit > Undo`. Returns `true` if an action was undone.
@@ -551,6 +562,7 @@ impl InteractiveDocument {
         self.settings = self.undo_stack[self.cursor].settings_before.clone();
         self.committed_settings = self.settings.clone();
         self.last_repeat_label = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -564,6 +576,7 @@ impl InteractiveDocument {
         self.committed_settings = self.settings.clone();
         self.cursor += 1;
         self.last_repeat_label = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -590,6 +603,7 @@ impl InteractiveDocument {
         self.cursor = 0;
         self.saved_cursor = Some(0);
         self.last_repeat_label = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -7378,5 +7392,28 @@ mod tests {
         .sqrt();
         assert!((d_tilted - 14.40).abs() < 1e-6, "expected 14.40 pt, got {d_tilted}");
         assert!((mols[2].atoms[1].z_coord - 14.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_interactive_document_monotonic_revision() {
+        let mut doc = InteractiveDocument::new_saved_seed("rev.cdxml", DocumentSettings::acs_document_1996());
+        assert_eq!(doc.revision(), 0);
+        assert!(!doc.undo());
+        assert!(!doc.redo());
+        assert!(!doc.revert());
+        assert_eq!(doc.revision(), 0);
+
+        doc.record_transaction("Edit 1", DocumentScene::default());
+        assert_eq!(doc.revision(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.revision(), 2);
+        assert!(doc.redo());
+        assert_eq!(doc.revision(), 3);
+        doc.save();
+        assert_eq!(doc.revision(), 3);
+        doc.mark_dirty();
+        assert_eq!(doc.revision(), 4);
+        assert!(doc.revert());
+        assert_eq!(doc.revision(), 5);
     }
 }

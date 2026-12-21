@@ -227,11 +227,18 @@ pub fn autosave_dir() -> PathBuf {
 }
 
 fn sanitize_autosave_name(doc_name: &str) -> String {
-    let cleaned: String = doc_name
+    let mut cleaned: String = doc_name
         .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .collect::<String>()
-        .replace("--", "-");
+        .filter_map(|c| match c {
+            '\r' | '\n' => Some(' '),
+            '<' | '>' | '&' => None,
+            c if c.is_control() => None,
+            _ => Some(c),
+        })
+        .collect();
+    while cleaned.contains("--") {
+        cleaned = cleaned.replace("--", "-");
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "Untitled".to_string()
@@ -866,7 +873,7 @@ pub fn show_right_studio_dock(
                             let hover = format!(
                                 "Offline connectivity InChIKey: {ik}\n(Canonical connectivity layer only — no stereo/tautomer layers; use PubChem/ChEMBL Search Ctrl+Shift+F for verified IUPAC Standard InChIKeys)"
                             );
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.small("InChIKey (offline):")
                                     .on_hover_text(&hover);
                                 let short_ik = if ik.chars().count() > 17 {
@@ -1134,6 +1141,43 @@ mod tests {
         assert_eq!(remaining[0], (s_old.clone(), "CrashedDraft".to_string()));
         remove_autosave_snapshot_paths(&[s_old]);
         assert!(list_autosave_snapshots_in(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_autosave_name_sanitizes_xml_comment_and_prolog_breakers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cc_autosave_sanitize_{}_{nanos}",
+            std::process::id()
+        ));
+        let sample_cdxml = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<CDXML><page id=\"1\"/></CDXML>\n";
+
+        for (idx, raw_name) in [
+            "step1---><step2>.cdxml",
+            "notes <!ENTITY test>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sanitized = sanitize_autosave_name(raw_name);
+            assert!(!sanitized.contains("--"), "double dash leaked in {sanitized:?}");
+            assert!(!sanitized.contains('<') && !sanitized.contains('>') && !sanitized.contains('&'),
+                "XML metachar leaked in {sanitized:?}");
+            let fname = format!("sanitize_{idx}.cdxml");
+            let path = write_autosave_snapshot_file(&dir, &fname, raw_name, sample_cdxml)
+                .expect("write sanitized autosave snapshot");
+            let content = fs::read_to_string(&path).expect("read sanitized autosave snapshot");
+            assert!(
+                chiralcraft_formats::CdxmlDocument::parse(&content).is_ok(),
+                "CDXML parse failed for {raw_name:?}:\n{content}"
+            );
+            assert_eq!(extract_autosave_display_name(&path, &content), sanitized);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -144,18 +144,30 @@ pub struct GreenChemMetrics {
 pub fn compute_green_chem_metrics(rows: &[StoichiometryRow], yield_pct: f64) -> GreenChemMetrics {
     let mut reactants_mw_sum = 0.0_f64;
     let mut total_reactant_mg = 0.0_f64;
+    let mut reactant_mass_invalid = false;
     for r in rows {
-        if r.role != "Product" && r.role != "Catalyst" && r.mw > 0.0 {
+        if r.role != "Product" && r.role != "Catalyst" && r.mw.is_finite() && r.mw > 0.0 {
             reactants_mw_sum += r.mw;
-            if r.mass_mg > 0.0 {
+            if !r.mass_mg.is_finite() {
+                reactant_mass_invalid = true;
+            } else if r.mass_mg > 0.0 {
                 total_reactant_mg += r.mass_mg;
             }
         }
     }
+    if !reactants_mw_sum.is_finite() {
+        reactants_mw_sum = 0.0;
+    }
+    if reactant_mass_invalid || !total_reactant_mg.is_finite() {
+        total_reactant_mg = f64::NAN;
+    }
 
-    let first_product = rows.iter().find(|r| r.role == "Product" && r.mw > 0.0);
+    let first_product = rows
+        .iter()
+        .find(|r| r.role == "Product" && r.mw.is_finite() && r.mw > 0.0);
     let (product_mw, product_mass_mg) = match first_product {
-        Some(p) => (p.mw, p.mass_mg.max(0.0)),
+        Some(p) if p.mass_mg.is_finite() => (p.mw, p.mass_mg.max(0.0)),
+        Some(p) => (p.mw, f64::NAN),
         None => (0.0, 0.0),
     };
 
@@ -166,20 +178,37 @@ pub fn compute_green_chem_metrics(rows: &[StoichiometryRow], yield_pct: f64) -> 
     };
     let actual_prod_mg = product_mass_mg * yield_frac;
 
-    let atom_economy_pct = if reactants_mw_sum > 0.0 && product_mw > 0.0 {
-        Some((product_mw / reactants_mw_sum * 100.0).min(100.0))
+    let atom_economy_pct = if reactants_mw_sum.is_finite()
+        && reactants_mw_sum > 0.0
+        && product_mw.is_finite()
+        && product_mw > 0.0
+    {
+        let v = product_mw / reactants_mw_sum * 100.0;
+        v.is_finite().then(|| v.min(100.0))
     } else {
         None
     };
 
-    let reaction_mass_efficiency_pct = if total_reactant_mg > 0.0 && actual_prod_mg > 0.0 {
-        Some((actual_prod_mg / total_reactant_mg * 100.0).min(100.0))
+    let masses_valid = total_reactant_mg.is_finite()
+        && total_reactant_mg > 0.0
+        && actual_prod_mg.is_finite()
+        && actual_prod_mg > 0.0;
+
+    let reaction_mass_efficiency_pct = if masses_valid {
+        let v = actual_prod_mg / total_reactant_mg * 100.0;
+        v.is_finite().then(|| v.min(100.0))
     } else {
         None
     };
 
-    let e_factor = if total_reactant_mg > 0.0 && actual_prod_mg > 0.0 {
-        Some(((total_reactant_mg - actual_prod_mg).max(0.0)) / actual_prod_mg)
+    let e_factor = if masses_valid {
+        let diff = total_reactant_mg - actual_prod_mg;
+        let v = if diff.is_finite() {
+            diff.max(0.0) / actual_prod_mg
+        } else {
+            f64::NAN
+        };
+        v.is_finite().then_some(v)
     } else {
         None
     };
@@ -1468,5 +1497,16 @@ mod tests {
         assert_eq!(no_prod.e_factor, None);
         assert!((no_prod.reactants_mw_sum - 100.0).abs() < 1e-6);
         assert_eq!(no_prod.product_mw, 0.0);
+
+        // 4. Extreme 1e307 scale overflow must not fabricate 100% RME / 0.0 E-Factor or inf
+        let huge_rows = vec![
+            mk_row(0, "Reactant", 138.12, 1.0, 1e307),
+            mk_row(1, "Reactant", 102.09, 1.0, 1e307),
+            mk_row(2, "Product", 180.16, 1.0, 1e307),
+        ];
+        let huge_m = compute_green_chem_metrics(&huge_rows, 80.0);
+        assert!((huge_m.atom_economy_pct.unwrap() - 75.00104).abs() < 0.01);
+        assert_eq!(huge_m.reaction_mass_efficiency_pct, None);
+        assert_eq!(huge_m.e_factor, None);
     }
 }
